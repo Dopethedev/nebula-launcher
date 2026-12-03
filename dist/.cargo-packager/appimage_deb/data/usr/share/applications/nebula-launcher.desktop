@@ -1,0 +1,8 @@
+[Desktop Entry]
+Categories=Game;
+Comment=A desktop launcher for Minecraft: Java Edition
+Exec=nebula-launcher 
+Icon=nebula-launcher
+Name=Nebula Launcher
+Terminal=false
+Type=Application

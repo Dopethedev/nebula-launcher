@@ -1,0 +1,64 @@
+[package]
+name = "nebula-launcher"
+version = "0.1.0"
+edition = "2024"
+description = "A desktop launcher for Minecraft: Java Edition"
+
+[features]
+default = []
+# Microsoft account sign-in. Off by default; code remains but UI is hidden.
+microsoft_login = ["dep:keyring"]
+
+[dependencies]
+eframe = { version = "0.34.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence", "wayland", "x11"] }
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"
+base64 = "0.22"
+getrandom = "0.4"
+iroh = { version = "1.6", default-features = false, features = ["tls-ring"] }
+postcard = { version = "1", features = ["alloc"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+md5 = "0.8"
+serde_json = "1"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider", "system-proxy", "query", "form", "json"] }
+rfd = "0.17.2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha1_smol = "1"
+tempfile = "3"
+flate2 = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+sha2 = "0.11"
+hex = "0.4"
+zip = { version = "9.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+dirs = "6"
+fs4 = "1.1.1"
+keyring = { version = "4.2.0", optional = true }
+sysinfo = "0.40.5"
+tracing = "0.1.44"
+tracing-appender = "0.2.5"
+tracing-subscriber = "0.3.23"
+
+[package.metadata.packager]
+product-name = "Nebula Launcher"
+identifier = "com.nebula.launcher"
+category = "Game"
+copyright = "Not an official Minecraft product; not approved by or associated with Mojang or Microsoft."
+icons = ["assets/app-icon.ico","assets/icons/app-icon-16.png","assets/icons/app-icon-32.png","assets/icons/app-icon-48.png","assets/icons/app-icon-64.png","assets/icons/app-icon-128.png","assets/icons/app-icon-256.png","assets/icons/app-icon-512.png","assets/icons/app-icon-1024.png"]
+resources = ["assets/hero-blackhole.jpg","companion/dist/nebula-companion-0.1.0.jar"]
+
+[package.metadata.packager.linux]
+generate-desktop-entry = true
+
+[package.metadata.packager.deb]
+section = "games"
+priority = "optional"
+package-name = "nebula-launcher"
+
+[package.metadata.packager.appimage]
+
+[package.metadata.packager.windows]
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"

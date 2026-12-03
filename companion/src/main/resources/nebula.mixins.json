@@ -1,0 +1,9 @@
+{
+  "required": true,
+  "package": "dev.nebula.companion.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["IntegratedServerMixin"],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

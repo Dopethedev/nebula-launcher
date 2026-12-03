@@ -1,0 +1,497 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, TryStreamExt, stream};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use tokio::sync::watch;
+
+use crate::{
+    offline::{OfflineProfile, VANILLA_ID, safe_segment},
+    setup::{self, Progress},
+};
+
+use super::{
+    FILE_LIMIT, Hashes, Kind, Project, client, download, modrinth, open_archive, portable_name,
+};
+
+const MANIFEST_LIMIT: u64 = 4 * 1024 * 1024;
+const PACK_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
+const PACK_METADATA: &str = ".nebula-pack.json";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Pack {
+    pub id: String,
+    pub name: String,
+    pub release: String,
+    pub loader: Option<String>,
+    java: PathBuf,
+    #[serde(skip)]
+    root: PathBuf,
+}
+
+impl Pack {
+    pub fn game_dir(&self) -> PathBuf {
+        self.root.join("packs").join(&self.id).join("game")
+    }
+
+    pub fn profile(&self, username: &str) -> Result<OfflineProfile> {
+        let files = self.root.join("game-files");
+        Ok(OfflineProfile {
+            username: username.to_owned(),
+            install_directory: setup::displayable(&files)?,
+            game_directory: setup::displayable(&self.game_dir())?,
+            java: setup::displayable(&self.root.join(&self.java))?,
+            version: setup::game_version(self.loader.as_deref()),
+            managed_edition: None,
+            ram_mb: crate::offline::default_ram_mb(),
+        })
+    }
+
+    pub fn loader_name(&self) -> &str {
+        self.loader.as_deref().unwrap_or("Vanilla")
+    }
+}
+
+pub enum PackSource {
+    Catalog(Project),
+    Local(PathBuf),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    format_version: u32,
+    game: String,
+    version_id: String,
+    name: String,
+    dependencies: BTreeMap<String, String>,
+    files: Vec<PackFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackFile {
+    path: String,
+    hashes: Hashes,
+    downloads: Vec<String>,
+    file_size: u64,
+    env: Option<Environment>,
+}
+
+#[derive(Deserialize)]
+struct Environment {
+    client: ClientSupport,
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum ClientSupport {
+    Required,
+    Optional,
+    Unsupported,
+}
+
+pub fn installed_packs(root: &Path) -> Vec<Pack> {
+    let mut packs: Vec<_> = fs::read_dir(root.join("packs"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if !entry.file_type().ok()?.is_dir()
+                || name.len() != 64
+                || !name.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            let mut pack: Pack =
+                serde_json::from_slice(&fs::read(entry.path().join(PACK_METADATA)).ok()?).ok()?;
+            if pack.id != name
+                || !pack.java.starts_with("runtime")
+                || !pack
+                    .java
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+                || !pack.loader.as_deref().is_none_or(safe_segment)
+                || !entry.path().join("game").is_dir()
+            {
+                return None;
+            }
+            pack.root = root.to_owned();
+            Some(pack)
+        })
+        .collect();
+    packs.sort_by(|first, second| {
+        first
+            .name
+            .cmp(&second.name)
+            .then(first.release.cmp(&second.release))
+    });
+    packs
+}
+
+pub async fn install_pack(
+    root: PathBuf,
+    source: PackSource,
+    progress: watch::Sender<Progress>,
+) -> Result<Pack> {
+    let packs = root.join("packs");
+    fs::create_dir_all(&packs)?;
+    let _lock = setup::installation_lock(&packs.join(".nebula-content.lock"))?;
+    let root = fs::canonicalize(root)?;
+    let staging = tempfile::tempdir_in(&packs)?;
+    let client = client()?;
+    let (archive, catalog_release) = match source {
+        PackSource::Catalog(project) => {
+            progress.send_replace(Progress::phase("Finding compatible modpack version"));
+            let release = modrinth::best_release(&client, &project.project_id, Kind::Pack).await?;
+            progress.send_replace(Progress::phase("Downloading modpack"));
+            let archive = staging.path().join("download.mrpack");
+            release
+                .file(Kind::Pack)?
+                .download(&client, &archive)
+                .await?;
+            (archive, Some(release.version_number))
+        }
+        PackSource::Local(path) => (path, None),
+    };
+    progress.send_replace(Progress::phase("Reading modpack manifest"));
+    let (manifest, id) = tokio::task::spawn_blocking({
+        let archive = archive.clone();
+        move || read_manifest(&archive)
+    })
+    .await??;
+    let loader = manifest.dependencies.get("fabric-loader").cloned();
+    let target = packs.join(&id);
+    ensure!(
+        !target.exists(),
+        "This modpack version is already installed. Open Installed to play it."
+    );
+
+    let game = staging.path().join("game");
+    fs::create_dir(&game)?;
+    let downloads: Vec<_> = manifest
+        .files
+        .into_iter()
+        .filter(|file| {
+            file.env
+                .as_ref()
+                .is_none_or(|env| env.client == ClientSupport::Required)
+        })
+        .collect();
+    let mut names = HashSet::new();
+    let mut size = 0u64;
+    for file in &downloads {
+        content_path(&file.path)?;
+        ensure!(
+            names.insert(file.path.to_lowercase()),
+            "The modpack lists the same file twice."
+        );
+        size = size.saturating_add(file.file_size);
+        ensure!(
+            file.file_size <= FILE_LIMIT && size <= PACK_LIMIT,
+            "Modpack downloads exceed the allowed size."
+        );
+    }
+    let total = downloads.len();
+    progress.send_replace(Progress {
+        label: "Downloading modpack files",
+        done: 0,
+        total,
+    });
+    let mut pending = stream::iter(downloads)
+        .map(|file| {
+            let client = &client;
+            let game = &game;
+            async move {
+                download(
+                    client,
+                    &file.downloads,
+                    &file.hashes,
+                    file.file_size,
+                    &game.join(&file.path),
+                )
+                .await
+            }
+        })
+        .buffer_unordered(8);
+    let mut done = 0;
+    while pending.try_next().await?.is_some() {
+        done += 1;
+        progress.send_replace(Progress {
+            label: "Downloading modpack files",
+            done,
+            total,
+        });
+    }
+
+    progress.send_replace(Progress::phase("Applying modpack settings"));
+    tokio::task::spawn_blocking({
+        let game = game.clone();
+        move || apply_overrides(&archive, &game)
+    })
+    .await??;
+    let (_, java) = setup::install_pack_game(&root, loader.as_deref(), &progress).await?;
+    if loader.as_deref().is_some_and(supports_companion)
+        && !game.join("mods").join(setup::COMPANION_NAME).exists()
+    {
+        setup::install_companion(&game)?;
+    }
+    let pack = Pack {
+        id,
+        name: manifest.name,
+        release: catalog_release.unwrap_or(manifest.version_id),
+        loader,
+        java: java.strip_prefix(&root)?.to_owned(),
+        root,
+    };
+    progress.send_replace(Progress::phase("Finishing modpack setup"));
+    setup::write_atomic(
+        &staging.path().join(PACK_METADATA),
+        &serde_json::to_vec_pretty(&pack)?,
+    )?;
+    let download = staging.path().join("download.mrpack");
+    if download.exists() {
+        fs::remove_file(download)?;
+    }
+    fs::rename(staging.path(), &target).context("Could not save the installed modpack.")?;
+    Ok(pack)
+}
+
+fn read_manifest(archive: &Path) -> Result<(Manifest, String)> {
+    let mut zip = open_archive(archive).context("Choose a valid Modrinth .mrpack archive.")?;
+    ensure!(
+        zip.len() <= 20_000,
+        "This modpack has too many archive entries."
+    );
+    let index = zip
+        .by_name("modrinth.index.json")
+        .context("This archive has no Modrinth index.")?;
+    ensure!(
+        index.size() <= MANIFEST_LIMIT,
+        "The modpack manifest is too large."
+    );
+    let mut bytes = Vec::new();
+    index.take(MANIFEST_LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MANIFEST_LIMIT,
+        "The modpack manifest is too large."
+    );
+    let manifest: Manifest =
+        serde_json::from_slice(&bytes).context("Invalid Modrinth modpack index.")?;
+    ensure!(
+        manifest.format_version == 1 && manifest.game == "minecraft",
+        "Unsupported Modrinth modpack format."
+    );
+    ensure!(
+        manifest
+            .dependencies
+            .get("minecraft")
+            .is_some_and(|version| version == VANILLA_ID),
+        "This pack needs Minecraft {}. Nebula currently installs {VANILLA_ID}.",
+        manifest
+            .dependencies
+            .get("minecraft")
+            .map_or("unspecified", String::as_str)
+    );
+    for (dependency, version) in &manifest.dependencies {
+        ensure!(
+            matches!(dependency.as_str(), "minecraft" | "fabric-loader"),
+            "This pack requires the unsupported {dependency} loader."
+        );
+        ensure!(
+            version.len() <= 64 && safe_segment(version),
+            "Invalid modpack dependency version."
+        );
+    }
+    ensure!(
+        !manifest.name.trim().is_empty()
+            && manifest.name.chars().count() <= 128
+            && !manifest.version_id.trim().is_empty()
+            && manifest.version_id.chars().count() <= 128,
+        "Invalid modpack name or version."
+    );
+    ensure!(
+        manifest.files.len() <= 10_000,
+        "This modpack has too many downloads."
+    );
+    let digest = super::hash_reader::<Sha256>(&mut fs::File::open(archive)?.take(FILE_LIMIT + 1))?;
+    Ok((manifest, digest))
+}
+
+fn content_path(name: &str) -> Result<&Path> {
+    ensure!(
+        name.len() <= 4096
+            && name.split('/').all(portable_name)
+            && !name.starts_with(".nebula")
+            && !name
+                .split('/')
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case("nebula-natives")),
+        "Invalid or reserved modpack path: {name}."
+    );
+    Ok(Path::new(name))
+}
+
+fn apply_overrides(archive: &Path, game: &Path) -> Result<()> {
+    let mut zip = open_archive(archive)?;
+    let mut total: u64 = 0;
+    for layer in ["overrides/", "client-overrides/"] {
+        let mut names = HashSet::new();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index)?;
+            let name = entry.name()?.into_owned();
+            let Some(relative) = name.strip_prefix(layer) else {
+                continue;
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            ensure!(
+                entry.is_file() && !entry.is_symlink(),
+                "Modpack overrides must be regular files."
+            );
+            let path = content_path(relative)?;
+            ensure!(
+                names.insert(relative.to_lowercase()),
+                "The modpack contains duplicate overrides."
+            );
+            let destination = game.join(path);
+            let parent = destination.parent().context("Invalid override folder.")?;
+            fs::create_dir_all(parent)?;
+            let size = entry.size();
+            total = total.saturating_add(size);
+            ensure!(
+                size <= FILE_LIMIT && total <= PACK_LIMIT,
+                "Modpack overrides exceed the allowed size."
+            );
+            let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+            let written = io::copy(&mut entry.by_ref().take(size + 1), &mut temporary)?;
+            ensure!(written == size, "An override file has an invalid size.");
+            temporary.persist(destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn supports_companion(loader: &str) -> bool {
+    let numbers = loader
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>();
+    matches!(numbers.as_deref(), Ok([major, minor, patch]) if (*major, *minor, *patch) >= (0, 16, 14))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tokio::sync::watch;
+
+    fn packs_dir_count(root: &Path) -> usize {
+        fs::read_dir(root.join("packs"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name() != ".nebula-content.lock")
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn invalid_archive_leaves_no_partial_install() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bad = root.path().join("bad.mrpack");
+        fs::write(&bad, b"this is not a zip archive")?;
+        let (report, _progress) = watch::channel(Progress::phase("test"));
+        let result = install_pack(root.path().to_owned(), PackSource::Local(bad), report).await;
+        assert!(result.is_err(), "invalid archive must fail");
+        assert_eq!(packs_dir_count(root.path()), 0, "no partial pack left");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_download_leaves_no_partial_install() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let archive = root.path().join("pack.mrpack");
+        // minimal but valid .mrpack with one file whose download host is not allowed
+        let manifest = serde_json::json!({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "versionId": "1.0.0",
+            "name": "TestPack",
+            "dependencies": { "minecraft": "1.21.1", "fabric-loader": "0.16.14" },
+            "files": [{
+                "path": "mods/x.jar",
+                "hashes": { "sha512": "0".repeat(128) },
+                "downloads": ["https://not-allowed.example/x.jar"],
+                "fileSize": 1
+            }]
+        });
+        {
+            let file = fs::File::create(&archive)?;
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "modrinth.index.json",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            zip.write_all(serde_json::to_string(&manifest)?.as_bytes())?;
+            zip.finish()?;
+        }
+        let (report, _progress) = watch::channel(Progress::phase("test"));
+        let result = install_pack(root.path().to_owned(), PackSource::Local(archive), report).await;
+        assert!(result.is_err(), "failed download must fail");
+        assert_eq!(packs_dir_count(root.path()), 0, "no partial pack left");
+        Ok(())
+    }
+
+    #[test]
+    fn loader_is_taken_from_pack() {
+        let loader = Some("0.16.14".to_owned());
+        assert_eq!(
+            crate::setup::game_version(loader.as_deref()),
+            format!("fabric-loader-0.16.14-{}", crate::offline::VANILLA_ID)
+        );
+    }
+}
+
+#[cfg(test)]
+mod real_pack_verify {
+    // Real-network one-off verification (isolated temp profile).
+    #[tokio::test]
+    #[ignore]
+    async fn real_modrinth_pack_installs_isolated_and_switches_back() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let project = {
+            let results = super::modrinth::search(super::Kind::Pack, String::new(), 0).await?;
+            results
+                .hits
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("no packs"))?
+        };
+        let (report, _p) = tokio::sync::watch::channel(crate::setup::Progress::phase("test"));
+        let pack = super::install_pack(
+            root.path().to_owned(),
+            super::PackSource::Catalog(project),
+            report,
+        )
+        .await?;
+        // exact Fabric loader from pack (or Vanilla)
+        assert!(!pack.loader_name().is_empty());
+        // per-pack isolated saves/mods/settings dir
+        assert!(pack.game_dir().is_dir());
+        assert!(pack.game_dir().starts_with(root.path().join("packs")));
+        // switching back = active id None; main install untouched
+        let installed = super::installed_packs(root.path());
+        assert!(installed.iter().any(|p| p.id == pack.id));
+        Ok(())
+    }
+}

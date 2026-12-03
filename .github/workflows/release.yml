@@ -1,0 +1,159 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"   # e.g. v0.1.0
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Run tests first on real Windows + Ubuntu runners.
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+
+  build-linux:
+    name: Linux .deb + AppImage
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Version from Cargo.toml
+        id: ver
+        shell: bash
+        run: |
+          V=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Package .deb + AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cargo packager -f deb -r -o dist || true
+          cargo packager -f appimage -r -o dist || true
+          V="${{ steps.ver.outputs.version }}"
+          # rename to required names
+          [ -f "dist/nebula-launcher_${V}_amd64.deb" ] && mv "dist/nebula-launcher_${V}_amd64.deb" "dist/Nebula-${V}-x86_64.deb"
+          [ -f "dist/nebula-launcher_${V}_x86_64.AppImage" ] && mv "dist/nebula-launcher_${V}_x86_64.AppImage" "dist/Nebula-${V}-x86_64.AppImage"
+          # AppImage fallback perms + appimagetool
+          if [ ! -f "dist/Nebula-${V}-x86_64.AppImage" ]; then
+            D=dist/.cargo-packager/appimage/nebula-launcher.AppDir
+            chmod -R a+rX "$D" 2>/dev/null || true
+            chmod a+x "$D/AppRun" 2>/dev/null || true
+            PLUG="$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-plugin-appimage.AppImage"
+            SCRATCH=$(mktemp -d)
+            (cd "$SCRATCH" && "$PLUG" --appimage-extract >/dev/null 2>&1) || true
+            "$SCRATCH/squashfs-root/usr/bin/appimagetool" --no-check-permissions "$D" "dist/Nebula-${V}-x86_64.AppImage" || true
+          fi
+      - name: SHA-256 checksums (Linux)
+        shell: bash
+        run: |
+          cd dist
+          sha256sum Nebula-*.deb Nebula-*.AppImage > SHA256SUMS-linux.txt
+          cat SHA256SUMS-linux.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/Nebula-*.deb
+            dist/Nebula-*.AppImage
+            dist/SHA256SUMS-linux.txt
+
+  build-windows:
+    name: Windows NSIS installer
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Version from Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          "version=$v" | Out-File -Append -FilePath $env:GITHUB_OUTPUT
+      - name: Package NSIS installer
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo packager -f nsis -r -o dist
+          $src = Get-ChildItem dist\*.exe | Where-Object { $_.Name -notmatch 'Nebula-Setup' } | Select-Object -First 1
+          if ($src) { Move-Item -Force $src.FullName (Join-Path dist "Nebula-Setup-$v-x64.exe") }
+          $target = Join-Path dist "Nebula-Setup-$v-x64.exe"
+          if (-not (Test-Path $target)) { throw "NSIS installer not produced: $target" }
+      - name: SHA-256 checksum (Windows)
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $exe = Join-Path dist "Nebula-Setup-$v-x64.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          "$hash  Nebula-Setup-$v-x64.exe" | Set-Content (Join-Path dist "SHA256SUMS-windows.txt")
+          Get-Content (Join-Path dist "SHA256SUMS-windows.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/Nebula-Setup-*-x64.exe
+            dist/SHA256SUMS-windows.txt
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Combine SHA-256 checksums
+        shell: bash
+        run: |
+          find artifacts -name 'SHA256SUMS-*.txt' -exec cat {} + > SHA256SUMS.txt
+          # strip any directory prefix from checksum lines
+          sed -i 's#  .*/#  #' SHA256SUMS.txt || true
+          sort -u SHA256SUMS.txt -o SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Nebula ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/linux/Nebula-*.deb
+            artifacts/linux/Nebula-*.AppImage
+            artifacts/windows/Nebula-Setup-*-x64.exe
+            SHA256SUMS.txt

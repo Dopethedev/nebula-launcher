@@ -1,0 +1,858 @@
+//! Iroh protocol for Nebula Friends. No server; a persistent `Endpoint` with
+//! `nebula-friends/1`. Messages are postcard-encoded; every message is framed
+//! with a 4-byte big-endian length. Friend requests, chat, presence, and world
+//! invites travel directly between launchers (relay fallback via Iroh).
+
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result};
+use iroh::{
+    Endpoint, EndpointAddr, SecretKey,
+    endpoint::{Connection, RecvStream, SendStream, presets},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+use super::model::{FriendsData, Presence};
+
+pub const FRIEND_ALPN: &[u8] = b"nebula-friends/1";
+const MAX_MESSAGE: usize = 64 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum FriendMsg {
+    /// "Add me as a friend" request.
+    Request { name: String, mc_username: String },
+    /// Accept an incoming request.
+    Accept { name: String, mc_username: String },
+    /// Decline an incoming request.
+    Decline,
+    /// Presence query.
+    PresenceQuery,
+    /// Presence response.
+    Presence {
+        online: bool,
+        in_game: bool,
+        name: String,
+    },
+    /// Chat message.
+    Chat { text: String, unix: u64 },
+    /// Chat ack (receiver got it).
+    ChatAck { unix: u64 },
+    /// Typing indicator.
+    Typing,
+    /// "Invite to my world": a Nebula world invite code (`nebula1:...`).
+    WorldInvite {
+        code: String,
+        name: String,
+        world: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: u64,
+    pub peer: String,
+    pub from_me: bool,
+    pub text: String,
+    pub unix: u64,
+}
+
+/// Events surfaced to the UI.
+#[derive(Clone, Debug)]
+pub enum FriendEvent {
+    RequestAdded {
+        name: String,
+    },
+    RequestAccepted {
+        name: String,
+    },
+    RequestDeclined,
+    Chat {
+        peer: String,
+        message: ChatMessage,
+    },
+    Typing {
+        peer: String,
+    },
+    PresenceChanged,
+    WorldInvite {
+        name: String,
+        world: String,
+        code: String,
+    },
+}
+
+#[derive(Clone, Default)]
+struct ChatStore {
+    messages: std::collections::HashMap<String, Vec<ChatMessage>>,
+    unread: std::collections::HashMap<String, usize>,
+    next_id: u64,
+}
+
+impl ChatStore {
+    fn load(directory: &std::path::Path) -> Self {
+        let mut store = Self::default();
+        let chats_dir = directory.join("chats");
+        if let Ok(entries) = std::fs::read_dir(&chats_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(messages) = serde_json::from_str::<Vec<ChatMessage>>(&text) else {
+                    continue;
+                };
+                let peer = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                store.next_id = store
+                    .next_id
+                    .max(messages.iter().map(|m| m.id + 1).max().unwrap_or(0));
+                store.messages.insert(peer, messages);
+            }
+        }
+        store
+    }
+
+    fn persist(&self, directory: &std::path::Path, peer: &str) {
+        let chats_dir = directory.join("chats");
+        let _ = std::fs::create_dir_all(&chats_dir);
+        let Some(messages) = self.messages.get(peer) else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string_pretty(messages) {
+            let _ = std::fs::write(
+                chats_dir.join(format!("{}.json", safe_peer_file(peer))),
+                json,
+            );
+        }
+    }
+}
+
+fn safe_peer_file(peer: &str) -> String {
+    peer.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Shared friends runtime.
+pub struct FriendsService {
+    pub endpoint: Endpoint,
+    pub data: Arc<RwLock<FriendsData>>,
+    chats: Arc<RwLock<ChatStore>>,
+    directory: PathBuf,
+    own_name: Arc<RwLock<String>>,
+    in_game: Arc<RwLock<bool>>,
+    task: tokio::task::JoinHandle<()>,
+    presence: tokio::task::JoinHandle<()>,
+}
+
+impl FriendsService {
+    pub async fn start(
+        secret_key: SecretKey,
+        directory: PathBuf,
+        own_name: String,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<FriendEvent>)> {
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(secret_key)
+            .alpns(vec![FRIEND_ALPN.to_vec()])
+            .bind()
+            .await
+            .context("Could not start Nebula friends networking.")?;
+        Self::start_with_endpoint(endpoint, directory, own_name).await
+    }
+
+    /// Build a service on an existing `Endpoint` (used by tests / custom setups).
+    pub async fn start_with_endpoint(
+        endpoint: Endpoint,
+        directory: PathBuf,
+        own_name: String,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<FriendEvent>)> {
+        let data = Arc::new(RwLock::new(FriendsData::load(&directory)));
+        let (events, receiver) = mpsc::unbounded_channel();
+        let service_state = ServiceState {
+            endpoint: endpoint.clone(),
+            data: data.clone(),
+            chats: Arc::new(RwLock::new(ChatStore::load(&directory))),
+            directory: directory.clone(),
+            own_name: Arc::new(RwLock::new(own_name.clone())),
+            in_game: Arc::new(RwLock::new(false)),
+            events: events.clone(),
+        };
+        let state_for_task = service_state.clone();
+        let task = tokio::spawn(async move { serve(state_for_task).await });
+        let presence = tokio::spawn(presence_loop(
+            endpoint.clone(),
+            data.clone(),
+            events.clone(),
+        ));
+        let service = Self {
+            endpoint,
+            data,
+            chats: service_state.chats.clone(),
+            directory,
+            own_name: service_state.own_name.clone(),
+            in_game: service_state.in_game.clone(),
+            task,
+            presence,
+        };
+        Ok((service, receiver))
+    }
+
+    pub fn id_string(&self) -> String {
+        self.endpoint.id().to_string()
+    }
+
+    pub fn my_addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    pub fn set_own_name(&self, name: &str) {
+        *self.own_name.write().expect("name poisoned") = name.to_owned();
+    }
+
+    pub fn set_in_game(&self, in_game: bool) {
+        *self.in_game.write().expect("in_game poisoned") = in_game;
+    }
+
+    fn persist(&self) {
+        let data = self.data.read().expect("friends poisoned").clone();
+        let _ = data.save(&self.directory);
+    }
+
+    /// Build a `nebula-friend1:` invite for adding us.
+    pub fn friend_invite(&self, name: &str) -> Result<String> {
+        super::invite::FriendInvite {
+            host: self.my_addr(),
+            name: name.to_owned(),
+        }
+        .encode()
+    }
+
+    /// Add a friend locally AND send them a request over Iroh.
+    pub async fn add_friend(&self, id: &str, name: &str, mc_username: &str) -> Result<()> {
+        let invite = super::invite::FriendInvite::parse(id)?;
+        let id_string = invite.id_string();
+        let display = if invite.name == "Friend" {
+            name.to_owned()
+        } else {
+            invite.name.clone()
+        };
+        let mc = if mc_username.trim().is_empty() {
+            display.clone()
+        } else {
+            mc_username.trim().to_owned()
+        };
+        let now = unix_now();
+        {
+            let mut data = self.data.write().expect("friends poisoned");
+            let _ = data.add_friend(&id_string, &display, &mc, now);
+        }
+        self.persist();
+        // best-effort send request; if offline, friend still added locally
+        let my_name = self.own_name.read().expect("name poisoned").clone();
+        let my_mc = self.own_name.read().expect("name poisoned").clone();
+        let _ = send_to(
+            &self.endpoint,
+            invite.host,
+            FriendMsg::Request {
+                name: my_name,
+                mc_username: my_mc,
+            },
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Accept an incoming request (adds friend + notifies them).
+    pub async fn accept(&self, id: &str) -> Result<()> {
+        let now = unix_now();
+        {
+            let mut data = self.data.write().expect("friends poisoned");
+            data.accept(id, now)?;
+        }
+        self.persist();
+        let my_name = self.own_name.read().expect("name poisoned").clone();
+        let my_mc = self.own_name.read().expect("name poisoned").clone();
+        if let Ok(parsed) = id.parse::<iroh::EndpointId>() {
+            let _ = send_to(
+                &self.endpoint,
+                EndpointAddr::new(parsed),
+                FriendMsg::Accept {
+                    name: my_name,
+                    mc_username: my_mc,
+                },
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Decline an incoming request + notify them.
+    pub async fn decline(&self, id: &str) -> Result<()> {
+        {
+            let mut data = self.data.write().expect("friends poisoned");
+            data.decline(id);
+        }
+        self.persist();
+        if let Ok(parsed) = id.parse::<iroh::EndpointId>() {
+            let _ = send_to(
+                &self.endpoint,
+                EndpointAddr::new(parsed),
+                FriendMsg::Decline,
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Notify a friend we are typing.
+    pub async fn send_typing(&self, id: &str) {
+        if let Ok(parsed) = id.parse::<iroh::EndpointId>() {
+            let _ = send_to(&self.endpoint, EndpointAddr::new(parsed), FriendMsg::Typing).await;
+        }
+    }
+
+    /// Send a chat message to a friend.
+    pub async fn send_chat(&self, id: &str, text: &str) -> Result<()> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let parsed = id
+            .parse::<iroh::EndpointId>()
+            .context("Invalid friend id.")?;
+        let unix = unix_now();
+        send_to(
+            &self.endpoint,
+            EndpointAddr::new(parsed),
+            FriendMsg::Chat {
+                text: text.to_owned(),
+                unix,
+            },
+        )
+        .await?;
+        self.record_chat(id, true, text, unix);
+        Ok(())
+    }
+
+    fn record_chat(&self, peer: &str, from_me: bool, text: &str, unix: u64) -> ChatMessage {
+        let mut chats = self.chats.write().expect("chats poisoned");
+        let id = chats.next_id;
+        chats.next_id += 1;
+        let message = ChatMessage {
+            id,
+            peer: peer.to_owned(),
+            from_me,
+            text: text.to_owned(),
+            unix,
+        };
+        chats
+            .messages
+            .entry(peer.to_owned())
+            .or_default()
+            .push(message.clone());
+        if !from_me {
+            *chats.unread.entry(peer.to_owned()).or_default() += 1;
+        }
+        let peer_key = peer.to_owned();
+        let snapshot = chats.clone();
+        drop(chats);
+        snapshot.persist(&self.directory, &peer_key);
+        message
+    }
+
+    pub fn messages(&self, peer: &str) -> Vec<ChatMessage> {
+        self.chats
+            .read()
+            .expect("chats poisoned")
+            .messages
+            .get(peer)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn unread(&self, peer: &str) -> usize {
+        self.chats
+            .read()
+            .expect("chats poisoned")
+            .unread
+            .get(peer)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn total_unread(&self) -> usize {
+        self.chats
+            .read()
+            .expect("chats poisoned")
+            .unread
+            .values()
+            .sum()
+    }
+
+    pub fn mark_read(&self, peer: &str) {
+        self.chats
+            .write()
+            .expect("chats poisoned")
+            .unread
+            .insert(peer.to_owned(), 0);
+    }
+
+    /// Send "Invite to my world" (a Nebula world invite code).
+    pub async fn send_world_invite(
+        &self,
+        id: &str,
+        code: &str,
+        my_name: &str,
+        world: &str,
+    ) -> Result<()> {
+        let parsed = id
+            .parse::<iroh::EndpointId>()
+            .context("Invalid friend id.")?;
+        send_to(
+            &self.endpoint,
+            EndpointAddr::new(parsed),
+            FriendMsg::WorldInvite {
+                code: code.to_owned(),
+                name: my_name.to_owned(),
+                world: world.to_owned(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+impl Drop for FriendsService {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.presence.abort();
+    }
+}
+
+#[derive(Clone)]
+struct ServiceState {
+    endpoint: Endpoint,
+    data: Arc<RwLock<FriendsData>>,
+    chats: Arc<RwLock<ChatStore>>,
+    directory: PathBuf,
+    own_name: Arc<RwLock<String>>,
+    in_game: Arc<RwLock<bool>>,
+    events: mpsc::UnboundedSender<FriendEvent>,
+}
+
+async fn serve(state: ServiceState) {
+    while let Some(incoming) = state.endpoint.accept().await {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Ok(Ok(connection)) = tokio::time::timeout(TIMEOUT, incoming).await {
+                let _ = handle_connection(connection, state).await;
+            }
+        });
+    }
+}
+
+async fn handle_connection(connection: Connection, state: ServiceState) -> Result<()> {
+    let peer_id = connection.remote_id().to_string();
+    // hold connection open, serve streams
+    while let Ok((send, recv)) = connection.accept_bi().await {
+        let state = state.clone();
+        let peer_id = peer_id.clone();
+        tokio::spawn(async move {
+            let _ = handle_stream(send, recv, state, peer_id).await;
+        });
+    }
+    Ok(())
+}
+
+async fn handle_stream(
+    mut send: SendStream,
+    mut recv: RecvStream,
+    state: ServiceState,
+    peer_id: String,
+) -> Result<()> {
+    let message = read_message(&mut recv).await?;
+    let response: Option<FriendMsg> = match message {
+        FriendMsg::Request { name, mc_username } => {
+            let added = {
+                let mut data = state.data.write().expect("friends poisoned");
+                let own = state.endpoint.id().to_string();
+                data.add_incoming(&peer_id, &name, &mc_username, &own)
+            };
+            let _ = state
+                .data
+                .read()
+                .expect("friends poisoned")
+                .clone()
+                .save(&state.directory);
+            if added {
+                let _ = state.events.send(FriendEvent::RequestAdded { name });
+            }
+            None
+        }
+        FriendMsg::Accept { name, mc_username } => {
+            {
+                let mut data = state.data.write().expect("friends poisoned");
+                let now = unix_now();
+                let _ = data.add_friend(&peer_id, &name, &mc_username, now);
+            }
+            let _ = state
+                .data
+                .read()
+                .expect("friends poisoned")
+                .clone()
+                .save(&state.directory);
+            let _ = state.events.send(FriendEvent::RequestAccepted { name });
+            None
+        }
+        FriendMsg::Decline => {
+            let _ = state.events.send(FriendEvent::RequestDeclined);
+            None
+        }
+        FriendMsg::PresenceQuery => {
+            let name = state.own_name.read().expect("name poisoned").clone();
+            let in_game = *state.in_game.read().expect("in_game poisoned");
+            Some(FriendMsg::Presence {
+                online: true,
+                in_game,
+                name,
+            })
+        }
+        FriendMsg::Typing => {
+            let _ = state.events.send(FriendEvent::Typing {
+                peer: peer_id.clone(),
+            });
+            None
+        }
+        FriendMsg::Chat { text, unix } => {
+            // store + notify; ack
+            let mut chats = state.chats.write().expect("chats poisoned");
+            let id = chats.next_id;
+            chats.next_id += 1;
+            let message = ChatMessage {
+                id,
+                peer: peer_id.clone(),
+                from_me: false,
+                text: text.clone(),
+                unix,
+            };
+            chats
+                .messages
+                .entry(peer_id.clone())
+                .or_default()
+                .push(message.clone());
+            *chats.unread.entry(peer_id.clone()).or_default() += 1;
+            let snapshot = chats.clone();
+            drop(chats);
+            snapshot.persist(&state.directory, &peer_id);
+            let _ = state.events.send(FriendEvent::Chat {
+                peer: peer_id.clone(),
+                message,
+            });
+            Some(FriendMsg::ChatAck { unix })
+        }
+        FriendMsg::WorldInvite { code, name, world } => {
+            let _ = state
+                .events
+                .send(FriendEvent::WorldInvite { name, world, code });
+            None
+        }
+        // responses arriving on a spawned stream are ignored here
+        _ => None,
+    };
+    if let Some(response) = response {
+        write_message(&mut send, &response).await?;
+    }
+    let _ = send.finish();
+    Ok(())
+}
+
+async fn send_to(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    message: FriendMsg,
+) -> Result<Option<FriendMsg>> {
+    let connection = tokio::time::timeout(TIMEOUT, endpoint.connect(addr, FRIEND_ALPN))
+        .await
+        .context("Friend did not respond.")?
+        .context("Could not reach friend.")?;
+    let (mut send, mut recv) = connection.open_bi().await?;
+    write_message(&mut send, &message).await?;
+    let _ = send.finish();
+    // read optional response (e.g. presence) with a short timeout
+    let response = tokio::time::timeout(Duration::from_millis(1500), read_message(&mut recv))
+        .await
+        .ok()
+        .and_then(|result| result.ok());
+    Ok(response)
+}
+
+async fn write_message(send: &mut SendStream, message: &FriendMsg) -> Result<()> {
+    let bytes = postcard::to_allocvec(message)?;
+    let len = u32::try_from(bytes.len()).context("message too large")?;
+    send.write_all(&len.to_be_bytes()).await?;
+    send.write_all(&bytes).await?;
+    Ok(())
+}
+
+async fn read_message(recv: &mut RecvStream) -> Result<FriendMsg> {
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > MAX_MESSAGE {
+        anyhow::bail!("invalid message length");
+    }
+    let mut bytes = vec![0u8; len];
+    recv.read_exact(&mut bytes).await?;
+    Ok(postcard::from_bytes(&bytes)?)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+async fn presence_of(endpoint: &Endpoint, id: &str) -> Presence {
+    let Ok(parsed) = id.parse::<iroh::EndpointId>() else {
+        return Presence::Offline;
+    };
+    match tokio::time::timeout(
+        TIMEOUT,
+        send_to(
+            endpoint,
+            EndpointAddr::new(parsed),
+            FriendMsg::PresenceQuery,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(Some(FriendMsg::Presence {
+            online, in_game, ..
+        }))) if online => {
+            if in_game {
+                Presence::InGame
+            } else {
+                Presence::Online
+            }
+        }
+        _ => Presence::Offline,
+    }
+}
+
+async fn presence_loop(
+    endpoint: Endpoint,
+    data: Arc<RwLock<FriendsData>>,
+    events: mpsc::UnboundedSender<FriendEvent>,
+) {
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        tick.tick().await;
+        let ids: Vec<String> = data
+            .read()
+            .expect("friends poisoned")
+            .friends
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let presence = presence_of(&endpoint, &id).await;
+            let mut guard = data.write().expect("friends poisoned");
+            if let Some(friend) = guard.friends.iter_mut().find(|f| f.id == id)
+                && friend.presence != presence
+            {
+                friend.presence = presence;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = events.send(FriendEvent::PresenceChanged);
+        }
+    }
+}
+
+/// Human-readable timestamp: "2:14 PM" today, "Yesterday 2:14 PM", or a date.
+pub fn format_time(unix: u64) -> String {
+    use chrono::{Duration, Local, TimeZone};
+    let Some(dt) = Local.timestamp_opt(unix as i64, 0).single() else {
+        return String::new();
+    };
+    let now = Local::now();
+    let day = dt.date_naive();
+    let today = now.date_naive();
+    let time = dt.format("%I:%M %p").to_string();
+    let time = time.strip_prefix('0').unwrap_or(&time).to_owned();
+    if day == today {
+        time
+    } else if day == today - Duration::days(1) {
+        format!("Yesterday {time}")
+    } else if day == today + Duration::days(1) {
+        format!("Tomorrow {time}")
+    } else if (today - day).num_days().abs() < 7 {
+        format!("{} {time}", dt.format("%a"))
+    } else {
+        format!("{} {time}", dt.format("%b %-d, %Y"))
+    }
+}
+
+#[cfg(test)]
+mod e2e_tests {
+    use super::*;
+    use iroh::RelayMode;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    async fn local_service(
+        name: &str,
+    ) -> Result<(
+        FriendsService,
+        mpsc::UnboundedReceiver<FriendEvent>,
+        tempfile::TempDir,
+    )> {
+        let directory = tempfile::tempdir()?;
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![FRIEND_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let (service, receiver) = FriendsService::start_with_endpoint(
+            endpoint,
+            directory.path().to_owned(),
+            name.to_owned(),
+        )
+        .await?;
+        Ok((service, receiver, directory))
+    }
+
+    async fn next_event(
+        rx: &mut mpsc::UnboundedReceiver<FriendEvent>,
+        predicate: impl Fn(&FriendEvent) -> bool,
+    ) -> FriendEvent {
+        for _ in 0..50 {
+            if let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                && predicate(&event)
+            {
+                return event;
+            }
+        }
+        panic!("expected event not received");
+    }
+
+    #[tokio::test]
+    async fn two_instances_add_friend_chat_and_world_invite() -> Result<()> {
+        let (alice, _alice_rx, _a) = local_service("Alice").await?;
+        let (bob, mut bob_rx, _b) = local_service("Bob").await?;
+
+        // Alice learns Bob's local address for a relay-less direct connection.
+        let mut bob_addr = bob.my_addr();
+        if let Some(port) = bob
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(SocketAddr::is_ipv4)
+            .map(|a| a.port())
+        {
+            bob_addr = iroh::EndpointAddr::new(bob.endpoint.id())
+                .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        }
+        let code = super::super::invite::FriendInvite {
+            host: bob_addr.clone(),
+            name: "Bob".to_owned(),
+        }
+        .encode()?;
+
+        // 1) add friend (sends request; Bob receives it)
+        alice.add_friend(&code, "Alice", "AliceMC").await?;
+        next_event(&mut bob_rx, |e| {
+            matches!(e, FriendEvent::RequestAdded { .. })
+        })
+        .await;
+        assert!(
+            bob.data
+                .read()
+                .expect("poisoned")
+                .incoming
+                .iter()
+                .any(|r| r.id == alice.id_string())
+        );
+
+        // accept -> friend on both sides
+        bob.accept(&alice.id_string()).await?;
+        assert!(
+            bob.data
+                .read()
+                .expect("poisoned")
+                .is_friend(&alice.id_string())
+        );
+
+        // 2) chat end to end
+        let alice_id = alice.id_string();
+        let bob_id = bob.id_string();
+        alice.send_chat(&bob_id, "hello nebula").await?;
+        let event = next_event(&mut bob_rx, |e| matches!(e, FriendEvent::Chat { .. })).await;
+        match event {
+            FriendEvent::Chat { message, .. } => assert_eq!(message.text, "hello nebula"),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            bob.messages(&alice_id).last().expect("message").text,
+            "hello nebula"
+        );
+        assert!(bob.unread(&alice_id) >= 1);
+        // history persisted per friend
+        assert!(!bob.messages(&alice_id).is_empty());
+
+        // 3) "Invite to my world": world invite card to Bob
+        //    (fake LAN world so worlds::Host::start can verify it)
+        let backend = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mc_port = backend.local_addr()?.port();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                if let Ok((mut socket, _)) = backend.accept().await {
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut socket).await;
+                }
+            }
+        });
+        let host = crate::worlds::Host::start(mc_port).await?;
+        let world_code = host.make_invite("Bob")?;
+        assert!(world_code.starts_with("nebula1:"));
+        alice
+            .send_world_invite(&bob_id, &world_code, "Alice", "world")
+            .await?;
+        let event = next_event(&mut bob_rx, |e| {
+            matches!(e, FriendEvent::WorldInvite { .. })
+        })
+        .await;
+        match event {
+            FriendEvent::WorldInvite { code, .. } => {
+                assert_eq!(code, world_code);
+                // existing private-world flow can parse it
+                let invite = crate::worlds::Invite::parse(&code)?;
+                assert_eq!(invite.name(), "Bob");
+            }
+            _ => unreachable!(),
+        }
+        backend_task.abort();
+        Ok(())
+    }
+}

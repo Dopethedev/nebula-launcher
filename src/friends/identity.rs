@@ -1,0 +1,103 @@
+//! Persistent Iroh identity. No server, no accounts: a launcher's friend
+//! identity is a stable `iroh::SecretKey` stored locally; the public
+//! `EndpointId` is what friends add.
+
+use std::fs;
+
+use anyhow::{Context, Result};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use iroh::{EndpointId, SecretKey};
+
+pub struct Identity {
+    secret_key: SecretKey,
+}
+
+impl Identity {
+    /// Load `<dir>/identity.key`, or generate + persist one.
+    pub fn load_or_create(directory: &std::path::Path) -> Result<Self> {
+        let path = directory.join("identity.key");
+        if let Some(secret_key) = read_key(&path) {
+            return Ok(Self { secret_key });
+        }
+        let secret_key = SecretKey::generate();
+        fs::create_dir_all(directory)
+            .with_context(|| format!("Could not create {}.", directory.display()))?;
+        let encoded = STANDARD.encode(secret_key.to_bytes());
+        // atomic-ish write; keep permissions tight
+        let temporary = directory.join(".identity.tmp");
+        fs::write(&temporary, encoded).context("Could not save Nebula identity.")?;
+        restrict_key_permissions(&temporary);
+        // Windows `rename` cannot replace an existing file; remove stale/invalid key first.
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(&path);
+        }
+        fs::rename(&temporary, &path).context("Could not save Nebula identity.")?;
+        restrict_key_permissions(&path);
+        Ok(Self { secret_key })
+    }
+
+    /// Clone of the secret key for building a persistent Iroh `Endpoint`.
+    pub fn secret_key(&self) -> SecretKey {
+        self.secret_key.clone()
+    }
+
+    /// Public identity shown to friends.
+    pub fn id(&self) -> EndpointId {
+        self.secret_key.public()
+    }
+
+    /// String form of the public id (for adding a friend).
+    pub fn id_string(&self) -> String {
+        self.id().to_string()
+    }
+}
+
+/// Keep the identity key readable only by the current user.
+///
+/// Unix: chmod `0600`. Windows has no Unix mode bits; NTFS ACLs already scope
+/// the file to its owner, so we simply clear the read-only attribute (the
+/// Windows equivalent of making it writable-by-owner-only fallback). Behind
+/// `#[cfg]`, no-op nowhere.
+fn restrict_key_permissions(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(metadata) = fs::metadata(path) {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+    }
+}
+
+fn read_key(path: &std::path::Path) -> Option<SecretKey> {
+    let encoded = fs::read_to_string(path).ok()?;
+    let bytes = STANDARD.decode(encoded.trim()).ok()?;
+    let array: [u8; 32] = bytes.try_into().ok()?;
+    Some(SecretKey::from_bytes(&array))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_is_persistent_and_public_id_is_stable() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = Identity::load_or_create(directory.path())?;
+        let id = first.id();
+        let second = Identity::load_or_create(directory.path())?;
+        assert_eq!(id, second.id());
+        assert!(!first.id_string().is_empty());
+        Ok(())
+    }
+}

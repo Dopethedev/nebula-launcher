@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "nebula_companion",
+  "version": "0.1.0",
+  "name": "Nebula Companion",
+  "description": "Open a private single-player world for Nebula invites.",
+  "environment": "client",
+  "mixins": ["nebula.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.16.14",
+    "minecraft": "1.21.1",
+    "java": ">=21"
+  }
+}

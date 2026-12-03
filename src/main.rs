@@ -1,0 +1,1600 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(feature = "microsoft_login")]
+mod auth;
+#[cfg(not(feature = "microsoft_login"))]
+mod auth {
+    //! Disabled stub. Real official Microsoft flow is in `src/auth.rs`, gated by `microsoft_login`.
+    use anyhow::{Result, bail};
+    pub struct MicrosoftAccount {
+        pub username: String,
+        pub uuid: String,
+    }
+    pub fn client_id() -> Result<String> {
+        bail!("microsoft_login feature disabled")
+    }
+    pub fn minecraft_token() -> Result<String> {
+        bail!("microsoft_login feature disabled")
+    }
+    pub async fn refresh(_client: &reqwest::Client) -> Result<MicrosoftAccount> {
+        bail!("microsoft_login feature disabled")
+    }
+}
+mod background;
+mod content;
+mod dashboard;
+mod first_run;
+mod friends;
+mod i18n;
+mod launcher;
+mod logging;
+mod mods_page;
+mod offline;
+mod paths;
+mod setup;
+mod setup_page;
+mod theme;
+mod world_page;
+mod worlds;
+
+use std::{path::Path, process::Child, time::Duration};
+
+use eframe::egui::{
+    self, Align, Button, Color32, Context, Frame, Layout, Margin, RichText, Stroke, TextEdit, Ui,
+    Vec2,
+};
+use launcher::{LaunchMode, Profile, valid_address};
+use setup_page::{Event as SetupEvent, SetupPage};
+use tokio::runtime::Runtime;
+use world_page::{Event as WorldEvent, WorldPage};
+
+const BACKGROUND: Color32 = theme::BACKGROUND;
+const PANEL: Color32 = theme::PANEL_BASE;
+const BORDER: Color32 = theme::GLASS_BORDER;
+const TEXT: Color32 = theme::TEXT;
+const MUTED: Color32 = theme::MUTED;
+const ACCENT: Color32 = theme::ACCENT;
+const PRIMARY: Color32 = theme::ACCENT_VIOLET;
+const ERROR: Color32 = theme::ERROR;
+
+fn main() -> eframe::Result {
+    // Reliability: rotating tracing log + crash report to logs folder.
+    let _log_guard = logging::init_logging();
+    logging::install_crash_handler();
+
+    // Single instance: hold an exclusive advisory lock on a data-dir file for
+    // the whole process lifetime. A second launch refuses to start.
+    let _instance_lock = match acquire_single_instance() {
+        Ok(lock) => lock,
+        Err(message) => {
+            // No console in release on Windows; use a native dialog.
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title(paths::APP_NAME)
+                .set_description(&message)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            return Ok(());
+        }
+    };
+
+    for dir in [
+        paths::data_dir(),
+        paths::config_dir(),
+        paths::cache_dir(),
+        paths::temp_dir(),
+        paths::logs_dir(),
+    ] {
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            eprintln!("Could not create {}: {error}", dir.display());
+        }
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1150.0, 740.0])
+            .with_min_inner_size([680.0, 470.0])
+            .with_app_id("com.nebula.launcher")
+            .with_icon(app_icon()),
+        // Use our `dirs`-based data dir instead of eframe's own defaults.
+        persistence_path: Some(paths::app_state_file()),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        paths::APP_NAME,
+        options,
+        Box::new(|creation| Ok(Box::new(Nebula::new(creation)?))),
+    )
+}
+
+/// Try to take an exclusive OS advisory lock; keep the file open on success.
+fn acquire_single_instance() -> Result<std::fs::File, String> {
+    let path = paths::instance_lock_file();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err("Nebula is already running".to_owned()),
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(format!("Could not lock {}: {e}", path.display()))
+        }
+    }
+}
+
+/// App icon (PNG bytes embedded in the binary; not Mojang/Microsoft art).
+fn app_icon() -> egui::IconData {
+    const ICON: &[u8] = include_bytes!("../assets/app-icon.png");
+    match image::load_from_memory(ICON) {
+        Ok(image) => {
+            let rgba = image.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }
+        }
+        Err(_) => egui::IconData {
+            rgba: vec![0; 4],
+            width: 1,
+            height: 1,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Page {
+    #[default]
+    Play,
+    Mods,
+    Worlds,
+    Friends,
+    Settings,
+}
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Play => "Play",
+            Self::Mods => "Mods & Modpacks",
+            Self::Worlds => "Worlds",
+            Self::Friends => "Friends",
+            Self::Settings => "Settings",
+        }
+    }
+
+    /// Header search placeholder, matching the page.
+    fn search_hint(self) -> &'static str {
+        match self {
+            Self::Play => "Find a world",
+            Self::Mods => "Search mods & modpacks",
+            Self::Worlds => "Find a world",
+            Self::Friends => "Search friends",
+            Self::Settings => "Search settings",
+        }
+    }
+}
+
+struct Nebula {
+    profile: Profile,
+    page: Page,
+    name: String,
+    address: String,
+    editing: Option<usize>,
+    message: Option<(String, bool)>,
+    child: Option<Child>,
+    worlds: WorldPage,
+    setup: SetupPage,
+    mods: mods_page::ModsPage,
+    runtime: Runtime,
+    /// Persistent Iroh identity for Friends (no accounts).
+    identity: Option<friends::identity::Identity>,
+    friends_service: Option<std::sync::Arc<friends::protocol::FriendsService>>,
+    friend_events: tokio::sync::mpsc::UnboundedReceiver<friends::protocol::FriendEvent>,
+    friend_name: String,
+    friend_add: String,
+    friend_mc: String,
+    chat_open: Option<String>,
+    chat_input: String,
+    typing: std::collections::HashMap<String, std::time::Instant>,
+    toasts: std::collections::VecDeque<Toast>,
+    friends_dir: std::path::PathBuf,
+    artwork: Option<egui::TextureHandle>,
+    world_shelf: dashboard::WorldShelf,
+    world_search: String,
+    first_run: first_run::FirstRun,
+    /// Friendly error dialog (Copy details + Open logs).
+    error_dialog: Option<logging::FriendlyError>,
+}
+
+impl Nebula {
+    fn new(creation: &eframe::CreationContext<'_>) -> std::io::Result<Self> {
+        let mut visuals = egui::Visuals::dark();
+        visuals.override_text_color = Some(TEXT);
+        visuals.extreme_bg_color = BACKGROUND;
+        visuals.selection.bg_fill = PRIMARY;
+        visuals.widgets.inactive.bg_fill = PANEL;
+        visuals.widgets.inactive.weak_bg_fill = PANEL;
+        visuals.widgets.hovered.bg_fill = BORDER;
+        visuals.widgets.hovered.weak_bg_fill = BORDER;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme::GLASS_BORDER_GLOW);
+        visuals.widgets.active.bg_fill = theme::GLASS_ELEVATED;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme::ACCENT_ICON);
+        visuals.widgets.open.bg_fill = BORDER;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        visuals.hyperlink_color = theme::ACCENT_ICON;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme::ACCENT_ICON);
+        visuals.window_fill = theme::PANEL_BASE;
+        visuals.panel_fill = BACKGROUND;
+        visuals.faint_bg_color = theme::PANEL_BASE;
+        visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.extreme_bg_color = theme::SIDEBAR;
+        creation.egui_ctx.set_visuals(visuals);
+        theme::install_fonts(&creation.egui_ctx);
+        creation.egui_ctx.global_style_mut(|style| {
+            style.spacing.item_spacing = Vec2::splat(theme::SPACING);
+            style.spacing.button_padding = Vec2::new(12.0, 7.0);
+            style.spacing.window_margin = Margin::same(theme::SPACING as i8);
+            style.spacing.menu_margin = Margin::same(theme::SPACING as i8);
+            style.text_styles.insert(
+                egui::TextStyle::Body,
+                egui::FontId::new(15.0 * theme::TEXT_SCALE, egui::FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Button,
+                egui::FontId::new(14.0 * theme::TEXT_SCALE, egui::FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                egui::TextStyle::Small,
+                egui::FontId::new(13.0 * theme::TEXT_SCALE, egui::FontFamily::Proportional),
+            );
+        });
+
+        let mut profile: Profile = creation
+            .storage
+            .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
+            .unwrap_or_else(|| Profile {
+                mode: LaunchMode::Offline,
+                ..Default::default()
+            });
+        let setup = SetupPage::new(&profile.offline);
+        let mods = mods_page::ModsPage::new(Some(paths::minecraft_dir()));
+        if mods.pack(profile.active_pack.as_deref()).is_none() {
+            profile.active_pack = None;
+        }
+        // persistent Iroh friend identity (no server, no accounts)
+        let friends_dir = paths::friends_dir();
+        let identity = friends::identity::Identity::load_or_create(&friends_dir).ok();
+
+        // build tokio runtime, then start friends service
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let own_name = profile.offline.username.trim().to_owned();
+        let (friends_service, friend_events) = if profile.friends_enabled
+            && let Some(identity) = &identity
+        {
+            let secret = identity.secret_key();
+            let dir = friends_dir.clone();
+            match runtime.block_on(friends::protocol::FriendsService::start(
+                secret, dir, own_name,
+            )) {
+                Ok((service, receiver)) => (Some(std::sync::Arc::new(service)), receiver),
+                Err(_) => (None, tokio::sync::mpsc::unbounded_channel().1),
+            }
+        } else {
+            (None, tokio::sync::mpsc::unbounded_channel().1)
+        };
+
+        let start_page = match std::env::var("NEBULA_PAGE").ok().as_deref() {
+            Some("worlds") => Page::Worlds,
+            Some("friends") => Page::Friends,
+            Some("mods") => Page::Mods,
+            Some("settings") => Page::Settings,
+            _ => Page::Play,
+        };
+        Ok(Self {
+            profile,
+            page: start_page,
+            name: String::new(),
+            address: String::new(),
+            editing: None,
+            message: None,
+            child: None,
+            worlds: WorldPage::default(),
+            setup,
+            mods,
+            identity,
+            friends_service,
+            friend_events,
+            friend_name: String::new(),
+            friend_add: String::new(),
+            friend_mc: String::new(),
+            chat_open: None,
+            chat_input: String::new(),
+            typing: std::collections::HashMap::new(),
+            toasts: std::collections::VecDeque::new(),
+            friends_dir,
+            artwork: background::load(&creation.egui_ctx),
+            world_shelf: dashboard::WorldShelf::default(),
+            world_search: String::new(),
+            first_run: first_run::FirstRun::new(),
+            error_dialog: None,
+            runtime,
+        })
+    }
+
+    fn navigate(&mut self, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.message = None;
+        }
+    }
+
+    fn friend_form(&mut self, ui: &mut Ui) {
+        ui.push_id("friend_form", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.editing.is_none() {
+                    ui.add(
+                        TextEdit::singleline(&mut self.name)
+                            .hint_text("Minecraft username")
+                            .desired_width(160.0)
+                            .margin(Margin::symmetric(8, 6))
+                            .char_limit(16),
+                    );
+                }
+                ui.add(
+                    TextEdit::singleline(&mut self.address)
+                        .hint_text("World address (optional)")
+                        .desired_width(220.0)
+                        .margin(Margin::symmetric(8, 6))
+                        .char_limit(260),
+                );
+                let label = if self.editing.is_some() {
+                    "Save address"
+                } else {
+                    "Add friend"
+                };
+                if ui.add(primary_button(label)).clicked() {
+                    self.save_friend();
+                }
+                if self.editing.is_some() && ui.button("Cancel").clicked() {
+                    self.clear_friend_fields();
+                }
+            });
+        });
+    }
+
+    fn save_friend(&mut self) {
+        if let Some(index) = self.editing {
+            let address = self.address.trim();
+            if !address.is_empty() && !valid_address(address) {
+                self.set_message(
+                    "Enter a server address such as play.example.net:25565.",
+                    true,
+                );
+                return;
+            }
+            self.profile.friends[index].address = address.to_owned();
+        } else if let Err(error) = self.profile.add_friend(&self.name, &self.address) {
+            self.set_message(error, true);
+            return;
+        }
+        self.clear_friend_fields();
+        self.message = None;
+    }
+
+    fn clear_friend_fields(&mut self) {
+        self.editing = None;
+        self.name.clear();
+        self.address.clear();
+    }
+
+    fn friend_list(&mut self, ui: &mut Ui) {
+        let mut edit = None;
+        let mut remove = None;
+        let mut join = None;
+
+        for (index, friend) in self.profile.friends.iter().enumerate() {
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&friend.name).strong());
+                    let address = if friend.address.is_empty() {
+                        "No saved world address"
+                    } else {
+                        &friend.address
+                    };
+                    ui.label(RichText::new(address).color(MUTED));
+                });
+
+                let can_join =
+                    !friend.address.is_empty() && self.can_launch() && !self.worlds.is_busy();
+                if ui
+                    .add_enabled(can_join, Button::new("Join world"))
+                    .on_disabled_hover_text(
+                        "Add a world address and configure your Minecraft profile.",
+                    )
+                    .clicked()
+                {
+                    join = Some(friend.address.clone());
+                }
+                if ui.button("Edit").clicked() {
+                    edit = Some(index);
+                }
+                if ui.button("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+        }
+
+        if let Some(index) = edit {
+            self.editing = Some(index);
+            self.address
+                .clone_from(&self.profile.friends[index].address);
+            self.message = None;
+        }
+        if let Some(index) = remove {
+            let friend = self.profile.friends.remove(index);
+            self.worlds.remove_friend(&friend.name);
+            self.clear_friend_fields();
+            self.message = None;
+        }
+        if let Some(address) = join {
+            self.launch(Some(&address));
+        }
+    }
+
+    /// Open the chat drawer with a friend (quick chat).
+    pub fn open_chat_with(&mut self, id: &str) {
+        if let Some(service) = &self.friends_service {
+            service.mark_read(id);
+        }
+        self.chat_open = Some(id.to_owned());
+        self.chat_input.clear();
+    }
+
+    /// Send a world invite to a friend, reusing the private-world flow.
+    pub fn invite_friend_to_world(&mut self, id: &str) {
+        let Some(service) = self.friends_service.clone() else {
+            return;
+        };
+        if !self.worlds.is_sharing() {
+            return;
+        }
+        let id = id.to_owned();
+        let mc_name = service
+            .data
+            .read()
+            .ok()
+            .and_then(|d| {
+                d.friends.iter().find(|f| f.id == id).map(|f| {
+                    if f.mc_username.trim().is_empty() {
+                        f.name.clone()
+                    } else {
+                        f.mc_username.clone()
+                    }
+                })
+            })
+            .unwrap_or_default();
+        if !launcher::valid_username(&mc_name) {
+            return;
+        }
+        let my_name = self.profile.offline.username.trim().to_owned();
+        let Some(Ok(code)) = self.worlds.make_world_invite(&mc_name) else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            let _ = service
+                .send_world_invite(&id, &code, &my_name, "world")
+                .await;
+        });
+    }
+
+    fn friends_page(&mut self, ui: &mut Ui) {
+        let Some(service) = self.friends_service.clone() else {
+            theme::glass_card(ui, |ui| {
+                ui.label(RichText::new("Friends unavailable.").color(MUTED));
+            });
+            self.saved_addresses(ui);
+            return;
+        };
+
+        // own identity + invite
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Your profile").size(21.0).strong());
+            ui.label(
+                RichText::new("Share your friend ID or an invite to keep in touch.").color(MUTED),
+            );
+            ui.add_space(theme::SPACING);
+            ui.label(RichText::new("Your friend ID").color(MUTED));
+            ui.horizontal(|ui| {
+                let id = service.id_string();
+                ui.label(RichText::new(truncate_id(&id)).size(13.0));
+                if ui.button("Copy ID").clicked() {
+                    ui.ctx().copy_text(id);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.friend_name)
+                        .hint_text("Your name")
+                        .desired_width(160.0)
+                        .margin(Margin::symmetric(8, 6)),
+                );
+                if ui.button("Copy invite").clicked() {
+                    service.set_own_name(self.friend_name.trim());
+                    if let Ok(code) = service.friend_invite(self.friend_name.trim()) {
+                        ui.ctx().copy_text(code);
+                    }
+                }
+            });
+        });
+
+        ui.add_space(theme::SPACING * 2.0);
+
+        // add friend
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Add a friend").size(18.0).strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.friend_add)
+                        .hint_text("Friend ID or nebula-friend1: invite")
+                        .desired_width(320.0)
+                        .margin(Margin::symmetric(8, 6))
+                        .char_limit(8300),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.friend_mc)
+                        .hint_text("Their Minecraft username")
+                        .desired_width(200.0)
+                        .margin(Margin::symmetric(8, 6))
+                        .char_limit(16),
+                );
+                let svc = service.clone();
+                let name = self.friend_name.clone();
+                let add = self.friend_add.trim().to_owned();
+                let mc = self.friend_mc.trim().to_owned();
+                if ui
+                    .add_enabled(!add.is_empty(), primary_button("Add friend"))
+                    .clicked()
+                {
+                    self.friend_add.clear();
+                    self.friend_mc.clear();
+                    self.runtime.spawn(async move {
+                        let _ = svc.add_friend(&add, &name, &mc).await;
+                    });
+                }
+            });
+        });
+
+        ui.add_space(theme::SPACING * 2.0);
+        self.friend_requests(ui, &service);
+        self.friends_list(ui, &service);
+
+        if let Some(peer) = self.chat_open.clone() {
+            self.chat_drawer(ui, &service, &peer);
+        }
+        self.saved_addresses(ui);
+    }
+
+    fn saved_addresses(&mut self, ui: &mut Ui) {
+        ui.add_space(10.0);
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::CollapsingHeader::new("Saved world addresses").show(ui, |ui| {
+                self.friend_form(ui);
+                self.friend_list(ui);
+            });
+        });
+    }
+
+    fn friend_requests(
+        &mut self,
+        ui: &mut Ui,
+        service: &std::sync::Arc<friends::protocol::FriendsService>,
+    ) {
+        let incoming = {
+            service
+                .data
+                .read()
+                .expect("friends poisoned")
+                .incoming
+                .clone()
+        };
+        if incoming.is_empty() {
+            return;
+        }
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Friend requests").size(18.0).strong());
+            for request in incoming {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&request.name).strong());
+                    ui.label(
+                        RichText::new(truncate_id(&request.id))
+                            .color(MUTED)
+                            .size(12.0),
+                    );
+                    let svc = service.clone();
+                    let id = request.id.clone();
+                    if ui.add(primary_button("Accept")).clicked() {
+                        self.runtime.spawn(async move {
+                            let _ = svc.accept(&id).await;
+                        });
+                    }
+                    let svc = service.clone();
+                    let id = request.id.clone();
+                    if ui.button("Decline").clicked() {
+                        self.runtime.spawn(async move {
+                            let _ = svc.decline(&id).await;
+                        });
+                    }
+                });
+            }
+        });
+        ui.add_space(theme::SPACING * 2.0);
+    }
+
+    fn friends_list(
+        &mut self,
+        ui: &mut Ui,
+        service: &std::sync::Arc<friends::protocol::FriendsService>,
+    ) {
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Friends").size(18.0).strong());
+                let unread = service.total_unread();
+                if unread > 0 {
+                    ui.label(
+                        RichText::new(format!("{unread} unread")).color(theme::ACCENT_MAGENTA),
+                    );
+                }
+            });
+            let friends = {
+                let mut data = service.data.read().expect("friends poisoned").clone();
+                data.online_first();
+                data.friends
+            };
+            if friends.is_empty() {
+                ui.label(RichText::new("No friends yet. Add one above.").color(MUTED));
+            }
+            for friend in friends {
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    // presence dot
+                    let (dot, color) = match friend.presence {
+                        friends::model::Presence::InGame => ("●", Color32::from_rgb(120, 220, 160)),
+                        friends::model::Presence::Online => ("●", Color32::from_rgb(120, 200, 255)),
+                        friends::model::Presence::Offline => ("○", MUTED),
+                    };
+                    ui.label(RichText::new(dot).color(color));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&friend.name).strong());
+                        ui.label(
+                            RichText::new(friend.presence.label())
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                    });
+                    let unread = service.unread(&friend.id);
+                    if unread > 0 {
+                        ui.label(RichText::new(format!("{unread}")).color(theme::ACCENT_MAGENTA));
+                    }
+                    let svc = service.clone();
+                    let id = friend.id.clone();
+                    if ui.button("Chat").clicked() {
+                        svc.mark_read(&id);
+                        self.chat_open = Some(id);
+                        self.chat_input.clear();
+                    }
+                    // Invite to my world: send a Nebula world invite card.
+                    let can_invite = self.worlds.is_sharing();
+                    let svc = service.clone();
+                    let id = friend.id.clone();
+                    let name = friend.name.clone();
+                    let mc_name = if friend.mc_username.trim().is_empty() {
+                        friend.name.clone()
+                    } else {
+                        friend.mc_username.clone()
+                    };
+                    let my_name = self.profile.offline.username.trim().to_owned();
+                    let invite_ready = can_invite && launcher::valid_username(&mc_name);
+                    if ui
+                        .add_enabled(invite_ready, Button::new("Invite to my world"))
+                        .on_disabled_hover_text(
+                            "Start hosting and check your friend's Minecraft username.",
+                        )
+                        .clicked()
+                        && let Some(result) = self.worlds.make_world_invite(&mc_name)
+                    {
+                        match result {
+                            Ok(code) => {
+                                self.runtime.spawn(async move {
+                                    let _ =
+                                        svc.send_world_invite(&id, &code, &my_name, "world").await;
+                                });
+                                self.set_message(format!("World invite sent to {name}."), false);
+                            }
+                            Err(error) => self.set_message(error.to_string(), true),
+                        }
+                    }
+                    let svc = service.clone();
+                    let id = friend.id.clone();
+                    if ui.button("Remove").clicked() {
+                        svc.data
+                            .write()
+                            .expect("friends poisoned")
+                            .remove_friend(&id);
+                        let _ = svc
+                            .data
+                            .read()
+                            .expect("friends poisoned")
+                            .clone()
+                            .save(&self.friends_dir);
+                    }
+                });
+            }
+        });
+    }
+
+    fn chat_drawer(
+        &mut self,
+        ui: &mut Ui,
+        service: &std::sync::Arc<friends::protocol::FriendsService>,
+        peer: &str,
+    ) {
+        ui.add_space(theme::SPACING * 2.0);
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Chat · {}", truncate_id(peer)))
+                        .size(16.0)
+                        .strong(),
+                );
+                if ui.button("Close").clicked() {
+                    self.chat_open = None;
+                }
+            });
+            ui.separator();
+            let messages = service.messages(peer);
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for message in &messages {
+                        let (align, color) = if message.from_me {
+                            (egui::Align::Max, theme::GLASS_ELEVATED)
+                        } else {
+                            (egui::Align::Min, theme::GLASS)
+                        };
+                        ui.with_layout(egui::Layout::top_down(align), |ui| {
+                            egui::Frame::new()
+                                .fill(color)
+                                .corner_radius(12.0)
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(&message.text).color(TEXT));
+                                    ui.label(
+                                        RichText::new(friends::protocol::format_time(message.unix))
+                                            .color(MUTED)
+                                            .size(10.0),
+                                    );
+                                });
+                        });
+                    }
+                    if messages.is_empty() {
+                        ui.label(RichText::new("No messages yet.").color(MUTED));
+                    }
+                });
+            ui.separator();
+            let typing = self
+                .typing
+                .get(peer)
+                .map(|t| t.elapsed().as_secs() < 4)
+                .unwrap_or(false);
+            if typing {
+                ui.label(
+                    RichText::new(format!("{} is typing…", truncate_id(peer)))
+                        .color(MUTED)
+                        .size(12.0),
+                );
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.chat_input)
+                        .hint_text("Message…")
+                        .desired_width(280.0)
+                        .margin(Margin::symmetric(8, 6)),
+                );
+                if response.changed() && !self.chat_input.trim().is_empty() {
+                    let svc = service.clone();
+                    let peer = peer.to_owned();
+                    self.runtime.spawn(async move {
+                        svc.send_typing(&peer).await;
+                    });
+                }
+                let send = ui.add(primary_button("Send")).clicked()
+                    || (response.lost_focus()
+                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)));
+                if send && !self.chat_input.trim().is_empty() {
+                    let text = self.chat_input.trim().to_owned();
+                    self.chat_input.clear();
+                    let svc = service.clone();
+                    let peer = peer.to_owned();
+                    self.runtime.spawn(async move {
+                        let _ = svc.send_chat(&peer, &text).await;
+                    });
+                }
+            });
+        });
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui) {
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Minecraft profile").size(22.0).strong());
+            let can_change = self.child.is_none()
+                && !self.worlds.is_busy()
+                && !self.worlds.is_sharing()
+                && !self.setup.is_busy()
+                && !self.mods.is_busy();
+            ui.add_enabled_ui(can_change, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let modes = vec![
+                        (LaunchMode::Prism, "Prism Launcher"),
+                        (LaunchMode::Offline, "Offline profile"),
+                    ];
+                    // Keep Microsoft UI hidden unless `microsoft_login` feature is enabled.
+                    #[cfg(feature = "microsoft_login")]
+                    let modes = {
+                        let mut modes = modes;
+                        modes.push((LaunchMode::Microsoft, "Microsoft account"));
+                        modes
+                    };
+                    for (mode, label) in modes {
+                        let selected = self.profile.mode == mode;
+                        let pill = Button::new(RichText::new(label).color(if selected {
+                            Color32::WHITE
+                        } else {
+                            MUTED
+                        }))
+                        .fill(if selected { ACCENT } else { theme::GLASS_ELEVATED })
+                        .stroke(Stroke::new(1.0_f32, theme::GLASS_BORDER))
+                        .corner_radius(255);
+                        if ui.add(pill).clicked() {
+                            self.profile.mode = mode;
+                        }
+                    }
+                });
+                ui.add_space(theme::SPACING);
+                ui.checkbox(
+                    &mut self.profile.reduce_motion,
+                    i18n::tr(&self.profile.language, "settings.reduce_motion"),
+                );
+
+                // Language-ready string key; `en` default. Full translations later.
+                ui.horizontal(|ui| {
+                    ui.label(i18n::tr(&self.profile.language, "settings.language"));
+                    ui.add(egui::TextEdit::singleline(&mut self.profile.language).desired_width(80.0));
+                });
+                // RAM (MiB) for Minecraft `-Xmx`; default based on machine RAM.
+                ui.horizontal(|ui| {
+                    ui.label(i18n::tr(&self.profile.language, "settings.ram"));
+                    ui.add(egui::Slider::new(&mut self.profile.offline.ram_mb, 512..=16384).step_by(512.0).suffix(" MiB"));
+                });
+                // Java path override (empty = auto-detect / managed).
+                field(
+                    ui,
+                    i18n::tr(&self.profile.language, "settings.java_path"),
+                    &mut self.profile.offline.java,
+                    "auto-detect Java 21",
+                );
+                // Game directory (separate from Minecraft install; real saves untouched).
+                field(
+                    ui,
+                    i18n::tr(&self.profile.language, "settings.game_dir"),
+                    &mut self.profile.offline.game_directory,
+                    "default",
+                );
+                // Phase 7: check for updates on start + from Settings.
+                ui.checkbox(
+                    &mut self.profile.check_for_updates,
+                    i18n::tr(&self.profile.language, "settings.check_updates"),
+                );
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.open_logs"))).clicked() {
+                        open_folder(&crate::paths::logs_dir());
+                    }
+                    if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.reset"))).clicked() {
+                        self.reset_launcher();
+                    }
+                });
+
+                // Friends transparency + opt-out.
+                ui.add_space(theme::SPACING);
+                ui.label(RichText::new(i18n::tr(&self.profile.language, "friends.note")).color(MUTED).size(13.0));
+                ui.checkbox(
+                    &mut self.profile.friends_enabled,
+                    i18n::tr(&self.profile.language, "friends.disable"),
+                );
+                match self.profile.mode {
+                    LaunchMode::Prism => {
+                        ui.label(RichText::new("Use a Minecraft account and instance already set up in Prism.").color(MUTED));
+                        field(ui, "Executable path", &mut self.profile.prism_path, "prismlauncher");
+                        #[cfg(target_os = "linux")]
+                        ui.label(RichText::new("Enter flatpak for a Flatpak installation.").color(MUTED));
+                        field(ui, "Instance ID", &mut self.profile.instance, "Instance folder name");
+                        ui.hyperlink_to(
+                            "Find your Prism instance ID",
+                            "https://prismlauncher.org/wiki/getting-started/command-line-interface/",
+                        );
+                    }
+                    LaunchMode::Microsoft => {
+                        // Microsoft sign-in UI is hidden unless `microsoft_login` is enabled.
+                        #[cfg(feature = "microsoft_login")]
+                        {
+                            ui.label(RichText::new("Sign in with Microsoft to play on online servers. Tokens are stored in your OS keychain; offline mode still works.").color(MUTED));
+                            ui.label(RichText::new(if self.profile.microsoft_username.is_empty() {
+                                "Not signed in".to_owned()
+                            } else {
+                                format!("Signed in as {}", self.profile.microsoft_username)
+                            }).color(MUTED));
+                            ui.horizontal(|ui| {
+                                if ui.add(primary_button("Sign in with Microsoft")).clicked() {
+                                    self.sign_in_microsoft();
+                                }
+                                if ui.add(Button::new("Sign out")).clicked() {
+                                    let _ = auth::logout();
+                                    self.profile.microsoft_username.clear();
+                                    self.profile.microsoft_uuid.clear();
+                                }
+                            });
+                            ui.label(RichText::new("Requires a registered Azure app id (NEBULA_MS_CLIENT_ID) and an owned Minecraft license.").color(MUTED).size(13.0));
+                            let offline = &mut self.profile.offline;
+                            field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
+                        }
+                    }
+                    LaunchMode::Offline => {
+                        ui.label(RichText::new("Manage your Minecraft 1.21.1 installation from Play.").color(MUTED));
+                        let offline = &mut self.profile.offline;
+                        field(ui, "Minecraft username", &mut offline.username, "Your offline username");
+                        egui::CollapsingHeader::new("Advanced paths").show(ui, |ui| {
+                            let mut changed = field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
+                            changed |= field(ui, "Version folder name", &mut offline.version, "1.21.1");
+                            changed |= field(ui, "Java 21 executable", &mut offline.java, "java");
+                            changed |= field(ui, "Game directory (optional)", &mut offline.game_directory, "Uses the installation directory by default");
+                            if changed {
+                                offline.managed_edition = None;
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    #[cfg(feature = "microsoft_login")]
+    fn sign_in_microsoft(&mut self) {
+        let client = match reqwest::Client::builder().https_only(true).build() {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_message(format!("HTTP client error: {e}"), true);
+                return;
+            }
+        };
+        let device = match self.runtime.block_on(auth::begin_device(&client)) {
+            Ok(d) => d,
+            Err(error) => {
+                self.set_message(format!("Microsoft sign-in failed: {error:#}"), true);
+                return;
+            }
+        };
+        self.set_message(
+            format!(
+                "{} (go to {}, enter code {})",
+                device.message, device.verification_uri, device.user_code
+            ),
+            false,
+        );
+        let _ = webbrowser_open(&device.verification_uri);
+        match self
+            .runtime
+            .block_on(auth::complete_device(&client, &device))
+        {
+            Ok(account) => {
+                self.profile.microsoft_username = account.username;
+                self.profile.microsoft_uuid = account.uuid;
+                self.set_message("Signed in with Microsoft.", false);
+            }
+            Err(error) => self.set_message(format!("Microsoft sign-in failed: {error:#}"), true),
+        }
+    }
+
+    fn show_error_dialog(&mut self, ctx: &egui::Context) {
+        let Some(error) = self.error_dialog.clone() else {
+            return;
+        };
+        let mut close = false;
+        egui::Window::new(error.title.clone())
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_size([460.0, 240.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&error.message).strong());
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&error.details)
+                                .color(MUTED)
+                                .size(13.0)
+                                .monospace(),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(Button::new("Copy details")).clicked() {
+                        ctx.copy_text(error.details.clone());
+                    }
+                    if ui.add(Button::new("Open logs")).clicked() {
+                        open_folder(&error.log_path);
+                    }
+                    if let Some(game_log) = &error.game_log
+                        && ui.add(Button::new("Open game log")).clicked()
+                    {
+                        let _ = std::process::Command::new(if cfg!(target_os = "windows") {
+                            "notepad"
+                        } else {
+                            "xdg-open"
+                        })
+                        .arg(game_log)
+                        .spawn();
+                    }
+                    if ui.add(Button::new("Close")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.error_dialog = None;
+        }
+    }
+
+    fn reset_launcher(&mut self) {
+        #[cfg(feature = "microsoft_login")]
+        let _ = auth::logout();
+        self.profile = launcher::Profile::default();
+        self.profile.first_run_complete = false;
+        self.page = Page::Play;
+        self.child = None;
+        self.message = None;
+        self.set_message("Launcher reset.", false);
+    }
+
+    fn can_launch(&self) -> bool {
+        self.child.is_none()
+            && !self.setup.is_busy()
+            && !self.mods.is_busy()
+            && if self.active_pack().is_some() {
+                launcher::valid_username(self.profile.offline.username.trim())
+            } else {
+                self.profile.is_configured()
+                    && !(self.profile.mode == LaunchMode::Offline
+                        && self.setup.needs_repair(&self.profile.offline))
+            }
+    }
+
+    fn active_pack(&self) -> Option<&content::Pack> {
+        if self.profile.mode == LaunchMode::Offline {
+            self.mods.pack(self.profile.active_pack.as_deref())
+        } else {
+            None
+        }
+    }
+
+    fn pack_profile(&self) -> anyhow::Result<Option<offline::OfflineProfile>> {
+        self.active_pack()
+            .map(|pack| pack.profile(&self.profile.offline.username))
+            .transpose()
+    }
+
+    fn fabric_game(&self) -> Option<&Path> {
+        let profile = &self.profile.offline;
+        profile
+            .game_dir()
+            .filter(|directory| profile.version.starts_with("fabric-loader-") && directory.is_dir())
+    }
+
+    fn mods_page(&mut self, ui: &mut Ui) {
+        let can_change = self.child.is_none()
+            && !self.worlds.is_busy()
+            && !self.worlds.is_sharing()
+            && !self.setup.is_busy();
+        let game = self.fabric_game().map(Path::to_owned);
+        let active = self.active_pack().map(|pack| pack.id.clone());
+        match self.mods.show(
+            ui,
+            &self.runtime,
+            game.as_deref(),
+            active.as_deref(),
+            can_change,
+        ) {
+            Some(mods_page::Action::SetupFabric) => {
+                self.profile.mode = LaunchMode::Offline;
+                self.profile.active_pack = None;
+                if let Some(event) = self.setup.start_fabric(&self.runtime) {
+                    self.setup_event(event);
+                }
+            }
+            Some(mods_page::Action::SelectPack(id)) => {
+                self.profile.mode = LaunchMode::Offline;
+                self.profile.active_pack = id;
+                self.navigate(Page::Play);
+            }
+            None => {}
+        }
+    }
+
+    fn setup_event(&mut self, event: SetupEvent) {
+        match event {
+            SetupEvent::Play => {
+                self.launch(None);
+            }
+            SetupEvent::Started => self.message = None,
+            SetupEvent::Ready(message) => self.set_message(message, false),
+            SetupEvent::Error(message) => self.set_message(message, true),
+        }
+    }
+
+    fn world_event(&mut self, event: WorldEvent) {
+        match event {
+            WorldEvent::Message(message, error) => self.set_message(message, error),
+            WorldEvent::Connected(address) => {
+                if !self.can_launch() {
+                    self.worlds.disconnect();
+                    self.set_message("Close the running game before joining an invite.", true);
+                } else if !self.launch(Some(&address)) {
+                    self.worlds.disconnect();
+                }
+            }
+        }
+    }
+
+    fn poll_friend_events(&mut self, ctx: &Context) {
+        if !self.profile.friends_enabled {
+            return; // Friends network turned off
+        }
+        if let Some(service) = &self.friends_service {
+            service.set_in_game(
+                self.worlds.is_sharing() || self.child.is_some() || self.worlds.is_busy(),
+            );
+        }
+        let mut repaint = false;
+        while let Ok(event) = self.friend_events.try_recv() {
+            repaint = true;
+            self.friend_event(event);
+        }
+        if repaint {
+            ctx.request_repaint();
+        }
+    }
+
+    fn friend_event(&mut self, event: friends::protocol::FriendEvent) {
+        use friends::protocol::FriendEvent::*;
+        match event {
+            RequestAdded { name } => self.toast(format!("{name} wants to be friends")),
+            RequestAccepted { name } => self.toast(format!("{name} accepted your request")),
+            RequestDeclined | PresenceChanged => {}
+            Typing { peer } => {
+                self.typing.insert(peer, std::time::Instant::now());
+            }
+            Chat { peer, message } => {
+                if !message.from_me {
+                    let who = truncate_id(&peer);
+                    self.toast(format!("New message from {who}"));
+                }
+            }
+            WorldInvite {
+                name, world, code, ..
+            } => {
+                self.toast(format!("{name} invited you to {world}"));
+                self.join_world_invite(code);
+            }
+        }
+    }
+
+    fn toast(&mut self, text: String) {
+        self.toasts.push_back(Toast {
+            text,
+            created: std::time::Instant::now(),
+        });
+        while self.toasts.len() > 4 {
+            self.toasts.pop_front();
+        }
+    }
+
+    fn join_world_invite(&mut self, code: String) {
+        match self.worlds.join_code(&self.runtime, &code, &self.profile) {
+            Ok(()) => {
+                self.page = Page::Worlds;
+                self.set_message("Joining world from a friend…".to_owned(), false);
+            }
+            Err(error) => self.set_message(error, true),
+        }
+    }
+
+    fn render_toasts(&mut self, ctx: &Context) {
+        let now = std::time::Instant::now();
+        self.toasts
+            .retain(|toast| now.duration_since(toast.created).as_secs() < 5);
+        if self.toasts.is_empty() {
+            return;
+        }
+        egui::Area::new(egui::Id::new("toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -50.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                for toast in &self.toasts {
+                    theme::glass_card(ui, |ui| {
+                        ui.label(RichText::new(&toast.text).color(TEXT));
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
+    fn set_message(&mut self, message: impl Into<String>, error: bool) {
+        let message = message.into();
+        self.message = Some((message.clone(), error));
+        if error {
+            tracing::error!(message = %message, "user-facing error");
+            let mut err = logging::FriendlyError::new(
+                "Something went wrong",
+                friendly_summary(&message),
+                message.clone(),
+            );
+            err.log_path = logging::logs_dir();
+            self.error_dialog = Some(err);
+        }
+    }
+
+    fn launch(&mut self, address: Option<&str>) -> bool {
+        // Refresh Microsoft token before launching online (keychain; no plaintext).
+        if self.profile.mode == LaunchMode::Microsoft
+            && let Ok(client) = reqwest::Client::builder().https_only(true).build()
+            && let Ok(account) = self.runtime.block_on(auth::refresh(&client))
+        {
+            self.profile.microsoft_username = account.username;
+            self.profile.microsoft_uuid = account.uuid;
+        }
+        let pack = self.pack_profile();
+        let result = pack
+            .as_ref()
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|pack| self.profile.launch(address, pack.as_ref()));
+        match result {
+            Ok(child) => {
+                self.child = Some(child);
+                self.set_message("Minecraft launch started.", false);
+                true
+            }
+            Err(error) => {
+                if self.profile.mode == LaunchMode::Offline
+                    && self.active_pack().is_none()
+                    && self.profile.offline.managed_edition.is_some()
+                {
+                    self.setup.mark_for_repair();
+                }
+                self.set_message(error, true);
+                false
+            }
+        }
+    }
+
+    fn launch_world(&mut self, world: &str) {
+        if !self.can_launch() || self.profile.mode != LaunchMode::Offline {
+            return;
+        }
+        let command = self.pack_profile().and_then(|pack| {
+            pack.as_ref()
+                .unwrap_or(&self.profile.offline)
+                .world_command(world)
+        });
+        match command.and_then(|mut command| Ok(command.spawn()?)) {
+            Ok(child) => {
+                self.child = Some(child);
+                self.set_message(format!("Opening {world}…"), false);
+            }
+            Err(error) => self.set_message(format!("{error:#}"), true),
+        }
+    }
+
+    fn game_log_path(&self) -> Option<std::path::PathBuf> {
+        self.profile
+            .offline
+            .game_dir()
+            .map(|g| g.join("logs").join("latest.log"))
+            .filter(|p| p.is_file())
+    }
+
+    fn poll_launcher(&mut self, ctx: &Context) {
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+
+        match child.try_wait() {
+            Ok(None) => ctx.request_repaint_after(Duration::from_secs(1)),
+            Ok(Some(status)) => {
+                self.child = None;
+                if self.profile.mode == LaunchMode::Offline || !status.success() {
+                    self.worlds.disconnect();
+                }
+                if !status.success() {
+                    self.set_message(
+                        format!("Minecraft crashed or exited with {status}. Check the game log."),
+                        true,
+                    );
+                    let game_log = self.game_log_path();
+                    if let Some(err) = &mut self.error_dialog {
+                        err.game_log = game_log;
+                    }
+                }
+            }
+            Err(error) => {
+                self.child = None;
+                self.set_message(format!("Could not check the launch process. {error}"), true);
+            }
+        }
+    }
+}
+
+impl eframe::App for Nebula {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let reduce_motion = self.profile.reduce_motion;
+        self.show_error_dialog(ui.ctx());
+
+        // First-run welcome wizard (offline default; Microsoft not included).
+        if !self.profile.first_run_complete {
+            // drive installer polling while in first-run
+            if let Some(event) = self
+                .setup
+                .poll(ui.ctx(), &self.runtime, &mut self.profile.offline)
+            {
+                self.setup_event(event);
+            }
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(theme::BACKGROUND)
+                        .inner_margin(Margin::same(24)),
+                )
+                .show_inside(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        let h = ui.available_height();
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width().min(620.0), h),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                if let Some(event) = self.first_run.show(
+                                    ui,
+                                    &mut self.profile,
+                                    &mut self.setup,
+                                    &self.runtime,
+                                ) {
+                                    self.setup_event(event);
+                                }
+                            },
+                        );
+                    });
+                });
+            return;
+        }
+        ui.ctx().global_style_mut(|style| {
+            style.animation_time = if reduce_motion { 0.0 } else { 0.16 };
+        });
+        egui::Panel::left("nebula_navigation")
+            .exact_size(155.0)
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .inner_margin(Margin::symmetric(12, 16)),
+            )
+            .show_inside(ui, |ui| self.navigation(ui));
+        egui::Panel::bottom("nebula_status")
+            .resizable(false)
+            .exact_size(28.0)
+            .show_separator_line(true)
+            .frame(
+                Frame::new()
+                    .fill(theme::SIDEBAR)
+                    .inner_margin(Margin::symmetric(14, 5)),
+            )
+            .show_inside(ui, |ui| self.status_bar(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .inner_margin(Margin::symmetric(24, 18))
+                    .fill(theme::BACKGROUND),
+            )
+            .show_inside(ui, |ui| {
+                let width = ui.available_width().min(1280.0);
+                let height = ui.available_height();
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, height),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(width);
+                            self.header(ui);
+                            ui.add_space(9.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt(self.page.label())
+                                .show(ui, |ui| match self.page {
+                                    Page::Play => self.play_page(ui),
+                                    Page::Mods => self.mods_page(ui),
+                                    Page::Worlds => {
+                                        let can_launch = self.can_launch();
+                                        let pack = self.pack_profile().ok().flatten();
+                                        if let Some(event) = self.worlds.show(
+                                            ui,
+                                            &self.runtime,
+                                            &self.profile,
+                                            pack.as_ref(),
+                                            can_launch,
+                                            self.setup.is_busy() || self.mods.is_busy(),
+                                        ) {
+                                            self.world_event(event);
+                                        }
+                                    }
+                                    Page::Friends => self.friends_page(ui),
+                                    Page::Settings => self.settings_page(ui),
+                                });
+                        },
+                    );
+                });
+            });
+        self.poll_launcher(ui.ctx());
+        if let Some(event) = self
+            .setup
+            .poll(ui.ctx(), &self.runtime, &mut self.profile.offline)
+        {
+            self.setup_event(event);
+            ui.ctx().request_repaint();
+        }
+        if let Some(event) = self.worlds.poll(ui.ctx(), &self.runtime) {
+            self.world_event(event);
+            ui.ctx().request_repaint();
+        }
+        let fabric = self.fabric_game().map(Path::to_owned);
+        if let Some(result) = self.mods.poll(ui.ctx(), &self.runtime, fabric.as_deref()) {
+            match result {
+                Ok(message) => self.set_message(message, false),
+                Err(error) => self.set_message(format!("{error:#}"), true),
+            }
+        }
+        self.poll_friend_events(ui.ctx());
+        self.render_toasts(ui.ctx());
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, eframe::APP_KEY, &self.profile);
+    }
+}
+
+fn field(ui: &mut Ui, label: &str, text: &mut String, hint: &str) -> bool {
+    ui.label(label);
+    ui.add(
+        TextEdit::singleline(text)
+            .hint_text(hint)
+            .desired_width(ui.available_width().min(470.0))
+            .margin(Margin::symmetric(8, 6)),
+    )
+    .changed()
+}
+
+fn primary_button(label: &str) -> Button<'_> {
+    Button::new(RichText::new(label).strong().color(Color32::WHITE))
+        .fill(PRIMARY)
+        .stroke(Stroke::new(1.0_f32, theme::GLASS_BORDER_GLOW))
+        .corner_radius(theme::CARD_RADIUS.saturating_sub(4))
+        .min_size(Vec2::new(0.0, 34.0))
+}
+
+fn truncate_id(id: &str) -> String {
+    let chars: Vec<char> = id.chars().collect();
+    if chars.len() > 18 {
+        let first: String = chars[..8].iter().collect();
+        let last: String = chars[chars.len() - 8..].iter().collect();
+        format!("{first}…{last}")
+    } else {
+        id.to_owned()
+    }
+}
+
+struct Toast {
+    text: String,
+    created: std::time::Instant,
+}
+
+/// Best-effort open a URL in the default browser. Cross-platform; no extra crate.
+#[cfg(feature = "microsoft_login")]
+fn webbrowser_open(url: &str) -> std::io::Result<()> {
+    let (cmd, args): (&str, Vec<String>) = if cfg!(target_os = "windows") {
+        (
+            "cmd",
+            vec!["/C".into(), "start".into(), "".into(), url.to_owned()],
+        )
+    } else if cfg!(target_os = "macos") {
+        ("open", vec![url.to_owned()])
+    } else {
+        ("xdg-open", vec![url.to_owned()])
+    };
+    std::process::Command::new(cmd)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Open a folder in the OS file manager. Cross-platform.
+fn open_folder(path: &std::path::Path) {
+    let _ = std::fs::create_dir_all(path);
+    let cmd = if cfg!(target_os = "windows") {
+        ("explorer", vec![path.display().to_string()])
+    } else if cfg!(target_os = "macos") {
+        ("open", vec![path.display().to_string()])
+    } else {
+        ("xdg-open", vec![path.display().to_string()])
+    };
+    let _ = std::process::Command::new(cmd.0).args(cmd.1).spawn();
+}
+
+/// Convert technical error text into a short readable summary for dialogs.
+fn friendly_summary(message: &str) -> String {
+    let first = message.lines().next().unwrap_or(message).trim();
+    let lower = first.to_ascii_lowercase();
+    if lower.contains("could not start java")
+        || lower.contains("not found") && lower.contains("java")
+    {
+        format!("Minecraft could not start Java. {first}")
+    } else if lower.contains("missing minecraft")
+        || lower.contains("damaged")
+        || lower.contains("corrupt")
+    {
+        format!("Game files are missing or damaged. {first} Use Repair installation.")
+    } else if lower.contains("mod") {
+        format!("A mod or modpack problem occurred. {first} Check the game log.")
+    } else if lower.contains("no internet") || lower.contains("timed out") {
+        format!("Network problem. {first}")
+    } else {
+        first.to_owned()
+    }
+}
