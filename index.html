@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Nebula Launcher — Minecraft 1.21.1 + Friends</title>
+  <style>
+    :root {
+      --bg: #0D0A17; --card: #150F22; --border: #2A2140;
+      --text: #ffffff; --muted: #A79FC0; --accent: #6D4AE0; --icon: #8B6CF0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 16px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .wrap { max-width: 880px; margin: 0 auto; padding: 48px 24px 64px; }
+    header { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+    .ring { width: 28px; height: 28px; border-radius: 50%; border: 2px solid var(--icon); position: relative; }
+    .ring::after { content: ""; position: absolute; inset: 8px; border-radius: 50%; background: var(--bg); }
+    h1 { font-size: 30px; margin: 0; }
+    .tag { color: var(--muted); margin: 4px 0 28px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+      padding: 28px; margin: 20px 0;
+    }
+    .download {
+      display: inline-block; background: var(--accent); color: #fff; text-decoration: none;
+      font-weight: 700; font-size: 20px; padding: 16px 32px; border-radius: 10px;
+      border: 1px solid var(--icon); transition: filter .15s, box-shadow .15s;
+    }
+    .download:hover { filter: brightness(1.12); box-shadow: 0 0 0 3px rgba(139,108,240,.35); }
+    .meta { color: var(--muted); font-size: 14px; margin-top: 12px; }
+    h2 { font-size: 20px; margin: 0 0 12px; }
+    ol, ul { padding-left: 20px; color: var(--muted); }
+    li { margin: 6px 0; }
+    code { background: #0D0A17; border: 1px solid var(--border); border-radius: 6px; padding: 2px 6px; color: var(--text); }
+    pre { background: #0D0A17; border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow:auto; color: var(--text); }
+    .muted { color: var(--muted); }
+    a { color: var(--icon); }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 640px) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header><div class="ring"></div><h1>Nebula Launcher</h1></header>
+    <p class="tag">Native Minecraft: Java Edition <strong>1.21.1</strong> launcher · offline usernames · serverless Friends · private worlds · Mods &amp; Modpacks. No accounts.</p>
+
+    <div class="card" style="text-align:center;">
+      <a class="download" href="downloads/Nebula-Launcher-0.1.0-linux-x86_64.tar.gz" download>
+        ⬇ Download
+      </a>
+      <div class="meta">Nebula Launcher 0.1.0 · Linux x86_64 · ~14 MB · <code>Nebula-Launcher-0.1.0-linux-x86_64.tar.gz</code></div>
+    </div>
+
+    <div class="card">
+      <h2>Install (no admin/sudo)</h2>
+      <pre>tar xzf Nebula-Launcher-0.1.0-linux-x86_64.tar.gz
+cd Nebula-Launcher-0.1.0-linux-x86_64
+./install.sh</pre>
+      <p class="muted">Then run <code>nebula-launcher</code>, or open <strong>Nebula Launcher</strong> from your app menu. Or run <code>./nebula-launcher</code> directly.</p>
+      <ul>
+        <li>Linux x86_64 desktop (X11 or Wayland); a GPU/driver that can run eframe/glow.</li>
+        <li>Internet for first install (Mojang 1.21.1 + Java 21 + Fabric loader) and to reach friends.</li>
+      </ul>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Play together</h2>
+        <ol>
+          <li>Both install Nebula and pick an offline username (3–16 letters/numbers/underscore).</li>
+          <li><strong>Friends → Copy friend ID</strong>; add each other.</li>
+          <li>Set each other's Minecraft username.</li>
+          <li>One picks <strong>Fabric</strong>, opens a world, <strong>Host or join</strong>, invites.</li>
+          <li>Friend accepts + joins with the <strong>exact</strong> username.</li>
+        </ol>
+        <p class="muted">Serverless, no accounts, no server. Real cross-network playtest needs <strong>two internet connections</strong>.</p>
+      </div>
+      <div class="card">
+        <h2>Everything inside</h2>
+        <ul>
+          <li>Minecraft 1.21.1 Vanilla / Fabric, easy install + repair, isolated profile, Prism import.</li>
+          <li>Private world invites; Friends chat/presence; quick invite.</li>
+          <li>Mods &amp; Modpacks: Modrinth + local <code>.jar</code> / <code>.mrpack</code>; per-pack isolation.</li>
+          <li>Your real Minecraft saves are kept separate + untouched.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Also runs on Windows</h2>
+      <p class="muted">The code is Windows-compatible. Build a <code>.exe</code> on Windows
+        (<code>build-windows.ps1</code> / <code>build-windows.bat</code> → <code>nebula-launcher.exe</code>,
+        needs Rust MSVC + Visual Studio Build Tools) or via <code>.github/workflows/windows-build.yml</code> CI.
+        See <code>WINDOWS.md</code>. Windows builds are produced on Windows/CI; not code-signed (SmartScreen warning).</p>
+    </div>
+
+    <p class="muted" style="margin-top:24px;">Local build, not code-signed, no auto-update. Can't visually verify for you; please test. See <code>README.txt</code> in the package.</p>
+  </div>
+</body>
+</html>
