@@ -1,0 +1,56 @@
+# Nebula Launcher — QA Checklist (Phase 8)
+
+Version from `Cargo.toml` (`0.1.0`). Run on **Windows 10 + Windows 11 + Ubuntu**. Mark Pass/Fail + notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
+
+**Disclaimer:** Nebula is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft. No Mojang/Microsoft logos or assets. Minecraft game files are downloaded at runtime from Mojang only, never bundled.
+
+## Preconditions
+- Fresh OS user / clean profile.
+- Clean data folder: Windows `%APPDATA%\nebulalauncher`, `%LOCALAPPDATA%\nebulalauncher`, `%APPDATA%\nebulalauncher\minecraft`, `\friends`, `\logs`, config; Linux `$XDG_DATA_HOME/nebulalauncher`, `$XDG_CONFIG_HOME/nebulalauncher`, `$XDG_CACHE_HOME/nebulalauncher` (`~/.local/share`, `~/.config`, `~/.cache` defaults). For isolated tests `XDG_DATA_HOME=$(mktemp -d) XDG_CONFIG_HOME=$(mktemp -d)`. 
+- No real Minecraft saves in the test profile; later verify `~/.minecraft/saves` / `%APPDATA%\.minecraft\saves` **untouched**.
+- Internet for install + downloads; **two internet connections for real Friends cross-network test**; offline mode test separate.
+
+## A. Clean install
+- [ ] **Windows 10** + **Windows 11**: download `Nebula-Setup-<v>-x64.exe`, verify `SHA256SUMS.txt`, run. SmartScreen unknown-publisher → "More info→Run anyway" (not signed). `currentUser` no admin. Start menu + desktop shortcuts; app icon. Uninstall available. **Ubuntu**: `.deb` `sudo dpkg -i Nebula-<v>-x86_64.deb`; or AppImage `chmod +x` + run (`--appimage-extract-and-run`). 
+- [ ] App launches; **single instance** second launch shows "Nebula is already running"; no console on Windows release.
+- [ ] `LICENSE`, `THIRD_PARTY_LICENSES`, disclaimer present; logs folder exists; rotating `tracing`.
+- [ ] `cargo fmt --check`, `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo build --locked`, `cargo build --release --locked`, `cargo packager`. 
+
+## B. First run (Phase 3)
+- [ ] Welcome shown; **offline default**; **choose username** (3–16); **no Microsoft** (unless `microsoft_login`); pick **RAM** (default machine); pick **game directory**; **install Minecraft 1.21.1**; **disk + internet preflight**; **Java 21 auto** (no user Java); progress; **Retry/Cancel**; "You're ready to play". 
+- [ ] Real saves untouched. `microsoft_login` hidden default. Friends note + can turn off.
+
+## C. Vanilla (offline)
+- [ ] Install Vanilla 1.21.1; `Play Minecraft ▶`; offline username exact; launch. `isolated profile`; repair re-verifies SHA-1; import no overwrite. 
+
+## D. Fabric mods
+- [ ] Fabric install; **Nebula Companion** `.jar`; add local `.jar`; **Modrinth** mod + **required deps**; **`fabric-loader` exact**; `.nebula-lan-port`; mods in isolated profile; no partial install; real mod launch. (real network tests `#[ignore]`.) `microsoft_login` off. 
+
+## E. Modpacks
+- [ ] `.mrpack` local + **Modrinth modpack**; required deps; **per-pack saves/mods/settings**; `Pack::profile`; `game-files`; `active_pack`; **Installed→Select for Play→Play after restart**; **switch back Vanilla**; no partial. Real `install_pack` + isolated tested; **real GUI selected-pack launch + restart + switch-back + Friends-after-pack not run**. CurseForge/other loaders excluded. 
+
+## F. Worlds / private worlds
+- [ ] Open single-player → LAN; **Fabric + Companion**; host; `.nebula-lan-port`; `setOnlineMode(false)`; `nebula1:` invite; **`name=mc_username` exact**; `worlds::revoke`/`stop_sharing`; Stop. **two-instance local E2E**; `companion/dist/nebula-companion-0.1.0.jar`. `world_name` not tracked; `worlds.status "Hosting a private world"`. 
+- [ ] `worlds` saved worlds; real saves untouched. `nebula1` username caveat. 
+
+## G. Friends (serverless)
+- [ ] **Friends tab**; **Copy friend ID**; `nebula-friend1:`; `nebula-friends/1`; persistent Iroh `SecretKey` `0600`/Windows; `friends.json`; `chats/<peer>.json`; add; `Request/Accept`; `Presence::Online/InGame/Offline`; **≤5**; **Chat**; per-friend chat; unread; `Typing`; `format_time`; toasts; **Invite to my world**; `WorldInvite`; MC username. **`friends_enabled`** note + off. 
+- [ ] **note**: connects directly + may use public relay. **two-instance local E2E** `two_instances_add_friend_chat_and_world_invite`; **real two-GUI + cross-internet relay not run** (needs two internet connections). 
+- [ ] No `microsoft_login` requirement; offline. 
+
+## H. Updates (Phase 7)
+- [ ] `check_for_updates`; GitHub Releases `latest`; `vX.Y.Z`; **Update available** + notes + Download; **SHA-256 verify `SHA256SUMS.txt`; no silent install**; offline non-fatal; `microsoft_login` unaffected. 
+
+## I. Uninstall + reset
+- [ ] Windows NSIS uninstaller / `apt remove` / AppImage delete. **Reset launcher**. Delete data folder → fresh first-run. No secrets in data; keychain only (`microsoft_login`); no plaintext tokens. Real saves `.minecraft` not removed. `logs`. 
+
+## J. Windows 10/11 + Ubuntu manual checklist (cannot verify here)
+- [ ] Real Windows 10 + 11; real GPU; **HiDPI 100/125/150/200%**; fonts; `windows_subsystem` no console; `keyring` if `microsoft_login`; `%APPDATA%`; NSIS; SmartScreen. 
+- [ ] Real Ubuntu; X11 + Wayland; `xdg-open`, `dpkg`, AppImage FUSE; `tracing`; `open_folder`. 
+- [ ] Real `microsoft_login` `microsoft_login=["dep:keyring"]` + Azure + owned MC + two internet. 
+- [ ] Real `gh` push `v0.1.0` + `windows-latest`/`ubuntu-latest` release CI. 
+- [ ] Pixel layout; can't image-input. 
+
+## Honest notes
+- Phase 1-7 verified here: `fmt`, `test`, `clippy`, `build`(+`--release`); Linux AppImage + `.deb` install + launch clean; contrast; `microsoft_login` both. **Not** real Windows GUI, not real update, not real Microsoft, not real `dpkg`, not CI-run, can't pixel-verify. 
+- `NEBULA_PAGE`, `nebula1`, `microsoft_login`, `XDG`, `%APPDATA%`. 

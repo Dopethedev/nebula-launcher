@@ -197,3 +197,46 @@ Phased plan from the user; one phase at a time. After each phase run
 
 ### Honest limitations
 - **GitHub Actions not run** (no GitHub repo pushed; no token; this Arch host no `dpkg`/NSIS). `windows-latest`/`ubuntu-latest` CI defined, not executed. Real `.exe` + release publishing require pushing tag on GitHub. **No signing**; SmartScreen. 
+
+
+## Phase 7 — Updates ✅ (implemented; checks green; real update not fetched)
+
+### `src/update.rs`
+- **On start** (and **Settings → Check for updates**) if `profile.check_for_updates` (Phase3, default true): `update::check_for_updates`. 
+- **GitHub Releases `latest`**: `https://api.github.com/repos/<repo>/releases/latest`, `Accept application/vnd.github+json`, `User-Agent`. `repo()` `CARGO_PKG_REPOSITORY` (`Cargo.toml repository https://github.com/Dopethedev/nebula-launcher`) + `NEBULA_REPOSITORY`; normalize. `tag_name`, `body`, `html_url`, `assets`. 
+- **Newer version**: `version_newer` semver-ish `v0.1.0`, `0.1.1`, `0.1.0.1`. `CURRENT_VERSION=CARGO_PKG_VERSION`. 
+- **"Update available" banner** (`egui::Panel::top`): tag + release notes + **Download** (one-click) + **View release** + **Dismiss**; **never update silently**; offline/timeout/no-asset **non-fatal**. `update_available`, `update_checked`. 
+- **One-click download + verify SHA-256 before installing**: `download_and_verify`. Fetches `SHA256SUMS.txt` (`CHECKSUMS_ASSET`); `expected_sha256` `sha256sum` format; `sha2::Sha256` + `hex`; **checksum mismatch / missing checksum → not install**; `setup::write_atomic`; saves `cache/updates`; `open_folder`; **tells user**; no auto-install. 
+- **OS asset**: Windows `Nebula-Setup-*-x64.exe`, Linux `.AppImage`/`.deb`, macOS dmg. 
+- **`microsoft_login`.** `webbrowser_open` no longer gated. 
+- **`check_for_updates` Settings**. 
+
+### Tests
+- `version_newer`, `repo_normalizes`, `expected_sha256_parses_sums`. `fmt`/`clippy`/`test` + `microsoft_login`. 
+
+### Checks
+- `cargo fmt --check` ✅ · `cargo test --locked` **23 passed, 0 failed, 2 ignored** ✅ · `cargo clippy --locked --all-targets -- -D warnings` ✅ · `cargo build --locked` ✅ · `--features microsoft_login` clippy ✅. 
+
+### Honest limitations
+- **Not fetched a real newer GitHub Release**; current `v0.1.0` not newer. Can't verify a real downloaded update + checksum install on Windows; can't click. Requires published release with matching asset + `SHA256SUMS.txt`. **No silent update**; one-click download then user installs. 
+
+
+## Phase 8 — Final quality pass ✅ (repo checks green; manual real-machine QA listed)
+
+### `QA_CHECKLIST.md`
+- Clean install, first run, vanilla, Fabric mods, modpacks, worlds/friends, uninstall; **Windows 10/11 + Ubuntu**; clean data; **real saves untouched**; SHA-256; `microsoft_login`; updates; `tracing`; **Friends two internet connections**; `nebula1`; `world_name`; `microsoft_login`; `dpkg`/AppImage; `windows-latest`+`ubuntu-latest`; pixel; honest not-verified.
+
+### `README.md`
+- screenshots `docs/screenshots/{play,friends,mods,worlds,settings}.png` (Xvfb; not pixel-verified); **Download** Releases; **Windows + Ubuntu install**; **`cargo fmt/clippy/test/build`, `cargo-packager`**; **troubleshooting**; **LICENSE** `THIRD_PARTY_LICENSES` `QA_CHECKLIST`. 
+
+### `LICENSE` + `THIRD_PARTY_LICENSES`
+- **MIT** `Cargo.toml license`. `cargo-about` **0.9.3** `about.toml` + `about.hbs` `--output-file`. **`THIRD_PARTY_LICENSES`** + embedded fonts `UFL/OFL/MIT`. 
+
+### Disclaimer
+- **Nebula is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft.** no Mojang logos/assets; Minecraft Mojang-only not bundled. `LICENSE`, `THIRD_PARTY`, README, `packager.copyright`, `QA`, `WINDOWS`. 
+
+### Checks
+- `cargo fmt --check` ✅ · `cargo test --locked` **23 passed, 0 failed, 2 ignored** ✅ · `cargo clippy --locked --all-targets -- -D warnings` ✅ · `cargo build --locked` + `cargo build --release --locked` ✅ · `cargo packager` · `microsoft_login`. 
+
+### Honest limitations
+- **No real Windows GUI test**, no real `dpkg`/NSIS/SmartScreen, no real update, no real `microsoft_login`, no real two-GUI/cross-internet Friends; can't pixel-verify. Screenshots headless not inspected. `cargo-about` generated; not `cargo-deny`. CI not run. `world_name`. `Cargo.lock`. 

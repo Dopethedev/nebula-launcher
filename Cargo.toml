@@ -3,6 +3,8 @@ name = "nebula-launcher"
 version = "0.1.0"
 edition = "2024"
 description = "A desktop launcher for Minecraft: Java Edition"
+repository = "https://github.com/Dopethedev/nebula-launcher"
+license = "MIT"
 
 [features]
 default = []

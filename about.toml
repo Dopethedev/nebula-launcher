@@ -1,0 +1,22 @@
+ignore-build-dependencies=true
+ignore-dev-dependencies=true
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSD-3-Clause-Clear",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "MIT-0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "Unlicense",
+    "Ubuntu-font-1.0",
+]

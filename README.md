@@ -1,7 +1,28 @@
 # Nebula Launcher
 
 Nebula is a Rust desktop launcher for Minecraft Java 1.21.1 with offline
-profiles and private world invites.
+profiles and private world invites. Native egui/eframe. **Linux + Windows.**
+
+> **Nebula is not an official Minecraft product and is not approved by or
+> associated with Mojang or Microsoft.** No Mojang/Microsoft logos or assets.
+> Minecraft game files are downloaded at runtime from **Mojang's official
+> servers**; nothing Mojang ships is bundled or redistributed. `Minecraft` is a
+> trademark of Mojang AB.
+
+**License:** MIT (`LICENSE`); **`THIRD_PARTY_LICENSES`** (`cargo-about`, `about.toml`); embedded fonts `assets/fonts/OFL.txt`,`UFL.txt`,`emoji-icon-font-mit-license.txt`; `LICENSE`. **`QA_CHECKLIST.md`.**
+
+## Download
+Latest: **https://github.com/Dopethedev/nebula-launcher/releases** (`vX.Y.Z`, `SHA256SUMS.txt`).
+- **Windows 10/11:** `Nebula-Setup-<version>-x64.exe`; **Ubuntu/Linux:** `Nebula-<version>-x86_64.deb`, `Nebula-<version>-x86_64.AppImage`. 
+
+## Screenshots
+_Headless-rendered on Xvfb; not pixel-verified (no image input)._
+
+![Play](docs/screenshots/play.png)
+![Friends](docs/screenshots/friends.png)
+![Mods](docs/screenshots/mods.png)
+![Worlds](docs/screenshots/worlds.png)
+![Settings](docs/screenshots/settings.png)
 
 ## Play Minecraft
 
@@ -136,3 +157,34 @@ Workflow then: `test` (windows+ubuntu) → `build-windows` + `build-linux` → `
 6. **Friends test needs two internet connections** (direct + optional public relay); offline profile works without. 
 
 **Not an official Minecraft product; not approved by or associated with Mojang or Microsoft.**
+
+## Install per OS
+### Windows 10 / 11
+Download `Nebula-Setup-<version>-x64.exe`; verify `SHA256SUMS.txt`; run; `currentUser` no admin; Start menu + desktop; uninstall. SmartScreen `More info→Run anyway` (not signed). `windows_subsystem=windows`. Data `%APPDATA%\nebulalauncher`, `%LOCALAPPDATA%\...`. `windows-latest` CI. See `WINDOWS.md`, `build-windows.ps1`, `package.ps1`. **`microsoft_login`** optional Cargo feature (default off).
+### Ubuntu / Linux
+`.deb` `sudo dpkg -i ...` / `apt install ./...`; or AppImage. `XDG`. `open_folder`. `dpkg`. 
+### Build from source
+```sh
+rustup component add rustfmt clippy
+cargo build --locked            # debug
+cargo build --release --locked  # release
+cargo run --locked
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+# packaging: cargo install cargo-packager --locked; sh package.sh; see `## Build installers / packages (Phase 5)`
+# `microsoft_login`: cargo build --features microsoft_login ...
+```
+Windows `cargo packager -f nsis -r`. 
+
+## Troubleshooting
+- **No internet / timeout:** `preflight`; `Retry`; offline installed game works; Friends needs network + optional relay. 
+- **Java:** auto Java 21 (Mojang) + detect; `Java path override`; `JAVA_HOME`. 
+- **Missing/damaged game files / bad mods:** **Repair installation**; hash re-download; readable error + game log. 
+- **Cancelled/corrupted downloads:** no partial; `Retry`. 
+- **Logs:** `Open logs folder`; `paths::logs_dir()`; `tracing` rotating; `crash-*.txt`; `Copy details`. 
+- **Second instance:** "Nebula is already running". 
+- **Real saves:** Nebula uses isolated dirs; `.minecraft` not overwritten. 
+- **Update:** `SHA256SUMS.txt`; `check_for_updates`. 
+- **Friends two connections.** `microsoft_login`. 
+**QA:** `QA_CHECKLIST.md`.

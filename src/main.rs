@@ -34,6 +34,7 @@ mod paths;
 mod setup;
 mod setup_page;
 mod theme;
+mod update;
 mod world_page;
 mod worlds;
 
@@ -215,6 +216,9 @@ struct Nebula {
     first_run: first_run::FirstRun,
     /// Friendly error dialog (Copy details + Open logs).
     error_dialog: Option<logging::FriendlyError>,
+    /// Phase 7: update available banner.
+    update_available: Option<update::UpdateInfo>,
+    update_checked: bool,
 }
 
 impl Nebula {
@@ -336,6 +340,8 @@ impl Nebula {
             world_search: String::new(),
             first_run: first_run::FirstRun::new(),
             error_dialog: None,
+            update_available: None,
+            update_checked: false,
             runtime,
         })
     }
@@ -924,6 +930,9 @@ impl Nebula {
                     &mut self.profile.check_for_updates,
                     i18n::tr(&self.profile.language, "settings.check_updates"),
                 );
+                if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.check_updates"))).clicked() {
+                    self.check_for_updates();
+                }
                 ui.horizontal(|ui| {
                     if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.open_logs"))).clicked() {
                         open_folder(&crate::paths::logs_dir());
@@ -1082,6 +1091,102 @@ impl Nebula {
             });
         if close {
             self.error_dialog = None;
+        }
+    }
+
+    /// Check GitHub Releases for a newer version (non-fatal). Show banner; never silent.
+    pub fn check_for_updates(&mut self) {
+        let client = match reqwest::Client::builder()
+            .https_only(true)
+            .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_message(format!("Update check failed: {e}"), true);
+                return;
+            }
+        };
+        match self.runtime.block_on(update::check_for_updates(&client)) {
+            Ok(Some(info)) => self.update_available = Some(info),
+            Ok(None) => self.update_available = None,
+            Err(_) => { /* offline/timeout: non-fatal */ }
+        }
+    }
+
+    fn show_update_banner(&mut self, ui: &mut Ui) {
+        let Some(info) = self.update_available.clone() else {
+            return;
+        };
+        egui::Panel::top("nebula_update_banner").show_inside(ui, |ui| {
+            egui::Frame::new()
+                .fill(crate::theme::ACCENT_VIOLET)
+                .corner_radius(8)
+                .inner_margin(8.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Update available: {}", info.tag))
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.label(
+                            RichText::new("never updated silently").color(egui::Color32::WHITE),
+                        );
+                        if !info.notes.trim().is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    info.notes.lines().take(3).collect::<Vec<_>>().join(" "),
+                                )
+                                .color(egui::Color32::WHITE)
+                                .size(13.0),
+                            );
+                        }
+                        if ui.add(Button::new("Download")).clicked() {
+                            self.download_update(info.clone());
+                        }
+                        if ui.add(Button::new("View release")).clicked() {
+                            let _ = webbrowser_open(&info.html_url);
+                        }
+                        if ui.add(Button::new("Dismiss")).clicked() {
+                            self.update_available = None;
+                        }
+                    });
+                });
+        });
+    }
+
+    /// One-click download + verify SHA-256; never install silently.
+    fn download_update(&mut self, info: update::UpdateInfo) {
+        let client = match reqwest::Client::builder()
+            .https_only(true)
+            .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_message(format!("Download failed: {e}"), true);
+                return;
+            }
+        };
+        match self
+            .runtime
+            .block_on(update::download_and_verify(&client, &info))
+        {
+            Ok(path) => {
+                let folder = path.parent().map(|p| p.to_path_buf());
+                self.set_message(
+                    format!(
+                        "Update verified (SHA-256). Saved {}. Open to install.",
+                        path.display()
+                    ),
+                    false,
+                );
+                if let Some(folder) = folder {
+                    open_folder(&folder);
+                }
+            }
+            Err(error) => self.set_message(format!("Update not installed: {error:#}"), true),
         }
     }
 
@@ -1379,6 +1484,15 @@ impl eframe::App for Nebula {
         let reduce_motion = self.profile.reduce_motion;
         self.show_error_dialog(ui.ctx());
 
+        // Phase 7: on start, check GitHub Releases (non-blocking-ish; never silent).
+        if !self.update_checked {
+            self.update_checked = true;
+            if self.profile.check_for_updates {
+                self.check_for_updates();
+            }
+        }
+        self.show_update_banner(ui);
+
         // First-run welcome wizard (offline default; Microsoft not included).
         if !self.profile.first_run_complete {
             // drive installer polling while in first-run
@@ -1546,7 +1660,6 @@ struct Toast {
 }
 
 /// Best-effort open a URL in the default browser. Cross-platform; no extra crate.
-#[cfg(feature = "microsoft_login")]
 fn webbrowser_open(url: &str) -> std::io::Result<()> {
     let (cmd, args): (&str, Vec<String>) = if cfg!(target_os = "windows") {
         (
