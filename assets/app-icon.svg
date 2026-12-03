@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Nebula Launcher custom icon. NOT Mojang/Microsoft art. -->
+  <rect width="256" height="256" rx="48" fill="#0D0A17"/>
+  <circle cx="128" cy="128" r="92" fill="none" stroke="#8B6CF0" stroke-width="20"/>
+  <circle cx="128" cy="128" r="44" fill="#150F22"/>
+  <circle cx="128" cy="128" r="14" fill="#FFFFFF"/>
+</svg>

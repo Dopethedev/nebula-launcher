@@ -38,6 +38,24 @@
   .btn.secondary{background:var(--card);color:var(--text);border-color:var(--border);font-weight:500;font-size:15px;padding:11px 18px}
   .row{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
 
+  /* smooth + images */
+  html{scroll-behavior:smooth}
+  img{max-width:100%;display:block;border-radius:12px;border:1px solid var(--border)}
+  .hero-img{position:relative;overflow:hidden;border-radius:16px;margin:28px 0;border:1px solid var(--border)}
+  .hero-img img{width:100%;height:340px;object-fit:cover;border:0;border-radius:0}
+  .hero-img .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(13,10,23,.25),rgba(13,10,23,.75));pointer-events:none}
+  .hero-img .cap{position:absolute;left:18px;bottom:14px;font-weight:600;text-shadow:0 1px 4px #000}
+  .gallery{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:20px 0}
+  .gallery img{height:200px;width:100%;object-fit:cover;transition:transform .35s ease,box-shadow .35s ease;box-shadow:0 2px 10px rgba(0,0,0,.35)}
+  .gallery img:hover{transform:translateY(-4px) scale(1.02);box-shadow:0 10px 24px rgba(0,0,0,.45)}
+  .card{transition:transform .25s ease,border-color .25s ease,background .25s ease}
+  .card:hover{transform:translateY(-3px);border-color:var(--icon)}
+  .btn{transition:filter .15s ease,transform .15s ease}.btn:hover{transform:translateY(-1px)}
+  @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+  .hero{animation:rise .5s ease both}
+  @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}.gallery img:hover,.card:hover,.btn:hover{transform:none}}
+  @media(max-width:720px){.gallery{grid-template-columns:1fr}.hero-img img{height:220px}}
+
   /* grids */
   .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:24px 0}
   .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:24px 0}
@@ -115,6 +133,12 @@
   </table>
 </section>
 
+<div class="hero-img">
+  <img src="assets/hero-blackhole.jpg" alt="Nebula custom hero artwork (not Mojang artwork)" />
+  <div class="shade"></div>
+  <div class="cap">Nebula — flat dark Minecraft 1.21.1 launcher</div>
+</div>
+
 <section id="features">
   <h2>Features</h2>
   <div class="grid3">
@@ -124,6 +148,18 @@
     <div class="card"><h3>Friends</h3><p>Serverless Iroh; <code>nebula-friend1:</code>; presence, chat, typing, invites. No server.</p></div>
     <div class="card"><h3>Private worlds</h3><p><code>nebula1:</code>; host from single-player; exact offline username; only host needs Fabric companion.</p></div>
     <div class="card"><h3>Mods &amp; Modpacks</h3><p>Modrinth + local <code>.jar</code>/<code>.mrpack</code>; required deps; per-pack isolation; switch back. Not CurseForge.</p></div>
+  </div>
+</section>
+
+<section id="shots">
+  <h2>Screenshots</h2>
+  <p class="muted">Nebula app screenshots (headless; not Mojang art; Minecraft content shown inside the launcher; not pixel-verified).</p>
+  <div class="gallery">
+    <img loading="lazy" src="assets/screenshots/play.png" alt="Nebula Play" />
+    <img loading="lazy" src="assets/screenshots/friends.png" alt="Nebula Friends" />
+    <img loading="lazy" src="assets/screenshots/mods.png" alt="Nebula Mods" />
+    <img loading="lazy" src="assets/screenshots/worlds.png" alt="Nebula Worlds" />
+    <img loading="lazy" src="assets/screenshots/settings.png" alt="Nebula Settings" />
   </div>
 </section>
 
