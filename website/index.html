@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Nebula Launcher</title>
-<meta name="description" content="A native Minecraft: Java Edition 1.21.1 launcher. Offline, serverless Friends, private worlds, Mods & Modpacks. Linux + Windows." />
+<meta name="description" content="A native Minecraft: Java Edition 1.21.1 launcher. Offline, private worlds, friends, mods. Linux + Windows." />
 <style>
   :root{
     --bg:#0D0A17; --card:#150F22; --border:#2A2140;
@@ -26,7 +26,11 @@
   nav a{color:var(--muted)}
 
   /* hero */
-  .hero{padding:64px 0 48px;text-align:center}
+  .hero{padding:64px 0 48px;text-align:center;position:relative;overflow:hidden}
+  /* faint black hole glow behind headline, subtle for readability (step 2) */
+  .hero::before{content:"";position:absolute;inset:-15%;z-index:-1;pointer-events:none;
+    background:url("assets/hero-blackhole.jpg") center/cover no-repeat;opacity:.16;filter:blur(4px)}
+  .hero>h1,.hero>.tag,.hero>.pills,.hero>.row{position:relative;z-index:1}
   h1{font-size:clamp(30px,5vw,44px);margin:0 0 12px;letter-spacing:-.02em}
   .tag{color:var(--muted);max-width:680px;margin:0 auto 24px;font-size:18px}
   .pills{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:0 0 28px}
@@ -56,10 +60,26 @@
   @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}.gallery img:hover,.card:hover,.btn:hover{transform:none}}
   @media(max-width:720px){.gallery{grid-template-columns:1fr}.hero-img img{height:220px}}
 
+  /* screenshots (step 1) */
+  .shot-main{max-width:920px;margin:24px auto;border-radius:16px;border:1px solid var(--border);
+    box-shadow:0 0 0 1px rgba(139,108,240,.25),0 12px 50px -12px rgba(139,108,240,.55);height:auto;display:block}
+  .shots-row{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;max-width:920px;margin:14px auto}
+  .shots-row img{border-radius:12px;border:1px solid var(--border);height:auto;width:100%}
+  @media(max-width:720px){.shots-row{grid-template-columns:1fr}}
+
   /* grids */
   .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:24px 0}
   .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:24px 0}
   @media(max-width:720px){.grid,.grid3{grid-template-columns:1fr}}
+  /* phones (step 7) */
+  @media(max-width:480px){
+    .wrap{padding:0 14px}
+    header{flex-direction:column;align-items:flex-start;gap:8px;position:static}
+    h1{font-size:28px}.tag{font-size:16px}.hero{padding:40px 0 32px}
+    .btn{width:100%;text-align:center}.row{flex-direction:column}
+    .shots-row,.grid,.grid3,.shots-row,.gallery{grid-template-columns:1fr}
+    .dl,.dl td,.dl th{font-size:14px}.secondary-link{width:100%;text-align:center;margin:6px 0 0}
+  }
   .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px}
   .card h2,.card h3{margin:0 0 8px;font-size:18px}
   .card p,.card li{color:var(--muted);margin:6px 0}
@@ -72,6 +92,15 @@
   .steps li{counter-increment:s;margin:10px 0;color:var(--muted);padding-left:34px;position:relative}
   .steps li::before{content:counter(s);position:absolute;left:0;top:0;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:13px;font-weight:700;display:grid;place-items:center}
 
+  /* downloads (step 5) */
+  .dl-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px;font-size:16px}
+  .dl-card h3{font-size:20px;margin:0 0 10px}
+  .dl-card ol{margin:10px 0 0;padding-left:22px;color:var(--muted);line-height:1.7}
+  .dl-card li{margin:4px 0}
+  .secondary-link{display:inline-block;margin:6px 8px 0 0;font-size:15px;color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:7px 12px;background:#0D0A17}
+  .secondary-link:hover{color:var(--text);border-color:var(--icon);text-decoration:none}
+  .dl-note{margin-top:10px;color:var(--muted);font-size:14px}
+  .dl-sha{margin-top:14px;font-size:14px}
   /* downloads table */
   .dl{width:100%;border-collapse:collapse;margin-top:12px;font-size:15px}
   .dl td,.dl th{border:1px solid var(--border);padding:10px 12px;text-align:left}
@@ -96,41 +125,50 @@
 
 <main class="hero">
   <h1>Minecraft 1.21.1, no fuss.</h1>
-  <p class="tag">A native, flat-dark launcher. Offline usernames — no account. Auto Java 21. Serverless Friends. Private worlds. Mods &amp; Modpacks. Linux + Windows.</p>
+  <p class="tag">Play Minecraft 1.21.1 with no account. Java installs itself. Private worlds and mods. On Windows or Linux.</p>
+  <img class="shot-main" src="images/play.png" alt="Nebula Play page" width="920" loading="eager" />
+  <div class="shots-row">
+    <img src="images/worlds.png" alt="Nebula Worlds" loading="lazy" />
+    <img src="images/friends.png" alt="Nebula Friends" loading="lazy" />
+    <img src="images/mods.png" alt="Nebula Mods and Modpacks" loading="lazy" />
+  </div>
   <div class="pills">
-    <span class="pill">Minecraft 1.21.1</span><span class="pill">Vanilla / Fabric</span>
-    <span class="pill">Offline</span><span class="pill">Serverless Friends</span>
-    <span class="pill">Private worlds</span><span class="pill">Mods &amp; Modpacks</span>
-    <span class="pill">Windows 10/11</span><span class="pill">Ubuntu / Linux</span>
+    <span class="pill">Offline play</span><span class="pill">Friends and invites</span>
+    <span class="pill">Mods &amp; Modpacks</span><span class="pill">Windows + Linux</span>
   </div>
   <div class="row">
     <a class="btn" href="#download">⬇ Download</a>
-    <a class="btn secondary" href="https://github.com/Dopethedev/nebula-launcher/releases">GitHub Releases</a>
   </div>
+  <p style="margin-top:12px"><a class="muted" href="https://github.com/Dopethedev/nebula-launcher/releases" style="font-size:14px">GitHub Releases</a></p>
 </main>
 
 <section id="download">
   <h2>Download</h2>
-  <p class="muted">Version 0.1.0. Pick your OS. Nothing Minecraft is bundled; the game + Java download at runtime from Mojang.</p>
+  <p class="muted">Version 0.1.0. Nothing Minecraft is bundled; the game and Java download at runtime from Mojang.</p>
   <div class="grid">
-    <div class="card">
+    <div class="dl-card">
       <h3>Windows 10 / 11</h3>
-      <p><a class="btn" href="https://github.com/Dopethedev/nebula-launcher/releases/latest/download/Nebula-Setup-0.1.0-x64.exe">⬇ Nebula-Setup-0.1.0-x64.exe</a></p>
-      <p class="muted">NSIS installer; no admin; Start menu + desktop; uninstaller. Not signed — SmartScreen “More info → Run anyway.” Verify <code>SHA256SUMS.txt</code>.</p>
+      <p><a class="btn" href="https://github.com/Dopethedev/nebula-launcher/releases/latest/download/Nebula-Setup-0.1.0-x64.exe">⬇ Download for Windows</a></p>
+      <ol>
+        <li>Download <code>Nebula-Setup-0.1.0-x64.exe</code>.</li>
+        <li>Run it; no admin needed.</li>
+        <li>Open Nebula, pick a name, install Minecraft.</li>
+      </ol>
+      <p class="dl-note">Windows may show an “unknown publisher” warning; the app is not signed. Choose <b>More info → Run anyway</b>.</p>
     </div>
-    <div class="card">
+    <div class="dl-card">
       <h3>Ubuntu / Linux</h3>
-      <p><a class="btn" href="downloads/Nebula-0.1.0-x86_64.AppImage">⬇ Nebula-0.1.0-x86_64.AppImage</a></p>
-      <p><a class="btn secondary" href="downloads/Nebula-0.1.0-x86_64.deb">.deb</a> <a class="btn secondary" href="downloads/Nebula-Launcher-0.1.0-linux-x86_64.tar.gz">tar.gz</a></p>
-      <p class="muted">AppImage <code>chmod +x</code> + run; <code>sudo dpkg -i ….deb</code>. Same artifacts on <a href="https://github.com/Dopethedev/nebula-launcher/releases">Releases</a>.</p>
+      <p><a class="btn" href="downloads/Nebula-0.1.0-x86_64.AppImage">⬇ Download AppImage</a></p>
+      <ol>
+        <li>Download <code>Nebula-0.1.0-x86_64.AppImage</code>.</li>
+        <li><code>chmod +x …</code>, then run it.</li>
+        <li>Open Nebula, pick a name, install Minecraft.</li>
+      </ol>
+      <a class="secondary-link" href="downloads/Nebula-0.1.0-x86_64.deb">.deb package</a>
+      <a class="secondary-link" href="downloads/Nebula-Launcher-0.1.0-linux-x86_64.tar.gz">tar.gz archive</a>
     </div>
   </div>
-  <table class="dl">
-    <tr><th>Artifact</th><th>OS</th><th>Verify</th></tr>
-    <tr><td><code>Nebula-Setup-0.1.0-x64.exe</code></td><td>Windows</td><td><code>Get-FileHash … -Algorithm SHA256</code></td></tr>
-    <tr><td><code>Nebula-0.1.0-x86_64.AppImage</code></td><td>Linux</td><td><code>sha256sum -c SHA256SUMS.txt</code></td></tr>
-    <tr><td><code>Nebula-0.1.0-x86_64.deb</code></td><td>Ubuntu</td><td><code>SHA256SUMS.txt</code></td></tr>
-  </table>
+  <p class="dl-sha">Check your download: <a href="https://github.com/Dopethedev/nebula-launcher/releases/latest/download/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
 </section>
 
 <section id="features">
@@ -139,7 +177,7 @@
     <div class="card"><h3>Simple first run</h3><p>Offline username → RAM → folder → install. “You're ready to play.” <b>No account.</b></p></div>
     <div class="card"><h3>Auto Java 21</h3><p>Uses system Java if suitable; else downloads Mojang runtime, checksum-verified. You don’t install Java.</p></div>
     <div class="card"><h3>Play</h3><p>Vanilla or Fabric 1.21.1, isolated profile, easy install/repair, Prism import. Real saves untouched.</p></div>
-    <div class="card"><h3>Friends</h3><p>Serverless Iroh; <code>nebula-friend1:</code>; presence, chat, typing, invites. No server.</p></div>
+    <div class="card"><h3>Friends</h3><p>Add friends, chat, and invite them to your world, with no account needed. Friends connect directly and may use public relay servers.</p></div>
     <div class="card"><h3>Private worlds</h3><p><code>nebula1:</code>; host from single-player; exact offline username; only host needs Fabric companion.</p></div>
     <div class="card"><h3>Mods &amp; Modpacks</h3><p>Modrinth + local <code>.jar</code>/<code>.mrpack</code>; required deps; per-pack isolation; switch back. Not CurseForge.</p></div>
   </div>
@@ -169,7 +207,7 @@
     <li>One picks <b>Fabric</b>, opens a world, <b>Host or join</b>, invites.</li>
     <li>Friend accepts; joins with the <b>exact</b> username. <i>Real cross-network test needs two internet connections.</i></li>
   </ol>
-  <p class="muted">Friends connects directly and may use public relay servers. No accounts. Turn off in Settings.</p>
+  <p class="muted">Add friends, chat, and invite them to your world, with no account needed. Friends connect directly and may use public relay servers. Turn off in Settings.</p>
 </section>
 
 <div class="disclaimer">
