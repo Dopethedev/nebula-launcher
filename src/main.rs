@@ -31,6 +31,7 @@ mod logging;
 mod mods_page;
 mod offline;
 mod paths;
+mod regression_tests;
 mod setup;
 mod setup_page;
 mod theme;
@@ -57,6 +58,14 @@ const MUTED: Color32 = theme::MUTED;
 const ACCENT: Color32 = theme::ACCENT;
 const PRIMARY: Color32 = theme::ACCENT_VIOLET;
 const ERROR: Color32 = theme::ERROR;
+
+/// Install the rustls crypto provider before any HTTP clients are created.
+/// Required when reqwest is built with "rustls-no-provider".
+/// Using the ring provider which is already a transitive dependency via rustls.
+/// Called by `main()` and by the regression test, so TLS setup lives in one place.
+pub fn init_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
 
 fn main() -> eframe::Result {
     // Reliability: rotating tracing log + crash report to logs folder.
@@ -101,6 +110,9 @@ fn main() -> eframe::Result {
         persistence_path: Some(paths::app_state_file()),
         ..Default::default()
     };
+
+    // Install the rustls crypto provider before any HTTP clients are created.
+    init_tls();
 
     eframe::run_native(
         paths::APP_NAME,
