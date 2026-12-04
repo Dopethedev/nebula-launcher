@@ -1,9 +1,20 @@
 //! Short first-run welcome wizard (Phase 3).
 //!
-//! Choose a username, pick RAM, pick a game directory, install the game, see
-//! "You're ready to play". **Offline profile is the default**; Microsoft sign-in
-//! is not in first-run (and is hidden unless `microsoft_login` is enabled).
-//! Your real Minecraft saves are never touched. Language-ready via `i18n::tr`.
+//! **5 ordered steps**: choose offline username → pick RAM (GB) → pick a game
+//! directory → install Minecraft 1.21.1 → ready.
+//!
+//! **Offline profile is the default**; Microsoft sign-in is not in first-run
+//! (hidden unless `microsoft_login` is enabled). Real Minecraft saves are never
+//! touched. Language-ready via `i18n::tr`.
+//!
+//! ## Button invariant (regression-tested)
+//! Every step renders its content **and** its buttons:
+//! - **Back** on every step except step 1,
+//! - **Next** (enabled only when the step is valid, with a short hint when it
+//!   isn't) on every non-final step,
+//! - **Finish** on the last step.
+//!
+//! No step can exist without a forward path.
 
 use eframe::egui::{self, Button, RichText, Ui};
 use tokio::runtime::Runtime;
@@ -11,11 +22,12 @@ use tokio::runtime::Runtime;
 use crate::{
     ERROR, MUTED, PRIMARY,
     i18n::tr,
-    launcher::{LaunchMode, valid_username},
+    launcher::{LaunchMode, Profile, valid_username},
     setup_page::{Event, SetupPage},
 };
 
-#[derive(Clone, Copy, PartialEq, Default)]
+/// The 5 ordered first-run steps.
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub enum Step {
     #[default]
     Username,
@@ -23,6 +35,63 @@ pub enum Step {
     GameDir,
     Install,
     Ready,
+}
+
+impl Step {
+    /// All steps in order. (Used by tests + "no step without forward path".)
+    pub const ALL: [Step; 5] = [
+        Step::Username,
+        Step::Ram,
+        Step::GameDir,
+        Step::Install,
+        Step::Ready,
+    ];
+
+    /// Total number of steps.
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// 1-based index for display.
+    pub fn index(self) -> usize {
+        match self {
+            Step::Username => 1,
+            Step::Ram => 2,
+            Step::GameDir => 3,
+            Step::Install => 4,
+            Step::Ready => 5,
+        }
+    }
+
+    /// Previous step, or `None` on step 1.
+    pub fn prev(self) -> Option<Step> {
+        match self {
+            Step::Username => None,
+            Step::Ram => Some(Step::Username),
+            Step::GameDir => Some(Step::Ram),
+            Step::Install => Some(Step::GameDir),
+            Step::Ready => Some(Step::Install),
+        }
+    }
+
+    /// Next step, or `None` on the last step.
+    pub fn next(self) -> Option<Step> {
+        match self {
+            Step::Username => Some(Step::Ram),
+            Step::Ram => Some(Step::GameDir),
+            Step::GameDir => Some(Step::Install),
+            Step::Install => Some(Step::Ready),
+            Step::Ready => None,
+        }
+    }
+
+    /// Step 1 has no Back.
+    pub fn is_first(self) -> bool {
+        matches!(self, Step::Username)
+    }
+
+    /// Last step (Ready) has Finish, not Next.
+    pub fn is_last(self) -> bool {
+        matches!(self, Step::Ready)
+    }
 }
 
 pub struct FirstRun {
@@ -36,11 +105,17 @@ impl FirstRun {
         }
     }
 
+    /// Current step (test only).
+    #[cfg(test)]
+    pub fn step(&self) -> Step {
+        self.step
+    }
+
     /// Returns `Some(Event)` from `SetupPage` (`Started`/`Ready`/`Error`).
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        profile: &mut crate::launcher::Profile,
+        profile: &mut Profile,
         setup: &mut SetupPage,
         runtime: &Runtime,
     ) -> Option<Event> {
@@ -60,6 +135,12 @@ impl FirstRun {
                         .strong(),
                 );
                 ui.label(RichText::new(tr(&lang, "first_run.subtitle")).color(MUTED));
+                // Step indicator, e.g. "Step 2 of 5"
+                ui.label(
+                    RichText::new(format!("Step {} of {}", self.step.index(), Step::COUNT))
+                        .color(MUTED)
+                        .size(12.0),
+                );
                 ui.add_space(16.0);
                 profile.mode = LaunchMode::Offline; // offline default
 
@@ -72,56 +153,46 @@ impl FirstRun {
                                 .desired_width(280.0)
                                 .char_limit(16),
                         );
-                        if !profile.offline.username.trim().is_empty()
-                            && !valid_username(profile.offline.username.trim())
-                        {
+                        // Short hint shown when Next can't be enabled.
+                        if !can_advance_step(self.step, profile, setup) {
                             ui.label(
-                                RichText::new(tr(&lang, "first_run.username_hint")).color(MUTED),
+                                RichText::new(tr(&lang, "first_run.username_hint"))
+                                    .color(MUTED)
+                                    .size(12.0),
                             );
-                        }
-                        ui.add_space(12.0);
-                        if ui
-                            .add_enabled(
-                                valid_username(profile.offline.username.trim()),
-                                primary(tr(&lang, "first_run.next")),
-                            )
-                            .clicked()
-                        {
-                            self.step = Step::Ram;
                         }
                     }
                     Step::Ram => {
                         ui.label(RichText::new(tr(&lang, "first_run.ram")).strong());
                         ui.label(RichText::new(tr(&lang, "first_run.ram_hint")).color(MUTED));
-                        let mut ram = profile.offline.ram_mb;
-                        ui.add(
-                            egui::Slider::new(&mut ram, 512..=16384)
-                                .step_by(512.0)
-                                .suffix(" MiB"),
-                        );
-                        profile.offline.ram_mb = ram;
-                        nav(ui, &lang, &mut self.step, Step::Username, Step::GameDir);
+                        render_ram_slider(ui, &mut profile.offline.ram_mb);
                     }
                     Step::GameDir => {
                         ui.label(RichText::new(tr(&lang, "first_run.gamedir")).strong());
                         ui.label(RichText::new(tr(&lang, "first_run.gamedir_hint")).color(MUTED));
                         let default = crate::paths::minecraft_dir().display().to_string();
-                        let mut dir = if profile.offline.game_directory.is_empty() {
-                            default.clone()
-                        } else {
-                            profile.offline.game_directory.clone()
-                        };
+                        if profile.offline.game_directory.trim().is_empty() {
+                            profile.offline.game_directory = default.clone();
+                        }
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut dir).desired_width(380.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut profile.offline.game_directory)
+                                    .desired_width(380.0),
+                            );
                             if ui.add(Button::new("Choose…")).clicked()
                                 && let Some(picked) = rfd::FileDialog::new().pick_folder()
                             {
-                                dir = picked.display().to_string();
+                                profile.offline.game_directory = picked.display().to_string();
                             }
                         });
-                        profile.offline.game_directory = dir;
                         // install directory = Nebula managed install; game dir chosen
-                        nav(ui, &lang, &mut self.step, Step::Ram, Step::Install);
+                        if !can_advance_step(self.step, profile, setup) {
+                            ui.label(
+                                RichText::new("Pick a game directory.")
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
+                        }
                     }
                     Step::Install => {
                         if setup.progress().is_some() {
@@ -133,19 +204,13 @@ impl FirstRun {
                         {
                             event = Some(ev);
                         }
-                        ui.add_space(12.0);
-                        if !setup.is_busy()
-                            && profile.offline.is_configured()
-                            && !setup.needs_repair(&profile.offline)
-                            && setup.last_error().is_none()
-                        {
-                            self.step = Step::Ready;
+                        if !can_advance_step(self.step, profile, setup) {
+                            ui.label(
+                                RichText::new("Finish installing Minecraft 1.21.1 to continue.")
+                                    .color(MUTED)
+                                    .size(12.0),
+                            );
                         }
-                        ui.horizontal(|ui| {
-                            if ui.add(Button::new(tr(&lang, "first_run.back"))).clicked() {
-                                self.step = Step::GameDir;
-                            }
-                        });
                     }
                     Step::Ready => {
                         ui.label(
@@ -154,12 +219,31 @@ impl FirstRun {
                                 .strong()
                                 .color(PRIMARY),
                         );
-                        ui.add_space(12.0);
-                        if ui.add(primary(tr(&lang, "first_run.start"))).clicked() {
-                            profile.first_run_complete = true;
-                        }
                     }
                 }
+
+                ui.add_space(12.0);
+                // ---- Navigation buttons: Back / Next / Finish ----
+                ui.horizontal(|ui| {
+                    if !self.step.is_first()
+                        && let Some(prev) = self.step.prev()
+                        && ui.add(Button::new(tr(&lang, "first_run.back"))).clicked()
+                    {
+                        self.step = prev;
+                    }
+                    if self.step.is_last() {
+                        if ui.add(primary(tr(&lang, "first_run.finish"))).clicked() {
+                            profile.first_run_complete = true;
+                        }
+                    } else if let Some(next_step) = self.step.next() {
+                        let enabled = can_advance_step(self.step, profile, setup);
+                        let response =
+                            ui.add_enabled(enabled, primary(tr(&lang, "first_run.next")));
+                        if enabled && response.clicked() {
+                            self.step = next_step;
+                        }
+                    }
+                });
 
                 if let Some(error) = setup.last_error() {
                     ui.add_space(8.0);
@@ -171,20 +255,244 @@ impl FirstRun {
     }
 }
 
+/// Pure validity check for a step (drives **Next** enabled state + hints).
+pub fn can_advance_step(step: Step, profile: &Profile, setup: &SetupPage) -> bool {
+    match step {
+        Step::Username => valid_username(profile.offline.username.trim()),
+        Step::Ram => {
+            let mb = profile.offline.ram_mb;
+            mb >= crate::offline::RAM_MIN_MB && mb <= crate::offline::ram_max_mb()
+        }
+        Step::GameDir => !profile.offline.game_directory.trim().is_empty(),
+        Step::Install => {
+            !setup.is_busy()
+                && profile.offline.is_configured()
+                && !setup.needs_repair(&profile.offline)
+                && setup.last_error().is_none()
+        }
+        Step::Ready => true,
+    }
+}
+
+/// RAM slider in **GB** (0.5 steps, min 2 GB, max ~75% system RAM); stored in MB.
+pub fn render_ram_slider(ui: &mut Ui, ram_mb: &mut u32) {
+    let min_gb = crate::offline::RAM_MIN_MB as f64 / 1024.0;
+    let max_gb = crate::offline::ram_max_gb().max(min_gb);
+    // normalize stored value
+    *ram_mb = crate::offline::clamp_ram_mb(*ram_mb);
+    let mut gb = *ram_mb as f64 / 1024.0;
+    let slider = egui::Slider::new(&mut gb, min_gb..=max_gb)
+        .step_by(0.5)
+        .suffix(" GB");
+    ui.add(slider);
+    // store back in MB (0.5 GB = 512 MB steps)
+    let mb = (gb * 1024.0).round() as u32;
+    *ram_mb = crate::offline::clamp_ram_mb(mb);
+    // display: "4 GB of 16 GB" + recommendation
+    ui.label(
+        RichText::new(crate::offline::format_ram_amount(*ram_mb))
+            .color(MUTED)
+            .size(12.0),
+    );
+    ui.label(
+        RichText::new(crate::offline::ram_recommended_hint())
+            .color(MUTED)
+            .size(12.0),
+    );
+}
+
 fn primary(label: &str) -> Button<'_> {
     Button::new(RichText::new(label).strong().color(egui::Color32::WHITE))
         .fill(PRIMARY)
         .corner_radius(8)
 }
 
-fn nav(ui: &mut Ui, lang: &str, step: &mut Step, back: Step, next: Step) {
-    ui.add_space(12.0);
-    ui.horizontal(|ui| {
-        if ui.add(Button::new(tr(lang, "first_run.back"))).clicked() {
-            *step = back;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+
+    struct UiState {
+        profile: Profile,
+        setup: SetupPage,
+        first: FirstRun,
+        rt: tokio::runtime::Runtime,
+    }
+
+    fn harness() -> Harness<'static, UiState> {
+        let profile = Profile::default();
+        let setup = SetupPage::new(&profile.offline);
+        let state = UiState {
+            profile,
+            setup,
+            first: FirstRun::new(),
+            rt: tokio::runtime::Runtime::new().expect("tokio runtime"),
+        };
+        Harness::new_ui_state(
+            |ui: &mut egui::Ui, s: &mut UiState| {
+                s.first.show(ui, &mut s.profile, &mut s.setup, &s.rt);
+            },
+            state,
+        )
+    }
+
+    /// `query_by_label` returns `Some` if a widget with this exact label exists.
+    fn has(harness: &Harness<'static, UiState>, label: &str) -> bool {
+        harness.query_by_label(label).is_some()
+    }
+
+    fn click(harness: &mut Harness<'static, UiState>, label: &str) {
+        harness.get_by_label(label).click();
+        harness.run();
+    }
+
+    /// Assert every step in `Step::ALL` has a forward path: Next (non-last) or
+    /// Finish (last). No first-run step can exist without a forward path.
+    #[test]
+    fn no_first_run_step_without_forward_path() {
+        assert_eq!(Step::COUNT, 5);
+        assert_eq!(
+            Step::ALL,
+            [
+                Step::Username,
+                Step::Ram,
+                Step::GameDir,
+                Step::Install,
+                Step::Ready,
+            ]
+        );
+        for step in Step::ALL {
+            let forward = step.is_last() || step.next().is_some();
+            assert!(forward, "step {step:?} has no forward path");
+            // Back except on step 1
+            if step.is_first() {
+                assert!(step.prev().is_none());
+            } else {
+                assert!(step.prev().is_some(), "step {step:?} missing Back");
+            }
         }
-        if ui.add(primary(tr(lang, "first_run.next"))).clicked() {
-            *step = next;
+        // ordering + numbering
+        for (i, step) in Step::ALL.iter().enumerate() {
+            assert_eq!(step.index(), i + 1);
         }
-    });
+    }
+
+    /// Walk the whole wizard as a user would. Each step renders its content +
+    /// correct buttons (Back except step 1, Next when valid, Finish last).
+    /// Clicking Next (enabling validity) reaches the final screen.
+    #[test]
+    fn first_run_flow_clicking_next_reaches_final_screen() {
+        let mut h = harness();
+        h.run();
+
+        // ---- Step 1: Username. No Back. Next disabled until valid. ----
+        assert!(h.state().first.step() == Step::Username);
+        assert!(has(&h, "Next"), "step1 should have Next");
+        assert!(!has(&h, "Back"), "step1 must NOT have Back");
+        assert!(!has(&h, "Finish"), "step1 must NOT have Finish");
+        // Next disabled with empty username
+        let next = h.get_by_label("Next");
+        assert!(
+            next.accesskit_node().is_disabled(),
+            "Next disabled when username invalid"
+        );
+
+        // type a username
+        h.get_by_role(egui::accesskit::Role::TextInput).click();
+        h.get_by_role(egui::accesskit::Role::TextInput)
+            .type_text("PlayerOne");
+        h.run();
+
+        // step1 content
+        assert!(has(&h, "Choose an offline username"));
+        click(&mut h, "Next");
+
+        // ---- Step 2: RAM. Back + Next. ----
+        assert!(h.state().first.step() == Step::Ram);
+        assert!(has(&h, "Back"));
+        assert!(has(&h, "Next"));
+        assert!(!has(&h, "Finish"));
+        // RAM shown in GB, not MiB
+        assert!(!has(&h, "MiB"));
+        // value 4096 MB stored -> shows "4 GB"; default likely 4-ish
+        let _ = h.state().profile.offline.ram_mb;
+        click(&mut h, "Next");
+
+        // ---- Step 3: Game folder. Back + Next. ----
+        assert!(h.state().first.step() == Step::GameDir);
+        assert!(has(&h, "Back"));
+        assert!(has(&h, "Next"));
+        assert!(has(&h, "Choose…"));
+        click(&mut h, "Next");
+
+        // ---- Step 4: Install. Back + Next (gated on valid install). ----
+        assert!(h.state().first.step() == Step::Install);
+        assert!(has(&h, "Back"));
+        // make install valid for the test (configured + no repair + not busy + no error)
+        {
+            let s = h.state_mut();
+            s.profile.offline.install_directory = "/tmp/nebula-test".to_owned();
+            s.profile.offline.managed_edition = None;
+        }
+        h.run();
+        assert!(has(&h, "Next"), "Install step must have Next");
+        // Next must be enabled now that the install is valid
+        assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
+        click(&mut h, "Next");
+
+        // ---- Step 5: Ready. Back + Finish. No Next. ----
+        assert!(
+            h.state().first.step() == Step::Ready,
+            "clicking Next reaches final screen"
+        );
+        assert!(has(&h, "Back"));
+        assert!(has(&h, "Finish"), "last step must have Finish");
+        assert!(!has(&h, "Next"), "last step must NOT have Next");
+        assert!(has(&h, "You're ready to play"));
+        click(&mut h, "Finish");
+        assert!(
+            h.state().profile.first_run_complete,
+            "Finish completes first-run"
+        );
+    }
+
+    /// RAM slider: stored MB, shown in GB. 4096 MB -> "4 GB". 0.5 GB steps,
+    /// min 2 GB, max ~75% system RAM. Recommended 4 GB.
+    #[test]
+    fn ram_display_4096_mb_shows_4_gb() {
+        assert_eq!(crate::offline::format_ram_gb(4096), "4 GB");
+        assert_eq!(crate::offline::format_ram_gb(2048), "2 GB");
+        assert_eq!(crate::offline::format_ram_gb(3072), "3 GB");
+        assert_eq!(crate::offline::format_ram_gb(8192), "8 GB");
+        // 0.5 GB
+        assert_eq!(crate::offline::format_ram_gb(2560), "2.5 GB");
+        // stored MB internally
+        assert_eq!(crate::offline::RAM_STEP_MB, 512);
+        assert_eq!(crate::offline::RAM_MIN_MB, 2048);
+        assert!((crate::offline::RAM_MAX_FRACTION - 0.75).abs() < 1e-9);
+        // max ~75% system RAM
+        let max = crate::offline::ram_max_mb();
+        assert!(max >= crate::offline::RAM_MIN_MB);
+        // recommended
+        assert_eq!(crate::offline::ram_recommended_hint(), "Recommended: 4 GB");
+        // "4 GB of 16 GB" style
+        let amount = crate::offline::format_ram_amount(4096);
+        assert!(amount.starts_with("4 GB of "), "got {amount}");
+    }
+
+    /// `can_advance_step`: username invalid -> Next disabled; valid -> enabled.
+    #[test]
+    fn can_advance_username() {
+        let mut profile = Profile::default();
+        let setup = SetupPage::new(&profile.offline);
+        profile.offline.username = String::new();
+        assert!(!can_advance_step(Step::Username, &profile, &setup));
+        profile.offline.username = "ab".to_owned(); // too short
+        assert!(!can_advance_step(Step::Username, &profile, &setup));
+        profile.offline.username = "PlayerOne".to_owned();
+        assert!(can_advance_step(Step::Username, &profile, &setup));
+    }
 }

@@ -5,6 +5,23 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-04
+
+### Fixed
+- **First-run wizard broken**: step 1 (username) could appear to have no forward path; restructured all 5 steps (username, RAM, game folder, install, ready) so **every step renders its content and its buttons** — **Back** (all but step 1), **Next** (enabled only when the step is valid, with a short hint when not), **Finish** on the last step. No first-run step can exist without a forward path. Fixed half-rendered/unreachable steps.
+
+### Changed
+- **RAM shown in GB, not MiB**, everywhere (first-run + Settings). Slider in **0.5 GB steps**, min **2 GB**, max ~**75%** system RAM, stored in **MB internally**, displayed e.g. **"4 GB"** / **"4 GB of 16 GB"**, hint **"Recommended: 4 GB"**. `format_ram_gb(4096) == "4 GB"`.
+
+### Added
+- `src/first_run.rs`: `Step::{ALL,COUNT,prev,next,is_first,is_last,index}`, pure `can_advance_step`, `render_ram_slider`, i18n `first_run.finish`, `first_run.ram` no longer says MiB, `first_run.ram_hint` says Recommended 4 GB.
+- `src/offline.rs`: `RAM_MIN_MB`(2048), `RAM_STEP_MB`(512), `RAM_MAX_FRACTION`(0.75), `MB_PER_GB`, `RAM_RECOMMENDED_MB`(4096), `ram_max_mb`, `ram_max_gb`, `clamp_ram_mb`, `format_ram_gb`, `format_ram_amount`, `ram_recommended_hint`.
+- **egui_kittest** dev-dependency + headless UI tests in `src/first_run.rs`: `no_first_run_step_without_forward_path`, `first_run_flow_clicking_next_reaches_final_screen` (find + click each button by label, type username, assert content + buttons, clicking Next reaches final + Finish completes), `ram_display_4096_mb_shows_4_gb`, `can_advance_username`.
+- **Version** bumped to 0.1.2.
+
+### Verified
+- `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, full `cargo test --locked`, `cargo build`, `cargo build --locked --release` green. No `#[allow(dead_code)]`. No new features.
+
 ## [0.1.1] - 2026-12-04
 
 ### Fixed

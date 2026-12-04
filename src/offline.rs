@@ -513,6 +513,63 @@ pub fn total_ram_mb() -> Option<u32> {
     Some((system.total_memory() / (1024 * 1024)) as u32)
 }
 
+/// RAM slider minimum, in MiB. 2 GiB.
+pub const RAM_MIN_MB: u32 = 2048;
+/// RAM slider step, in MiB. 0.5 GiB.
+pub const RAM_STEP_MB: u32 = 512;
+/// RAM slider maximum = this fraction of total system RAM.
+pub const RAM_MAX_FRACTION: f64 = 0.75;
+/// MiB per GiB.
+pub const MB_PER_GB: u32 = 1024;
+/// Recommended RAM for Minecraft 1.21.1, in MiB. 4 GiB.
+pub const RAM_RECOMMENDED_MB: u32 = 4096;
+
+/// Maximum RAM slider value in MiB (~75% of system RAM, min 2 GiB, rounded to 0.5 GiB steps).
+pub fn ram_max_mb() -> u32 {
+    let total = total_ram_mb().unwrap_or(8192);
+    let max = (total as f64 * RAM_MAX_FRACTION) as u32;
+    // round down to a 0.5 GiB step, never below 2 GiB
+    (max / RAM_STEP_MB).max(RAM_MIN_MB / RAM_STEP_MB) * RAM_STEP_MB
+}
+
+/// Maximum RAM in GiB for the slider.
+pub fn ram_max_gb() -> f64 {
+    ram_max_mb() as f64 / MB_PER_GB as f64
+}
+
+/// Clamp a stored MiB value into the valid slider range [2 GiB, max].
+pub fn clamp_ram_mb(mb: u32) -> u32 {
+    let max = ram_max_mb();
+    let v = mb.max(RAM_MIN_MB).min(max.max(RAM_MIN_MB));
+    // snap to 0.5 GiB steps
+    ((v + RAM_STEP_MB / 2) / RAM_STEP_MB) * RAM_STEP_MB
+}
+
+/// Display string for a MiB amount in GiB. 4096 -> "4 GB", 2048 -> "2 GB", 3072 -> "3 GB".
+pub fn format_ram_gb(mb: u32) -> String {
+    let gb = mb as f64 / MB_PER_GB as f64;
+    if (gb - gb.round()).abs() < 0.01 {
+        format!("{} GB", gb.round() as u64)
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+/// "4 GB of 16 GB" style display (current + total).
+pub fn format_ram_amount(mb: u32) -> String {
+    let total_mb = total_ram_mb().unwrap_or(8192);
+    format!(
+        "{} of {}",
+        format_ram_gb(clamp_ram_mb(mb)),
+        format_ram_gb(total_mb)
+    )
+}
+
+/// Short recommended hint, e.g. "Recommended: 4 GB".
+pub fn ram_recommended_hint() -> String {
+    format!("Recommended: {}", format_ram_gb(RAM_RECOMMENDED_MB))
+}
+
 /// Join classpath entries with OS separator (`;` Windows / `:` Unix). Cross-platform.
 pub fn join_classpath(entries: Vec<PathBuf>) -> Result<std::ffi::OsString> {
     let separator = crate::paths::classpath_separator();

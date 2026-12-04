@@ -918,11 +918,10 @@ impl Nebula {
                     ui.label(i18n::tr(&self.profile.language, "settings.language"));
                     ui.add(egui::TextEdit::singleline(&mut self.profile.language).desired_width(80.0));
                 });
-                // RAM (MiB) for Minecraft `-Xmx`; default based on machine RAM.
-                ui.horizontal(|ui| {
-                    ui.label(i18n::tr(&self.profile.language, "settings.ram"));
-                    ui.add(egui::Slider::new(&mut self.profile.offline.ram_mb, 512..=16384).step_by(512.0).suffix(" MiB"));
-                });
+                // RAM (Minecraft `-Xmx`) shown in GB; stored in MB internally.
+                // 0.5 GB steps, min 2 GB, max ~75% of system RAM. Recommended 4 GB.
+                ui.label(i18n::tr(&self.profile.language, "settings.ram"));
+                crate::first_run::render_ram_slider(ui, &mut self.profile.offline.ram_mb);
                 // Java path override (empty = auto-detect / managed).
                 field(
                     ui,

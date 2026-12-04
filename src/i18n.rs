@@ -15,8 +15,8 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         "first_run.username" => "Choose an offline username",
         "first_run.username_hint" => "3-16 letters, numbers, underscore",
         "first_run.signin" => "Sign in with Microsoft",
-        "first_run.ram" => "Pick RAM (MiB)",
-        "first_run.ram_hint" => "Default is based on your machine. You can change it later.",
+        "first_run.ram" => "Pick RAM",
+        "first_run.ram_hint" => "Recommended: 4 GB. You can change it later.",
         "first_run.gamedir" => "Pick a game directory",
         "first_run.gamedir_hint" => {
             "Nebula keeps its own folder; your real Minecraft saves are untouched."
@@ -24,11 +24,12 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         "first_run.install" => "Install Minecraft 1.21.1",
         "first_run.ready" => "You're ready to play",
         "first_run.start" => "Start playing",
+        "first_run.finish" => "Finish",
         "first_run.next" => "Next",
         "first_run.back" => "Back",
         // settings
         "settings.reduce_motion" => "Reduce motion",
-        "settings.ram" => "RAM (MiB)",
+        "settings.ram" => "RAM",
         "settings.java_path" => "Java path override",
         "settings.game_dir" => "Game directory",
         "settings.language" => "Language",
