@@ -66,7 +66,12 @@ fn restrict_key_permissions(path: &std::path::Path) {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     }
     #[cfg(windows)]
+    #[allow(clippy::permissions_set_readonly_false)]
     {
+        // `set_readonly(false)` is the Windows way to clear the read-only
+        // attribute; NTFS ACLs already scope the key file to its owner, and
+        // this block is only compiled on Windows. Clippy's lint targets Unix
+        // world-writable modes, which cannot occur here.
         if let Ok(metadata) = fs::metadata(path) {
             let mut permissions = metadata.permissions();
             permissions.set_readonly(false);
