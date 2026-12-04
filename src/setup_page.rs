@@ -76,6 +76,53 @@ impl SetupPage {
         self.task.as_ref().map(|install| *install.progress.borrow())
     }
 
+    fn show_install_progress(&mut self, ui: &mut Ui) -> bool {
+        let Some(progress) = self.progress() else {
+            return false;
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(progress.label).color(MUTED));
+            if ui.add(Button::new("Cancel")).clicked() {
+                self.cancel();
+            }
+        });
+        true
+    }
+
+    fn show_install_retry(&mut self, ui: &mut Ui, runtime: &Runtime) -> Option<Event> {
+        if !self.has_retry() {
+            return None;
+        }
+        ui.add_space(crate::theme::SPACING);
+        ui.label(RichText::new("Install failed").color(crate::ERROR));
+        if let Some(error) = self.last_error() {
+            ui.label(RichText::new(error).color(MUTED).size(13.0));
+        }
+        if ui.add(primary_button("Retry")).clicked() {
+            return self.retry(runtime);
+        }
+        ui.add_space(crate::theme::SPACING);
+        None
+    }
+
+    pub fn show_first_run_install(
+        &mut self,
+        ui: &mut Ui,
+        profile: &OfflineProfile,
+        runtime: &Runtime,
+    ) -> Option<Event> {
+        if self.show_install_progress(ui) {
+            return None;
+        }
+        if let Some(event) = self.show_install_retry(ui, runtime) {
+            return Some(event);
+        }
+        if self.needs_repair(profile) {
+            return self.show_repair(ui, profile, runtime, self.chooser.is_none());
+        }
+        self.show_options(ui, profile, runtime, true)
+    }
+
     pub fn show_quick_play(
         &mut self,
         ui: &mut Ui,
@@ -84,26 +131,11 @@ impl SetupPage {
         enabled: bool,
         running: bool,
     ) -> Option<Event> {
-        if self.progress().is_some() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Preparing Minecraft…").color(MUTED));
-                if ui.add(Button::new("Cancel")).clicked() {
-                    self.cancel();
-                }
-            });
+        if self.show_install_progress(ui) {
             return None;
         }
-
-        if self.has_retry() {
-            ui.add_space(crate::theme::SPACING);
-            ui.label(RichText::new("Install failed").color(crate::ERROR));
-            if let Some(error) = self.last_error() {
-                ui.label(RichText::new(error).color(MUTED).size(13.0));
-            }
-            if ui.add(primary_button("Retry")).clicked() {
-                return self.retry(runtime);
-            }
-            ui.add_space(crate::theme::SPACING);
+        if let Some(event) = self.show_install_retry(ui, runtime) {
+            return Some(event);
         }
 
         if !profile.is_configured() {
@@ -124,34 +156,44 @@ impl SetupPage {
 
         let enabled = enabled && self.chooser.is_none();
         if self.needs_repair(profile) {
-            if ui
-                .add_enabled(enabled, primary_button("Repair installation"))
-                .clicked()
-            {
-                return self.start(runtime, profile.managed_edition.unwrap_or_default(), None);
-            }
+            return self.show_repair(ui, profile, runtime, enabled);
+        }
+        let label = if running {
+            "Minecraft is running"
         } else {
-            let label = if running {
-                "Minecraft is running"
-            } else {
-                "Play Minecraft \u{25B6}"
-            };
-            let button = primary_button(label)
-                .min_size(egui::vec2(180.0, 46.0))
-                .corner_radius(10);
-            let response = ui.add_enabled(enabled, button);
-            // soft hover glow
-            if response.hovered() && enabled {
-                ui.painter().rect_stroke(
-                    response.rect.expand(1.5),
-                    egui::CornerRadius::same(10),
-                    egui::Stroke::new(2.0_f32, crate::theme::ACCENT_ICON.gamma_multiply(0.5)),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            if response.clicked() {
-                return Some(Event::Play);
-            }
+            "Play Minecraft \u{25B6}"
+        };
+        let button = primary_button(label)
+            .min_size(egui::vec2(180.0, 46.0))
+            .corner_radius(10);
+        let response = ui.add_enabled(enabled, button);
+        // soft hover glow
+        if response.hovered() && enabled {
+            ui.painter().rect_stroke(
+                response.rect.expand(1.5),
+                egui::CornerRadius::same(10),
+                egui::Stroke::new(2.0_f32, crate::theme::ACCENT_ICON.gamma_multiply(0.5)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        if response.clicked() {
+            return Some(Event::Play);
+        }
+        None
+    }
+
+    fn show_repair(
+        &mut self,
+        ui: &mut Ui,
+        profile: &OfflineProfile,
+        runtime: &Runtime,
+        enabled: bool,
+    ) -> Option<Event> {
+        if ui
+            .add_enabled(enabled, primary_button("Repair installation"))
+            .clicked()
+        {
+            return self.start(runtime, profile.managed_edition.unwrap_or_default(), None);
         }
         None
     }

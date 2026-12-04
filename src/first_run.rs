@@ -195,16 +195,10 @@ impl FirstRun {
                         }
                     }
                     Step::Install => {
-                        if setup.progress().is_some() {
-                            ui.label(RichText::new("Installing Minecraft 1.21.1…").color(MUTED));
-                        }
-                        // reuse SetupPage Play/Repair + install controls
-                        if let Some(ev) =
-                            setup.show_quick_play(ui, &mut profile.offline, runtime, true, false)
-                        {
-                            event = Some(ev);
-                        }
-                        if !can_advance_step(self.step, profile, setup) {
+                        if can_advance_step(self.step, profile, setup) {
+                            ui.label("Minecraft 1.21.1 is ready to play.");
+                        } else {
+                            event = setup.show_first_run_install(ui, &profile.offline, runtime);
                             ui.label(
                                 RichText::new("Finish installing Minecraft 1.21.1 to continue.")
                                     .color(MUTED)
@@ -245,7 +239,9 @@ impl FirstRun {
                     }
                 });
 
-                if let Some(error) = setup.last_error() {
+                if self.step != Step::Install
+                    && let Some(error) = setup.last_error()
+                {
                     ui.add_space(8.0);
                     ui.label(RichText::new(error).color(ERROR).size(13.0));
                 }
@@ -431,14 +427,38 @@ mod tests {
         // ---- Step 4: Install. Back + Next (gated on valid install). ----
         assert!(h.state().first.step() == Step::Install);
         assert!(has(&h, "Back"));
-        // make install valid for the test (configured + no repair + not busy + no error)
+        assert!(h.get_by_label("Next").accesskit_node().is_disabled());
+        assert!(
+            !h.get_by_label("Install Minecraft 1.21.1")
+                .accesskit_node()
+                .is_disabled()
+        );
+        assert!(!has(&h, "Offline username"));
+
+        // Represent a completed installation without downloading game files.
+        let install = tempfile::tempdir().unwrap();
+        let game_files = install.path().join("game-files");
+        let game_directory = install.path().join("instance");
+        let java = install.path().join("java");
+        let version_dir = game_files.join("versions/1.21.1");
+        std::fs::create_dir_all(&version_dir).unwrap();
+        std::fs::create_dir(&game_directory).unwrap();
+        std::fs::write(version_dir.join("1.21.1.jar"), []).unwrap();
+        std::fs::write(&java, []).unwrap();
         {
             let s = h.state_mut();
-            s.profile.offline.install_directory = "/tmp/nebula-test".to_owned();
-            s.profile.offline.managed_edition = None;
+            crate::setup::Installed {
+                game_files,
+                game_directory,
+                java,
+                edition: crate::setup::Edition::Vanilla,
+            }
+            .activate(&mut s.profile.offline)
+            .unwrap();
         }
         h.run();
         assert!(has(&h, "Next"), "Install step must have Next");
+        assert!(!has(&h, "Install Minecraft 1.21.1"));
         // Next must be enabled now that the install is valid
         assert!(!h.get_by_label("Next").accesskit_node().is_disabled());
         click(&mut h, "Next");
