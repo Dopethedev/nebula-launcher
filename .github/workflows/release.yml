@@ -53,36 +53,37 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p dist
-          cargo packager -f deb -r -o dist || true
-          cargo packager -f appimage -r -o dist || true
+          mkdir release-dist
+          cargo packager -f deb -r -o release-dist
+          cargo packager -f appimage -r -o release-dist || true
           V="${{ steps.ver.outputs.version }}"
-          # rename to required names
-          [ -f "dist/nebula-launcher_${V}_amd64.deb" ] && mv "dist/nebula-launcher_${V}_amd64.deb" "dist/Nebula-${V}-x86_64.deb"
-          [ -f "dist/nebula-launcher_${V}_x86_64.AppImage" ] && mv "dist/nebula-launcher_${V}_x86_64.AppImage" "dist/Nebula-${V}-x86_64.AppImage"
-          # AppImage fallback perms + appimagetool
-          if [ ! -f "dist/Nebula-${V}-x86_64.AppImage" ]; then
-            D=dist/.cargo-packager/appimage/nebula-launcher.AppDir
+          mv "release-dist/nebula-launcher_${V}_amd64.deb" "release-dist/Nebula-${V}-x86_64.deb"
+          if [ -f "release-dist/nebula-launcher_${V}_x86_64.AppImage" ]; then
+            mv "release-dist/nebula-launcher_${V}_x86_64.AppImage" "release-dist/Nebula-${V}-x86_64.AppImage"
+          else
+            D=release-dist/.cargo-packager/appimage/nebula-launcher.AppDir
             chmod -R a+rX "$D" 2>/dev/null || true
             chmod a+x "$D/AppRun" 2>/dev/null || true
             PLUG="$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-plugin-appimage.AppImage"
             SCRATCH=$(mktemp -d)
-            (cd "$SCRATCH" && "$PLUG" --appimage-extract >/dev/null 2>&1) || true
-            "$SCRATCH/squashfs-root/usr/bin/appimagetool" --no-check-permissions "$D" "dist/Nebula-${V}-x86_64.AppImage" || true
+            (cd "$SCRATCH" && "$PLUG" --appimage-extract >/dev/null 2>&1)
+            "$SCRATCH/squashfs-root/usr/bin/appimagetool" --no-check-permissions "$D" "release-dist/Nebula-${V}-x86_64.AppImage"
           fi
       - name: SHA-256 checksums (Linux)
         shell: bash
+        working-directory: release-dist
         run: |
-          cd dist
-          sha256sum Nebula-*.deb Nebula-*.AppImage > SHA256SUMS-linux.txt
+          V="${{ steps.ver.outputs.version }}"
+          sha256sum "Nebula-${V}-x86_64.deb" "Nebula-${V}-x86_64.AppImage" > SHA256SUMS-linux.txt
           cat SHA256SUMS-linux.txt
       - uses: actions/upload-artifact@v4
         with:
           name: linux
+          if-no-files-found: error
           path: |
-            dist/Nebula-*.deb
-            dist/Nebula-*.AppImage
-            dist/SHA256SUMS-linux.txt
+            release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.deb
+            release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.AppImage
+            release-dist/SHA256SUMS-linux.txt
 
   build-windows:
     name: Windows NSIS installer
@@ -108,26 +109,27 @@ jobs:
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          cargo packager -f nsis -r -o dist
-          $src = Get-ChildItem dist\*.exe | Where-Object { $_.Name -notmatch 'Nebula-Setup' } | Select-Object -First 1
-          if ($src) { Move-Item -Force $src.FullName (Join-Path dist "Nebula-Setup-$v-x64.exe") }
-          $target = Join-Path dist "Nebula-Setup-$v-x64.exe"
+          New-Item -ItemType Directory -Path release-dist | Out-Null
+          cargo packager -f nsis -r -o release-dist
+          $src = Get-ChildItem release-dist\*.exe | Where-Object { $_.Name -notmatch 'Nebula-Setup' } | Select-Object -First 1
+          if ($src) { Move-Item -Force $src.FullName (Join-Path release-dist "Nebula-Setup-$v-x64.exe") }
+          $target = Join-Path release-dist "Nebula-Setup-$v-x64.exe"
           if (-not (Test-Path $target)) { throw "NSIS installer not produced: $target" }
       - name: SHA-256 checksum (Windows)
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
-          $exe = Join-Path dist "Nebula-Setup-$v-x64.exe"
+          $exe = Join-Path release-dist "Nebula-Setup-$v-x64.exe"
           $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
-          "$hash  Nebula-Setup-$v-x64.exe" | Set-Content (Join-Path dist "SHA256SUMS-windows.txt")
-          Get-Content (Join-Path dist "SHA256SUMS-windows.txt")
+          "$hash  Nebula-Setup-$v-x64.exe" | Set-Content (Join-Path release-dist "SHA256SUMS-windows.txt")
+          Get-Content (Join-Path release-dist "SHA256SUMS-windows.txt")
       - uses: actions/upload-artifact@v4
         with:
           name: windows
+          if-no-files-found: error
           path: |
-            dist/Nebula-Setup-*-x64.exe
-            dist/SHA256SUMS-windows.txt
+            release-dist/Nebula-Setup-${{ steps.ver.outputs.version }}-x64.exe
+            release-dist/SHA256SUMS-windows.txt
 
   publish:
     name: Publish GitHub Release
