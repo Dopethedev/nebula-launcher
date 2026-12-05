@@ -16,7 +16,7 @@ Candidate version from `Cargo.toml` (`0.1.4-rc.1`). Run on **Windows 10 + Window
 - [x] Two disposable Fabric profiles. Export Iris 1.8.7, import Iris and required Sodium 0.6.9 over Sodium 0.6.1, and check the local-JAR notice. Verify that preview leaves the destination untouched.
 - [x] Force a SHA-512 failure on Iris after Sodium is prepared. Compare the recipient's original mods, index, and save byte for byte. Run the partial-preparation and commit-rollback regression tests.
 - [x] Restore after a successful Apply and compare the recipient's original files. Verify the sender's files stayed untouched.
-- [ ] Linux x86_64 AppImage build and launch in an isolated profile.
+- [x] Linux x86_64 AppImage built. On Xvfb, `--appimage-extract-and-run` opened the clean welcome screen and the sharing screen with isolated profiles. Native FUSE launch was blocked by the host mount policy.
 - [ ] Windows x64 NSIS installer built by the artifact-only CI workflow.
 - [ ] Real Windows 10/11 installer run and launcher smoke test, native Ubuntu/Wayland, and cross-network Friends relay. Publishing is a separate step.
 
@@ -45,7 +45,9 @@ Candidate version from `Cargo.toml` (`0.1.4-rc.1`). Run on **Windows 10 + Window
 - [ ] **Quick actions:** **Share World** + **Join Invite** on **Play** and **Friends**; world name + invited username + connection status (`Direct`/`Relayed`/`Disconnected`); recovery hints for **username mismatch**, **revoked invite**, **host stopped sharing**; pasted `nebula1:` code path; friend **WorldInvite** path.
 - [ ] **Installed library** (Play): card per setup w/ artwork, MC version, loader, **Play**, **favorite**, **per-setup RAM** (GB, 0.5 step, min 2, ~75% max, stored MB, recommended 4 GB, applied at launch incl. packs), **Saves** + **Logs**; isolation intact.
 - [ ] **Modrinth details** in-app: screenshots, description, compatible 1.21.1 versions, required dependencies.
-- [ ] **Share setup GUI:** confirm the selected Fabric name and game directory, review resolved changes and local JARs, cancel or change the selected setup, then preview again. During **Apply changes**, check that Play, another import, and Restore are unavailable.
+- [x] **Share setup GUI:** Verified the selected Fabric name and game directory, exact versions and local JAR notice, Cancel without a backup, Apply, and Restore. Verified that selecting a Vanilla pack hides sharing instead of targeting the main installation.
+- [x] During an AppImage Apply with an earlier backup present, Import and Restore were disabled. Clicking them opened no picker and kept the previous backup intact during preparation.
+- [ ] Exercise every launch shortcut during Apply on installed Minecraft profiles.
 - [ ] Disposable profiles + copies of saves; verify join, movement, chat, invite revocation, **Stop sharing**, setup sharing; record **Direct/Relayed** when observed.
 
 ## G. Friends (serverless)

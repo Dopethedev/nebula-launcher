@@ -509,6 +509,17 @@ fn copy_dir(source: &Path, target: &Path) -> Result<()> {
 /// Keep each original entry until all replacements and the backup are in place.
 /// Undo completed moves in reverse order if any rename fails.
 fn swap_content(game: &Path, transaction: tempfile::TempDir, save_backup: bool) -> Result<()> {
+    swap_content_with(game, transaction, save_backup, |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+fn swap_content_with(
+    game: &Path,
+    transaction: tempfile::TempDir,
+    save_backup: bool,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<()> {
     check_content_paths(game)?;
     let staged = transaction.path().join("staged");
     let original = transaction.path().join("original");
@@ -524,8 +535,7 @@ fn swap_content(game: &Path, transaction: tempfile::TempDir, save_backup: bool) 
     let mut moves = Vec::new();
     let mut move_path = |from: PathBuf, to: PathBuf| -> Result<()> {
         if exists(&from)? {
-            fs::rename(&from, &to)
-                .with_context(|| format!("Could not move {}.", from.display()))?;
+            rename(&from, &to).with_context(|| format!("Could not move {}.", from.display()))?;
             moves.push((from, to));
         }
         Ok(())
@@ -679,14 +689,17 @@ mod tests {
         fs::create_dir_all(staged.join("mods")).unwrap();
         fs::write(staged.join("mods/new.jar"), b"new mod").unwrap();
         fs::write(staged.join(MOD_INDEX), b"{ \"new\": true }").unwrap();
-        // Force a rename to fail after both live paths have been replaced.
-        fs::write(
-            transaction.path().join("older-backup"),
-            b"blocks directory rename",
-        )
-        .unwrap();
-
-        assert!(swap_content(game, transaction, true).is_err());
+        let backup = game.join(BACKUP_DIR);
+        let error = swap_content_with(game, transaction, true, |from, to| {
+            if to == backup {
+                assert!(game.join("mods/new.jar").is_file());
+                assert!(!backup.exists());
+                return Err(io::Error::other("injected backup publication failure"));
+            }
+            fs::rename(from, to)
+        })
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("injected backup publication failure"));
         assert_eq!(inventory_bytes(game), initial);
         assert_eq!(
             fs::read(game.join(BACKUP_DIR).join(MOD_INDEX)).unwrap(),
