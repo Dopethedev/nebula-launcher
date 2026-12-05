@@ -1,219 +1,126 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Nebula Launcher</title>
-<meta name="description" content="A native Minecraft: Java Edition 1.21.1 launcher. Offline, private worlds, friends, mods. Linux + Windows." />
-<style>
-  :root{
-    --bg:#0D0A17; --card:#150F22; --border:#2A2140;
-    --text:#fff; --muted:#A79FC0; --accent:#6D4AE0; --icon:#8B6CF0;
-  }
-  *{box-sizing:border-box}
-  html{scroll-behavior:smooth}
-  body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
-  .wrap{max-width:960px;margin:0 auto;padding:0 20px}
-  a{color:var(--icon);text-decoration:none}
-  a:hover{text-decoration:underline}
-
-  /* header */
-  header{display:flex;align-items:center;justify-content:space-between;padding:18px 0;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--bg);z-index:5}
-  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;color:var(--text)}
-  .ring{width:24px;height:24px;border-radius:50%;border:2px solid var(--icon);position:relative;flex:none}
-  .ring::after{content:"";position:absolute;inset:6px;border-radius:50%;background:var(--bg)}
-  nav{display:flex;gap:18px;font-size:15px;color:var(--muted);flex-wrap:wrap}
-  nav a{color:var(--muted)}
-
-  /* hero */
-  .hero{padding:64px 0 48px;text-align:center;position:relative;overflow:hidden}
-  /* faint black hole glow behind headline, subtle for readability (step 2) */
-  .hero::before{content:"";position:absolute;inset:-15%;z-index:-1;pointer-events:none;
-    background:url("assets/hero-blackhole.jpg") center/cover no-repeat;opacity:.16;filter:blur(4px)}
-  .hero>h1,.hero>.tag,.hero>.pills,.hero>.row{position:relative;z-index:1}
-  h1{font-size:clamp(30px,5vw,44px);margin:0 0 12px;letter-spacing:-.02em}
-  .tag{color:var(--muted);max-width:680px;margin:0 auto 24px;font-size:18px}
-  .pills{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin:0 0 28px}
-  .pill{font-size:13px;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:5px 12px;background:var(--card)}
-
-  /* buttons */
-  .btn{display:inline-block;background:var(--accent);color:#fff;font-weight:600;font-size:17px;padding:13px 24px;border-radius:10px;border:1px solid var(--icon);transition:filter .15s}
-  .btn:hover{filter:brightness(1.12);text-decoration:none}
-  .btn.secondary{background:var(--card);color:var(--text);border-color:var(--border);font-weight:500;font-size:15px;padding:11px 18px}
-  .row{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
-
-  /* smooth + images */
-  html{scroll-behavior:smooth}
-  img{max-width:100%;display:block;border-radius:12px;border:1px solid var(--border)}
-  .hero-img{position:relative;overflow:hidden;border-radius:16px;margin:28px 0;border:1px solid var(--border)}
-  .hero-img img{width:100%;height:340px;object-fit:cover;border:0;border-radius:0}
-  .hero-img .shade{position:absolute;inset:0;background:linear-gradient(180deg,rgba(13,10,23,.25),rgba(13,10,23,.75));pointer-events:none}
-  .hero-img .cap{position:absolute;left:18px;bottom:14px;font-weight:600;text-shadow:0 1px 4px #000}
-  .gallery{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin:20px 0}
-  .gallery img{height:200px;width:100%;object-fit:cover;transition:transform .35s ease,box-shadow .35s ease;box-shadow:0 2px 10px rgba(0,0,0,.35)}
-  .gallery img:hover{transform:translateY(-4px) scale(1.02);box-shadow:0 10px 24px rgba(0,0,0,.45)}
-  .card{transition:transform .25s ease,border-color .25s ease,background .25s ease}
-  .card:hover{transform:translateY(-3px);border-color:var(--icon)}
-  .btn{transition:filter .15s ease,transform .15s ease}.btn:hover{transform:translateY(-1px)}
-  @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
-  .hero{animation:rise .5s ease both}
-  @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}.gallery img:hover,.card:hover,.btn:hover{transform:none}}
-  @media(max-width:720px){.gallery{grid-template-columns:1fr}.hero-img img{height:220px}}
-
-  /* screenshots (step 1) */
-  .shot-main{max-width:920px;margin:24px auto;border-radius:16px;border:1px solid var(--border);
-    box-shadow:0 0 0 1px rgba(139,108,240,.25),0 12px 50px -12px rgba(139,108,240,.55);height:auto;display:block}
-  .shots-row{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;max-width:920px;margin:14px auto}
-  .shots-row img{border-radius:12px;border:1px solid var(--border);height:auto;width:100%}
-  @media(max-width:720px){.shots-row{grid-template-columns:1fr}}
-
-  /* grids */
-  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:24px 0}
-  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:24px 0}
-  @media(max-width:720px){.grid,.grid3{grid-template-columns:1fr}}
-  /* phones (step 7) */
-  @media(max-width:480px){
-    .wrap{padding:0 14px}
-    header{flex-direction:column;align-items:flex-start;gap:8px;position:static}
-    h1{font-size:28px}.tag{font-size:16px}.hero{padding:40px 0 32px}
-    .btn{width:100%;text-align:center}.row{flex-direction:column}
-    .shots-row,.grid,.grid3,.shots-row,.gallery{grid-template-columns:1fr}
-    .dl,.dl td,.dl th{font-size:14px}.secondary-link{width:100%;text-align:center;margin:6px 0 0}
-  }
-  .card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px}
-  .card h2,.card h3{margin:0 0 8px;font-size:18px}
-  .card p,.card li{color:var(--muted);margin:6px 0}
-  .muted{color:var(--muted)}
-  code{background:#0D0A17;border:1px solid var(--border);border-radius:6px;padding:2px 6px;color:var(--text);font-size:14px}
-  pre{background:#0D0A17;border:1px solid var(--border);border-radius:10px;padding:14px;overflow:auto;color:var(--text);font-size:14px}
-  section{padding:32px 0;border-top:1px solid var(--border)}
-  section h2{font-size:24px;margin:0 0 8px}
-  .steps{counter-reset:s;padding-left:0;list-style:none}
-  .steps li{counter-increment:s;margin:10px 0;color:var(--muted);padding-left:34px;position:relative}
-  .steps li::before{content:counter(s);position:absolute;left:0;top:0;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:13px;font-weight:700;display:grid;place-items:center}
-
-  /* downloads (step 5) */
-  .dl-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px;font-size:16px}
-  .dl-card h3{font-size:20px;margin:0 0 10px}
-  .dl-card ol{margin:10px 0 0;padding-left:22px;color:var(--muted);line-height:1.7}
-  .dl-card li{margin:4px 0}
-  .secondary-link{display:inline-block;margin:6px 8px 0 0;font-size:15px;color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:7px 12px;background:#0D0A17}
-  .secondary-link:hover{color:var(--text);border-color:var(--icon);text-decoration:none}
-  .dl-note{margin-top:10px;color:var(--muted);font-size:14px}
-  .dl-sha{margin-top:14px;font-size:14px}
-  /* downloads table */
-  .dl{width:100%;border-collapse:collapse;margin-top:12px;font-size:15px}
-  .dl td,.dl th{border:1px solid var(--border);padding:10px 12px;text-align:left}
-  .dl th{background:#0D0A17;color:var(--muted);font-weight:600}
-  .dl td{color:var(--muted)}
-  .disclaimer{font-size:13px;color:var(--muted);border-top:1px solid var(--border);margin-top:32px;padding:24px 0;text-align:center}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Nebula Launcher for Minecraft: Java Edition 1.21.1. Play offline, install Fabric mods, and invite friends to private worlds on Windows and Linux.">
+  <meta name="theme-color" content="#0d0a17">
+  <title>Nebula Launcher for Minecraft Java</title>
+  <link rel="icon" href="assets/app-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="wrap">
-
-<header>
-  <div class="brand"><span class="ring"></span> Nebula Launcher</div>
-  <nav>
-    <a href="#download">Download</a>
-    <a href="#features">Features</a>
-    <a href="#install">Install</a>
-    <a href="#friends">Friends</a>
-    <a href="https://github.com/Dopethedev/nebula-launcher">Source</a>
-  </nav>
-</header>
-
-<main class="hero">
-  <h1>Minecraft 1.21.1, no fuss.</h1>
-  <p class="tag">Play Minecraft 1.21.1 with no account. Java installs itself. Private worlds and mods. On Windows or Linux.</p>
-  <img class="shot-main" src="images/play.png" alt="Nebula Play page" width="920" loading="eager" />
-  <div class="shots-row">
-    <img src="images/worlds.png" alt="Nebula Worlds" loading="lazy" />
-    <img src="images/friends.png" alt="Nebula Friends" loading="lazy" />
-    <img src="images/mods.png" alt="Nebula Mods and Modpacks" loading="lazy" />
-  </div>
-  <div class="pills">
-    <span class="pill">Offline play</span><span class="pill">Friends and invites</span>
-    <span class="pill">Mods &amp; Modpacks</span><span class="pill">Windows + Linux</span>
-  </div>
-  <div class="row">
-    <a class="btn" href="#download">⬇ Download</a>
-  </div>
-  <p style="margin-top:12px"><a class="muted" href="https://github.com/Dopethedev/nebula-launcher/releases" style="font-size:14px">GitHub Releases</a></p>
-</main>
-
-<section id="download">
-  <h2>Download</h2>
-  <p class="muted">Version 0.1.3. Nothing Minecraft is bundled; the game and Java download at runtime from Mojang.</p>
-  <div class="grid">
-    <div class="dl-card">
-      <h3>Windows 10 / 11</h3>
-      <p><a class="btn" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/Nebula-Setup-0.1.3-x64.exe">⬇ Download for Windows</a></p>
-      <ol>
-        <li>Download <code>Nebula-Setup-0.1.3-x64.exe</code>.</li>
-        <li>Run it; no admin needed.</li>
-        <li>Open Nebula, pick a name, install Minecraft.</li>
-      </ol>
-      <p class="dl-note">Windows may show an “unknown publisher” warning; the app is not signed. Choose <b>More info → Run anyway</b>.</p>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand" href="./">
+        <img src="assets/app-icon.svg" alt="" width="32" height="32">
+        Nebula Launcher
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#download">Download</a>
+        <a href="#features">Features</a>
+        <a href="https://github.com/Dopethedev/nebula-launcher">GitHub</a>
+      </nav>
     </div>
-    <div class="dl-card">
-      <h3>Ubuntu / Linux</h3>
-      <p><a class="btn" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/Nebula-0.1.3-x86_64.AppImage">⬇ Download AppImage</a></p>
-      <ol>
-        <li>Download <code>Nebula-0.1.3-x86_64.AppImage</code>.</li>
-        <li><code>chmod +x …</code>, then run it.</li>
-        <li>Open Nebula, pick a name, install Minecraft.</li>
-      </ol>
-      <a class="secondary-link" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/Nebula-0.1.3-x86_64.deb">.deb package</a>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="shell hero-inner">
+        <p class="eyebrow">Minecraft: Java Edition 1.21.1</p>
+        <h1 id="hero-title">Play Minecraft<br>
+          <span>with Nebula</span></h1>
+        <p class="hero-description">Launch Vanilla or Fabric, find mods on Modrinth, and invite friends to your worlds. Built for Windows and Linux.</p>
+        <a class="button button-primary" href="#download">Get Nebula Launcher</a>
+      </div>
+    </section>
+
+    <section class="shell section downloads" id="download" aria-labelledby="download-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow"><a href="https://github.com/Dopethedev/nebula-launcher/releases/tag/v0.1.3">Stable release · v0.1.3</a></p>
+          <h2 id="download-title">Download Nebula</h2>
+        </div>
+        <a href="https://github.com/Dopethedev/nebula-launcher/releases">All releases <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="download-grid" id="install">
+        <article class="download-card">
+          <h3>Windows</h3>
+          <p>Windows 10 or 11 · 64-bit</p>
+          <div class="download-actions">
+            <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/Nebula-Setup-0.1.3-x64.exe">Download Windows installer</a>
+          </div>
+          <details>
+            <summary>Windows installation</summary>
+            <p>Run the installer from your Downloads folder. It installs for the current user without administrator access. Windows SmartScreen may display an unknown publisher notice because the installer is unsigned.</p>
+          </details>
+        </article>
+        <article class="download-card">
+          <h3>Linux</h3>
+          <p>x86-64 · AppImage or Debian package</p>
+          <div class="download-actions">
+            <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/Nebula-0.1.3-x86_64.AppImage">Download AppImage</a>
+            <a class="button button-outline" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/Nebula-0.1.3-x86_64.deb">Download .deb</a>
+          </div>
+          <details>
+            <summary>Linux installation</summary>
+            <p>Make the AppImage executable and run it from the folder where you downloaded it.</p>
+            <pre><code>chmod +x Nebula-0.1.3-x86_64.AppImage
+./Nebula-0.1.3-x86_64.AppImage</code></pre>
+            <p>On Debian or Ubuntu, install the <code>.deb</code> with your software installer or <code>sudo apt install ./Nebula-0.1.3-x86_64.deb</code>.</p>
+          </details>
+        </article>
+      </div>
+      <div class="download-meta">
+        <p>On first launch, choose an offline username. Nebula installs Minecraft and sets up Java 21.</p>
+        <a href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/SHA256SUMS.txt">SHA-256 checksums <span aria-hidden="true">↗</span></a>
+      </div>
+    </section>
+
+    <section class="feature-band" id="features" aria-labelledby="features-title">
+      <div class="shell section feature-layout">
+        <div>
+          <h2 id="features-title">Inside the launcher</h2>
+          <div class="feature-list">
+            <div>
+              <h3>Play offline</h3>
+              <p>Choose an offline username and launch Vanilla or Fabric. Reopen a recent world from the Play screen.</p>
+            </div>
+            <div>
+              <h3>Find mods and modpacks</h3>
+              <p>Browse Modrinth or import your own files. Install compatible Fabric mods and keep each modpack in its own folder.</p>
+            </div>
+            <div id="friends">
+              <h3>Invite friends to your world</h3>
+              <p>Host a single-player world with the Fabric companion and share an invite. Friends can join with Vanilla 1.21.1.</p>
+              <a href="https://github.com/Dopethedev/nebula-launcher#play-with-friends">World hosting guide <span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+        </div>
+        <figure class="launcher-preview">
+          <div class="launcher-image">
+            <img src="assets/screenshots/play.png" alt="Nebula’s Play screen with Minecraft installation options, recent worlds, and friends" width="1280" height="800" loading="lazy">
+          </div>
+          <figcaption>Nebula Launcher’s Play screen</figcaption>
+        </figure>
+      </div>
+    </section>
+  </main>
+
+  <footer class="shell site-footer">
+    <div class="footer-main">
+      <a class="brand" href="./">
+        <img src="assets/app-icon.svg" alt="" width="28" height="28">
+        Nebula Launcher
+      </a>
+      <nav aria-label="Project links">
+        <a href="https://github.com/Dopethedev/nebula-launcher/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/Dopethedev/nebula-launcher/issues">Report an issue</a>
+        <a href="https://github.com/Dopethedev/nebula-launcher/blob/main/LICENSE">MIT License</a>
+      </nav>
     </div>
-  </div>
-  <p class="dl-sha">Check your download: <a href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.3/SHA256SUMS.txt">SHA256SUMS.txt</a></p>
-</section>
-
-<section id="features">
-  <h2>Features</h2>
-  <div class="grid3">
-    <div class="card"><h3>Simple first run</h3><p>Offline username → RAM → folder → install. “You're ready to play.” <b>No account.</b></p></div>
-    <div class="card"><h3>Auto Java 21</h3><p>Uses system Java if suitable; else downloads Mojang runtime, checksum-verified. You don’t install Java.</p></div>
-    <div class="card"><h3>Play</h3><p>Vanilla or Fabric 1.21.1, isolated profile, easy install/repair, Prism import. Real saves untouched.</p></div>
-    <div class="card"><h3>Friends</h3><p>Add friends, chat, and invite them to your world, with no account needed. Friends connect directly and may use public relay servers.</p></div>
-    <div class="card"><h3>Private worlds</h3><p><code>nebula1:</code>; host from single-player; exact offline username; only host needs Fabric companion.</p></div>
-    <div class="card"><h3>Mods &amp; Modpacks</h3><p>Modrinth + local <code>.jar</code>/<code>.mrpack</code>; required deps; per-pack isolation; switch back. Not CurseForge.</p></div>
-  </div>
-</section>
-
-<section id="install">
-  <h2>Install</h2>
-  <div class="grid">
-    <div class="card">
-      <h3>Windows</h3>
-      <ol class="steps"><li>Download <code>Nebula-Setup-0.1.3-x64.exe</code>.</li><li>Run; “More info → Run anyway” (not signed).</li><li>Open Nebula; pick username; install 1.21.1.</li></ol>
-    </div>
-    <div class="card">
-      <h3>Linux</h3>
-      <pre>chmod +x Nebula-0.1.3-x86_64.AppImage
-./Nebula-0.1.3-x86_64.AppImage
-# or: sudo dpkg -i Nebula-0.1.3-x86_64.deb</pre>
-    </div>
-  </div>
-</section>
-
-<section id="friends">
-  <h2>Play with a friend</h2>
-  <ol class="steps">
-    <li>Both install Nebula; pick offline usernames.</li>
-    <li><b>Friends → Copy friend ID</b>; add each other; set Minecraft usernames.</li>
-    <li>One picks <b>Fabric</b>, opens a world, <b>Host or join</b>, invites.</li>
-    <li>Friend accepts; joins with the <b>exact</b> username. <i>Real cross-network test needs two internet connections.</i></li>
-  </ol>
-  <p class="muted">Add friends, chat, and invite them to your world, with no account needed. Friends connect directly and may use public relay servers. Turn off in Settings.</p>
-</section>
-
-<div class="disclaimer">
-  <b>Nebula is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft.</b><br>
-  No Mojang/Microsoft logos or assets. Minecraft game files are downloaded at runtime from Mojang only; nothing is bundled. MIT license.
-</div>
-
-</div>
+    <p>Nebula is an unofficial launcher independent of Mojang and Microsoft. Minecraft is a trademark of Mojang AB. Game files are downloaded from Mojang at runtime.</p>
+  </footer>
 </body>
 </html>
