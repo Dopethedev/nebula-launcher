@@ -17,6 +17,16 @@ pub enum LaunchMode {
     Microsoft,
 }
 
+/// Per-setup preferences for the Installed library (no saves or game files).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SetupPrefs {
+    #[serde(default)]
+    pub favorite: bool,
+    /// RAM override in MB for this setup; `None` uses the launcher default.
+    #[serde(default)]
+    pub ram_mb: Option<u32>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Profile {
@@ -45,6 +55,9 @@ pub struct Profile {
     /// Friends network: direct + optional public relay. User can turn off.
     #[serde(default = "default_true")]
     pub friends_enabled: bool,
+    /// Per-setup favorites / RAM, keyed by pack id or `main` for the base setup.
+    #[serde(default)]
+    pub setups: std::collections::BTreeMap<String, SetupPrefs>,
 }
 
 impl Default for Profile {
@@ -63,6 +76,7 @@ impl Default for Profile {
             language: default_language(),
             check_for_updates: true,
             friends_enabled: true,
+            setups: std::collections::BTreeMap::new(),
         }
     }
 }

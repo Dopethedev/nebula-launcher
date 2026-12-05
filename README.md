@@ -9,7 +9,7 @@ profiles and private world invites. Native egui/eframe. **Linux + Windows.**
 > servers**; nothing Mojang ships is bundled or redistributed. `Minecraft` is a
 > trademark of Mojang AB.
 
-**License:** MIT (`LICENSE`); **`THIRD_PARTY_LICENSES`** (`cargo-about`, `about.toml`); embedded fonts `assets/fonts/OFL.txt`,`UFL.txt`,`emoji-icon-font-mit-license.txt`; `LICENSE`. **`QA_CHECKLIST.md`.**
+**License:** MIT (`LICENSE`); **`THIRD_PARTY_LICENSES`** (`cargo-about`, `about.toml`); embedded fonts Inter (`Inter-OFL.txt`), JetBrains Mono (`JetBrainsMono-OFL.txt`, SIL OFL 1.1), `OFL.txt`,`emoji-icon-font-mit-license.txt`; `LICENSE`. **`QA_CHECKLIST.md`.**
 
 ## Download
 Latest: **https://github.com/Dopethedev/nebula-launcher/releases** (`vX.Y.Z`, `SHA256SUMS.txt`).
@@ -73,6 +73,58 @@ A freshly copied invite replaces the previous one for that friend. Revoking an
 invite blocks new connections. **Stop sharing** ends the current session for
 everyone. Nebula tries a direct encrypted connection and can use Iroh's public
 relay if needed. The guest can see which route is in use.
+
+### Quick Share World / Join Invite
+
+**Share World** and **Join Invite** are on **Play** and **Friends**, not only
+**Worlds**. With a single-player world open to LAN on a Fabric + Companion
+setup, **Share World** starts private sharing in one click. **Join Invite** lets
+a guest paste a `nebula1:` code right there, or join straight from a Friends
+world invite. The session shows the **world name**, the **invited username**,
+and **connection status** (`Direct · N ms` / `Relayed · N ms`, or
+`Disconnected`). Recovery is spelled out:
+
+- **Username mismatch:** use the *exact* offline username in the invite
+  (Settings → Offline username); host and guest must differ.
+- **Revoked invite:** the host can **Revoke invite**; old codes stop working.
+  Ask the host to **Copy invite** again.
+- **Host stopped sharing / world closed:** the host must reopen the world to
+  LAN and **Host world** again, then send a fresh invite.
+- **Close any running game** before joining an invite.
+
+**Microsoft sign-in stays optional and off by default.** Offline usernames only.
+**Fabric + Companion** is required on the host; **Vanilla 1.21.1** is enough on
+the guest. Minecraft game files are downloaded from Mojang at runtime.
+
+### Installed library
+
+**Play** shows an **Installed** library: a visual card per setup (your main
+install plus each modpack) with artwork, Minecraft version, loader and a
+**Play** button. Each card has a **favorite** star, **per-setup RAM** (0.5 GB
+steps, shown in GB, stored in MB; recommended 4 GB; ~75% system max), and
+**Saves** / **Logs** shortcuts. Setups stay isolated — worlds, mods and
+settings are not shared between cards. Per-setup RAM is remembered.
+
+### Sharing a setup + Modrinth details
+
+**Mods & Modpacks** shows **in-app Modrinth project details**: screenshots,
+description, compatible Minecraft 1.21.1 versions, and required dependencies
+(always applied on install).
+
+**Share setup** in **Mods & Modpacks** uses the selected offline Fabric
+setup for Minecraft 1.21.1. The card shows the selected setup and its game
+folder. Select the main installation or an installed Fabric modpack for Play
+to change the destination.
+
+**Export setup** writes a `*.nebula-setup` manifest with Modrinth project and
+version IDs and the filenames of local JARs. The manifest contains no JARs,
+worlds, credentials, or Minecraft game files. **Import setup** previews exact
+additions and replacements, including required dependencies, and marks missing
+local JARs for manual installation. Unlisted mods stay installed. When you click
+**Apply changes**, Nebula downloads and verifies the entire import before updating
+the selected setup's mods and index. After a successful apply, use **Restore
+previous setup** to recover both from the backup. Saves stay in place.
+
 
 ## Build the Fabric companion
 

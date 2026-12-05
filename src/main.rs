@@ -27,6 +27,7 @@ mod first_run;
 mod friends;
 mod i18n;
 mod launcher;
+mod library;
 mod logging;
 mod mods_page;
 mod offline;
@@ -48,7 +49,7 @@ use eframe::egui::{
 use launcher::{LaunchMode, Profile, valid_address};
 use setup_page::{Event as SetupEvent, SetupPage};
 use tokio::runtime::Runtime;
-use world_page::{Event as WorldEvent, WorldPage};
+use world_page::{Event as WorldEvent, QuickAction, WorldPage};
 
 const BACKGROUND: Color32 = theme::BACKGROUND;
 const PANEL: Color32 = theme::PANEL_BASE;
@@ -226,6 +227,7 @@ struct Nebula {
     world_shelf: dashboard::WorldShelf,
     world_search: String,
     first_run: first_run::FirstRun,
+    library: library::Library,
     /// Friendly error dialog (Copy details + Open logs).
     error_dialog: Option<logging::FriendlyError>,
     /// Phase 7: update available banner.
@@ -351,6 +353,7 @@ impl Nebula {
             world_shelf: dashboard::WorldShelf::default(),
             world_search: String::new(),
             first_run: first_run::FirstRun::new(),
+            library: library::Library,
             error_dialog: None,
             update_available: None,
             update_checked: false,
@@ -518,14 +521,48 @@ impl Nebula {
         let Some(Ok(code)) = self.worlds.make_world_invite(&mc_name) else {
             return;
         };
+        let world = self
+            .world_shelf
+            .latest_name()
+            .unwrap_or_else(|| "your world".to_owned());
         self.runtime.spawn(async move {
             let _ = service
-                .send_world_invite(&id, &code, &my_name, "world")
+                .send_world_invite(&id, &code, &my_name, &world)
                 .await;
         });
     }
 
     fn friends_page(&mut self, ui: &mut Ui) {
+        // Quick world actions are reachable from Friends too.
+        let pack = self.pack_profile().ok().flatten();
+        let detected_port = if self.profile.mode == LaunchMode::Offline {
+            pack.as_ref()
+                .or(Some(&self.profile.offline))
+                .and_then(|profile| profile.shared_port())
+        } else {
+            None
+        };
+        let can_launch = self.can_launch();
+        let busy = self.setup.is_busy() || self.mods.is_busy();
+        if let Some(action) = self.worlds.show_quick(
+            ui,
+            &self.runtime,
+            &self.profile,
+            detected_port,
+            can_launch,
+            busy,
+        ) {
+            match action {
+                QuickAction::Share(port) => {
+                    self.worlds
+                        .share(&self.runtime, port, self.world_shelf.latest_name());
+                    self.set_message("Starting private sharing…".to_owned(), false);
+                }
+                QuickAction::FocusJoin => self.navigate(Page::Worlds),
+            }
+        }
+        ui.add_space(8.0);
+
         let Some(service) = self.friends_service.clone() else {
             theme::glass_card(ui, |ui| {
                 ui.label(RichText::new("Friends unavailable.").color(MUTED));
@@ -748,9 +785,13 @@ impl Nebula {
                     {
                         match result {
                             Ok(code) => {
+                                let world = self
+                                    .world_shelf
+                                    .latest_name()
+                                    .unwrap_or_else(|| "your world".to_owned());
                                 self.runtime.spawn(async move {
                                     let _ =
-                                        svc.send_world_invite(&id, &code, &my_name, "world").await;
+                                        svc.send_world_invite(&id, &code, &my_name, &world).await;
                                 });
                                 self.set_message(format!("World invite sent to {name}."), false);
                             }
@@ -948,7 +989,7 @@ impl Nebula {
                     if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.open_logs"))).clicked() {
                         open_folder(&crate::paths::logs_dir());
                     }
-                    if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.reset"))).clicked() {
+                    if ui.add_enabled(!self.mods.is_busy(), Button::new(i18n::tr(&self.profile.language, "settings.reset"))).clicked() {
                         self.reset_launcher();
                     }
                 });
@@ -1235,7 +1276,19 @@ impl Nebula {
 
     fn pack_profile(&self) -> anyhow::Result<Option<offline::OfflineProfile>> {
         self.active_pack()
-            .map(|pack| pack.profile(&self.profile.offline.username))
+            .map(|pack| {
+                let mut profile = pack.profile(&self.profile.offline.username)?;
+                // Per-setup RAM override from the Installed library.
+                if let Some(ram) = self
+                    .profile
+                    .setups
+                    .get(&pack.id)
+                    .and_then(|prefs| prefs.ram_mb)
+                {
+                    profile.ram_mb = ram;
+                }
+                Ok(profile)
+            })
             .transpose()
     }
 
@@ -1246,18 +1299,52 @@ impl Nebula {
             .filter(|directory| profile.version.starts_with("fabric-loader-") && directory.is_dir())
     }
 
-    fn mods_page(&mut self, ui: &mut Ui) {
-        let can_change = self.child.is_none()
+    fn sharing_destination(&self) -> Option<content::setup_share::Destination> {
+        if self.profile.mode != LaunchMode::Offline {
+            return None;
+        }
+        let (name, game) = if let Some(pack) = self.active_pack() {
+            pack.loader.as_ref()?;
+            (pack.name.clone(), pack.game_dir())
+        } else {
+            let suffix = format!("-{}", offline::VANILLA_ID);
+            let version = self
+                .profile
+                .offline
+                .version
+                .strip_prefix("fabric-loader-")?;
+            version
+                .strip_suffix(&suffix)
+                .filter(|loader| !loader.is_empty())?;
+            (
+                "Main installation".to_owned(),
+                self.fabric_game()?.to_owned(),
+            )
+        };
+        Some(content::setup_share::Destination {
+            name,
+            game: game.canonicalize().ok().filter(|path| path.is_dir())?,
+        })
+    }
+
+    fn can_change_content(&self) -> bool {
+        self.child.is_none()
             && !self.worlds.is_busy()
             && !self.worlds.is_sharing()
-            && !self.setup.is_busy();
+            && !self.setup.is_busy()
+    }
+
+    fn mods_page(&mut self, ui: &mut Ui) {
+        let can_change = self.can_change_content();
         let game = self.fabric_game().map(Path::to_owned);
         let active = self.active_pack().map(|pack| pack.id.clone());
+        let destination = self.sharing_destination();
         match self.mods.show(
             ui,
             &self.runtime,
             game.as_deref(),
             active.as_deref(),
+            destination.as_ref(),
             can_change,
         ) {
             Some(mods_page::Action::SetupFabric) => {
@@ -1338,6 +1425,7 @@ impl Nebula {
             WorldInvite {
                 name, world, code, ..
             } => {
+                self.worlds.set_world_name(world.clone());
                 self.toast(format!("{name} invited you to {world}"));
                 self.join_world_invite(code);
             }
@@ -1401,6 +1489,13 @@ impl Nebula {
     }
 
     fn launch(&mut self, address: Option<&str>) -> bool {
+        if self.mods.is_busy() {
+            self.set_message(
+                "Wait for the current content operation to finish.".to_owned(),
+                true,
+            );
+            return false;
+        }
         // Refresh Microsoft token before launching online (keychain; no plaintext).
         if self.profile.mode == LaunchMode::Microsoft
             && let Ok(client) = reqwest::Client::builder().https_only(true).build()
@@ -1513,29 +1608,36 @@ impl eframe::App for Nebula {
             {
                 self.setup_event(event);
             }
+            let margin = if ui.ctx().content_rect().height() < 530.0 {
+                14
+            } else {
+                24
+            };
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
                         .fill(theme::BACKGROUND)
-                        .inner_margin(Margin::same(24)),
+                        .inner_margin(Margin::same(margin)),
                 )
                 .show_inside(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        let h = ui.available_height();
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width().min(620.0), h),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                if let Some(event) = self.first_run.show(
-                                    ui,
-                                    &mut self.profile,
-                                    &mut self.setup,
-                                    &self.runtime,
-                                ) {
-                                    self.setup_event(event);
-                                }
-                            },
-                        );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width().min(710.0), 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    if let Some(event) = self.first_run.show(
+                                        ui,
+                                        &mut self.profile,
+                                        &mut self.setup,
+                                        &self.runtime,
+                                        self.artwork.as_ref(),
+                                    ) {
+                                        self.setup_event(event);
+                                    }
+                                },
+                            );
+                        });
                     });
                 });
             return;
@@ -1620,7 +1722,13 @@ impl eframe::App for Nebula {
             ui.ctx().request_repaint();
         }
         let fabric = self.fabric_game().map(Path::to_owned);
-        if let Some(result) = self.mods.poll(ui.ctx(), &self.runtime, fabric.as_deref()) {
+        let destination = self.sharing_destination();
+        if let Some(result) = self.mods.poll(
+            ui.ctx(),
+            &self.runtime,
+            fabric.as_deref(),
+            destination.as_ref(),
+        ) {
             match result {
                 Ok(message) => self.set_message(message, false),
                 Err(error) => self.set_message(format!("{error:#}"), true),

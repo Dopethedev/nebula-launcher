@@ -16,14 +16,15 @@
 //!
 //! No step can exist without a forward path.
 
-use eframe::egui::{self, Button, RichText, Ui};
+use eframe::egui::{self, Button, RichText, TextureHandle, Ui};
 use tokio::runtime::Runtime;
 
 use crate::{
-    ERROR, MUTED, PRIMARY,
+    ERROR, MUTED, PRIMARY, background,
     i18n::tr,
     launcher::{LaunchMode, Profile, valid_username},
     setup_page::{Event, SetupPage},
+    theme,
 };
 
 /// The 5 ordered first-run steps.
@@ -118,137 +119,192 @@ impl FirstRun {
         profile: &mut Profile,
         setup: &mut SetupPage,
         runtime: &Runtime,
+        artwork: Option<&TextureHandle>,
     ) -> Option<Event> {
         let lang = crate::i18n::language(&profile.language).to_owned();
         let mut event = None;
+        show_welcome(ui, &lang, artwork);
+        ui.add_space(12.0);
+        theme::glass().inner_margin(24.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            show_progress(ui, self.step);
+            ui.add_space(17.0);
+            profile.mode = LaunchMode::Offline; // offline default
 
-        egui::Frame::new()
-            .fill(crate::theme::PANEL_BASE)
-            .stroke(egui::Stroke::new(1.0_f32, crate::theme::GLASS_BORDER))
-            .corner_radius(16)
-            .inner_margin(24.0)
-            .show(ui, |ui| {
-                ui.set_width(560.0);
-                ui.label(
-                    RichText::new(tr(&lang, "first_run.title"))
-                        .size(24.0)
-                        .strong(),
-                );
-                ui.label(RichText::new(tr(&lang, "first_run.subtitle")).color(MUTED));
-                // Step indicator, e.g. "Step 2 of 5"
-                ui.label(
-                    RichText::new(format!("Step {} of {}", self.step.index(), Step::COUNT))
-                        .color(MUTED)
-                        .size(12.0),
-                );
-                ui.add_space(16.0);
-                profile.mode = LaunchMode::Offline; // offline default
-
-                match self.step {
-                    Step::Username => {
-                        ui.label(RichText::new(tr(&lang, "first_run.username")).strong());
-                        ui.add(
-                            egui::TextEdit::singleline(&mut profile.offline.username)
-                                .hint_text(tr(&lang, "first_run.username_hint"))
-                                .desired_width(280.0)
-                                .char_limit(16),
-                        );
-                        // Short hint shown when Next can't be enabled.
-                        if !can_advance_step(self.step, profile, setup) {
-                            ui.label(
-                                RichText::new(tr(&lang, "first_run.username_hint"))
-                                    .color(MUTED)
-                                    .size(12.0),
-                            );
-                        }
-                    }
-                    Step::Ram => {
-                        ui.label(RichText::new(tr(&lang, "first_run.ram")).strong());
-                        ui.label(RichText::new(tr(&lang, "first_run.ram_hint")).color(MUTED));
-                        render_ram_slider(ui, &mut profile.offline.ram_mb);
-                    }
-                    Step::GameDir => {
-                        ui.label(RichText::new(tr(&lang, "first_run.gamedir")).strong());
-                        ui.label(RichText::new(tr(&lang, "first_run.gamedir_hint")).color(MUTED));
-                        let default = crate::paths::minecraft_dir().display().to_string();
-                        if profile.offline.game_directory.trim().is_empty() {
-                            profile.offline.game_directory = default.clone();
-                        }
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut profile.offline.game_directory)
-                                    .desired_width(380.0),
-                            );
-                            if ui.add(Button::new("Choose…")).clicked()
-                                && let Some(picked) = rfd::FileDialog::new().pick_folder()
-                            {
-                                profile.offline.game_directory = picked.display().to_string();
-                            }
-                        });
-                        // install directory = Nebula managed install; game dir chosen
-                        if !can_advance_step(self.step, profile, setup) {
-                            ui.label(
-                                RichText::new("Pick a game directory.")
-                                    .color(MUTED)
-                                    .size(12.0),
-                            );
-                        }
-                    }
-                    Step::Install => {
-                        if can_advance_step(self.step, profile, setup) {
-                            ui.label("Minecraft 1.21.1 is ready to play.");
-                        } else {
-                            event = setup.show_first_run_install(ui, &profile.offline, runtime);
-                            ui.label(
-                                RichText::new("Finish installing Minecraft 1.21.1 to continue.")
-                                    .color(MUTED)
-                                    .size(12.0),
-                            );
-                        }
-                    }
-                    Step::Ready => {
+            match self.step {
+                Step::Username => {
+                    step_heading(ui, tr(&lang, "first_run.username"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut profile.offline.username)
+                            .desired_width(280.0)
+                            .char_limit(16),
+                    );
+                    // Short hint shown when Next can't be enabled.
+                    if !can_advance_step(self.step, profile, setup) {
                         ui.label(
-                            RichText::new(tr(&lang, "first_run.ready"))
-                                .size(20.0)
-                                .strong()
-                                .color(PRIMARY),
+                            RichText::new(tr(&lang, "first_run.username_hint"))
+                                .color(MUTED)
+                                .size(12.0),
                         );
                     }
                 }
-
-                ui.add_space(12.0);
-                // ---- Navigation buttons: Back / Next / Finish ----
-                ui.horizontal(|ui| {
-                    if !self.step.is_first()
-                        && let Some(prev) = self.step.prev()
-                        && ui.add(Button::new(tr(&lang, "first_run.back"))).clicked()
-                    {
-                        self.step = prev;
+                Step::Ram => {
+                    step_heading(ui, tr(&lang, "first_run.ram"));
+                    ui.label(RichText::new(tr(&lang, "first_run.ram_hint")).color(MUTED));
+                    render_ram_slider(ui, &mut profile.offline.ram_mb);
+                }
+                Step::GameDir => {
+                    step_heading(ui, tr(&lang, "first_run.gamedir"));
+                    ui.label(RichText::new(tr(&lang, "first_run.gamedir_hint")).color(MUTED));
+                    let default = crate::paths::minecraft_dir().display().to_string();
+                    if profile.offline.game_directory.trim().is_empty() {
+                        profile.offline.game_directory = default.clone();
                     }
-                    if self.step.is_last() {
-                        if ui.add(primary(tr(&lang, "first_run.finish"))).clicked() {
-                            profile.first_run_complete = true;
+                    ui.horizontal(|ui| {
+                        let field_width = (ui.available_width() - 96.0).clamp(80.0, 380.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut profile.offline.game_directory)
+                                .desired_width(field_width),
+                        );
+                        if ui.add(Button::new("Choose…")).clicked()
+                            && let Some(picked) = rfd::FileDialog::new().pick_folder()
+                        {
+                            profile.offline.game_directory = picked.display().to_string();
                         }
-                    } else if let Some(next_step) = self.step.next() {
-                        let enabled = can_advance_step(self.step, profile, setup);
-                        let response =
-                            ui.add_enabled(enabled, primary(tr(&lang, "first_run.next")));
-                        if enabled && response.clicked() {
-                            self.step = next_step;
-                        }
+                    });
+                    // install directory = Nebula managed install; game dir chosen
+                    if !can_advance_step(self.step, profile, setup) {
+                        ui.label(
+                            RichText::new("Pick a game directory.")
+                                .color(MUTED)
+                                .size(12.0),
+                        );
                     }
-                });
+                }
+                Step::Install => {
+                    if can_advance_step(self.step, profile, setup) {
+                        ui.label("Minecraft 1.21.1 is ready to play.");
+                    } else {
+                        event = setup.show_first_run_install(ui, &profile.offline, runtime);
+                        ui.label(
+                            RichText::new("Finish installing Minecraft 1.21.1 to continue.")
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                    }
+                }
+                Step::Ready => {
+                    ui.label(
+                        RichText::new(tr(&lang, "first_run.ready"))
+                            .size(20.0)
+                            .strong()
+                            .color(PRIMARY),
+                    );
+                }
+            }
 
-                if self.step != Step::Install
-                    && let Some(error) = setup.last_error()
+            ui.add_space(12.0);
+            // ---- Navigation buttons: Back / Next / Finish ----
+            ui.horizontal(|ui| {
+                if !self.step.is_first()
+                    && let Some(prev) = self.step.prev()
+                    && ui
+                        .add(
+                            Button::new(tr(&lang, "first_run.back"))
+                                .min_size(egui::vec2(72.0, 35.0)),
+                        )
+                        .clicked()
                 {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(error).color(ERROR).size(13.0));
+                    self.step = prev;
+                }
+                if self.step.is_last() {
+                    if ui.add(primary(tr(&lang, "first_run.finish"))).clicked() {
+                        profile.first_run_complete = true;
+                    }
+                } else if let Some(next_step) = self.step.next() {
+                    let enabled = can_advance_step(self.step, profile, setup);
+                    let response = ui.add_enabled(enabled, primary(tr(&lang, "first_run.next")));
+                    if enabled && response.clicked() {
+                        self.step = next_step;
+                    }
                 }
             });
 
+            if self.step != Step::Install
+                && let Some(error) = setup.last_error()
+            {
+                ui.add_space(8.0);
+                ui.label(RichText::new(error).color(ERROR).size(13.0));
+            }
+        });
+
         event
     }
+}
+
+fn show_welcome(ui: &mut Ui, lang: &str, artwork: Option<&TextureHandle>) {
+    let compact = ui.ctx().content_rect().height() < 530.0;
+    let height = if compact { 86.0 } else { 152.0 };
+    let margin = if compact { 16.0 } else { 24.0 };
+    let mut backdrop = None;
+    let banner = theme::glass().inner_margin(margin).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.set_min_height(height);
+        backdrop = Some(ui.painter().add(egui::Shape::Noop));
+        let text_width = (ui.available_width() * 0.62)
+            .max(286.0)
+            .min(ui.available_width());
+        ui.allocate_ui(egui::vec2(text_width, 0.0), |ui| {
+            ui.set_width(text_width);
+            if !compact {
+                ui.add_space(14.0);
+                let (mark, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(30.0), egui::Sense::hover());
+                theme::mark(ui.painter(), mark);
+                ui.add_space(12.0);
+            }
+            ui.label(
+                RichText::new(tr(lang, "first_run.title"))
+                    .size(if compact { 27.0 } else { 33.0 })
+                    .strong()
+                    .color(theme::TEXT),
+            );
+            ui.label(RichText::new(tr(lang, "first_run.subtitle")).color(MUTED));
+        });
+    });
+    if let Some(index) = backdrop {
+        background::paint(ui, index, banner.response.rect, artwork, false);
+    }
+}
+
+fn show_progress(ui: &mut Ui, step: Step) {
+    ui.label(
+        RichText::new(format!("Step {} of {}", step.index(), Step::COUNT))
+            .color(MUTED)
+            .size(13.0),
+    );
+    ui.add_space(3.0);
+    let (track, _) = ui.allocate_exact_size(egui::vec2(152.0, 4.0), egui::Sense::hover());
+    let gap = 4.0;
+    let segment = (track.width() - gap * (Step::COUNT - 1) as f32) / Step::COUNT as f32;
+    for index in 0..Step::COUNT {
+        let start = track.min + egui::vec2((segment + gap) * index as f32, 0.0);
+        let rect = egui::Rect::from_min_size(start, egui::vec2(segment, track.height()));
+        ui.painter().rect_filled(
+            rect,
+            2,
+            if index < step.index() {
+                theme::ACCENT_ICON
+            } else {
+                theme::GLASS_ELEVATED
+            },
+        );
+    }
+}
+
+fn step_heading(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).strong().size(21.0));
+    ui.add_space(4.0);
 }
 
 /// Pure validity check for a step (drives **Next** enabled state + hints).
@@ -301,6 +357,7 @@ fn primary(label: &str) -> Button<'_> {
     Button::new(RichText::new(label).strong().color(egui::Color32::WHITE))
         .fill(PRIMARY)
         .corner_radius(8)
+        .min_size(egui::vec2(88.0, 35.0))
 }
 
 #[cfg(test)]
@@ -329,7 +386,7 @@ mod tests {
         };
         Harness::new_ui_state(
             |ui: &mut egui::Ui, s: &mut UiState| {
-                s.first.show(ui, &mut s.profile, &mut s.setup, &s.rt);
+                s.first.show(ui, &mut s.profile, &mut s.setup, &s.rt, None);
             },
             state,
         )

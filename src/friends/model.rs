@@ -110,7 +110,7 @@ impl FriendsData {
         let name = clean_name(name);
         // clear any matching pending requests
         self.incoming
-            .retain(|request| request.id != normalize_id_or_self(&request.id, &id));
+            .retain(|request| normalize_id_or_self(&request.id, &id) != id);
         self.friends.push(Friend {
             id,
             name,
@@ -242,6 +242,20 @@ mod tests {
         assert!(data.add_incoming(&other, "Sam", "SamMC", &own));
         assert!(data.decline(&other));
         assert!(!data.is_friend(&other));
+        Ok(())
+    }
+
+    #[test]
+    fn add_friend_clears_matching_pending_incoming() -> Result<()> {
+        let own = sample_id();
+        let friend = sample_id();
+        let mut data = FriendsData::default();
+        assert!(data.add_incoming(&friend, "Alex", "AlexMC", &own));
+        assert_eq!(data.incoming.len(), 1);
+        // Adding the friend manually must not leave a stale pending request.
+        data.add_friend(&friend, "Alex", "AlexMC", 1)?;
+        assert!(data.is_friend(&friend));
+        assert!(data.incoming.is_empty());
         Ok(())
     }
 }

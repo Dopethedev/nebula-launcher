@@ -11,7 +11,7 @@ use eframe::egui::{
 
 use crate::{
     ACCENT, BORDER, ERROR, MUTED, Nebula, PANEL, Page, TEXT, background, friends,
-    launcher::LaunchMode, primary_button, setup, theme, truncate_id,
+    launcher::LaunchMode, primary_button, setup, theme, truncate_id, world_page::QuickAction,
 };
 
 impl Nebula {
@@ -233,8 +233,13 @@ impl Nebula {
             if let Some(progress) = progress
                 && progress_width > 0.0
             {
+                let fraction = if progress.total == 0 {
+                    0.0
+                } else {
+                    (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0)
+                };
                 ui.add(
-                    egui::ProgressBar::new(progress.done as f32 / progress.total as f32)
+                    egui::ProgressBar::new(fraction)
                         .desired_width(progress_width)
                         .desired_height(6.0),
                 )
@@ -273,51 +278,73 @@ impl Nebula {
             ui.add_space(gap);
             self.multiplayer_panel(ui);
         }
+        let can_change = self.can_change_content();
+        if self.page == Page::Play {
+            let packs = self.mods.packs();
+            let artwork = self.artwork.as_ref();
+            let selected =
+                self.library
+                    .show(ui, &mut self.profile, packs, artwork, !self.mods.is_busy());
+            if let Some(pack) = selected {
+                self.profile.active_pack = pack;
+                if self.can_launch() {
+                    self.launch(None);
+                }
+            }
+            if self.mods.show_featured(ui, &self.runtime, can_change) {
+                self.navigate(Page::Mods);
+            }
+        }
+        if self.profile.mode == LaunchMode::Offline {
+            ui.add_space(14.0);
+            self.play_recent_worlds(ui);
+        }
     }
 
     fn play_main(&mut self, ui: &mut Ui) {
         self.play_banner(ui);
 
-        if self.profile.mode == LaunchMode::Offline {
-            if self.setup.progress().is_none() && self.active_pack().is_none() {
-                ui.add_space(8.0);
-                // collapsed "Installation options" card with a small arrow
-                theme::glass_card(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    egui::CollapsingHeader::new(RichText::new("Installation options").strong())
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let enabled = self.child.is_none()
-                                && !self.worlds.is_busy()
-                                && !self.worlds.is_sharing()
-                                && !self.mods.is_busy();
-                            if let Some(event) = self.setup.show_options(
-                                ui,
-                                &self.profile.offline,
-                                &self.runtime,
-                                enabled,
-                            ) {
-                                self.setup_event(event);
-                            }
-                        });
-                });
-            }
+        if self.profile.mode == LaunchMode::Offline
+            && self.setup.progress().is_none()
+            && self.active_pack().is_none()
+        {
+            ui.add_space(8.0);
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::CollapsingHeader::new(RichText::new("Installation options").strong())
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let enabled = self.child.is_none()
+                            && !self.worlds.is_busy()
+                            && !self.worlds.is_sharing()
+                            && !self.mods.is_busy();
+                        if let Some(event) = self.setup.show_options(
+                            ui,
+                            &self.profile.offline,
+                            &self.runtime,
+                            enabled,
+                        ) {
+                            self.setup_event(event);
+                        }
+                    });
+            });
+        }
+    }
 
-            ui.add_space(15.0);
-            let world_directory = self.active_pack().map(crate::content::Pack::game_dir);
-            self.world_shelf.refresh(
-                ui.ctx(),
-                world_directory
-                    .as_deref()
-                    .or_else(|| self.profile.offline.game_dir()),
-            );
-            ui.ctx().request_repaint_after(Duration::from_secs(3));
-            if let Some(world) = self
-                .world_shelf
-                .show(ui, &self.world_search, self.can_launch())
-            {
-                self.launch_world(&world);
-            }
+    fn play_recent_worlds(&mut self, ui: &mut Ui) {
+        let world_directory = self.active_pack().map(crate::content::Pack::game_dir);
+        self.world_shelf.refresh(
+            ui.ctx(),
+            world_directory
+                .as_deref()
+                .or_else(|| self.profile.offline.game_dir()),
+        );
+        ui.ctx().request_repaint_after(Duration::from_secs(3));
+        if let Some(world) = self
+            .world_shelf
+            .show(ui, &self.world_search, self.can_launch())
+        {
+            self.launch_world(&world);
         }
     }
 
@@ -453,6 +480,36 @@ impl Nebula {
     }
 
     fn multiplayer_panel(&mut self, ui: &mut Ui) {
+        // Quick path into a world: Share World / Join Invite within easy reach.
+        let pack = self.pack_profile().ok().flatten();
+        let detected_port = if self.profile.mode == LaunchMode::Offline {
+            pack.as_ref()
+                .or(Some(&self.profile.offline))
+                .and_then(|profile| profile.shared_port())
+        } else {
+            None
+        };
+        let can_launch = self.can_launch();
+        let busy = self.setup.is_busy() || self.mods.is_busy();
+        if let Some(action) = self.worlds.show_quick(
+            ui,
+            &self.runtime,
+            &self.profile,
+            detected_port,
+            can_launch,
+            busy,
+        ) {
+            match action {
+                QuickAction::Share(port) => {
+                    self.worlds
+                        .share(&self.runtime, port, self.world_shelf.latest_name());
+                    self.set_message("Starting private sharing…".to_owned(), false);
+                }
+                QuickAction::FocusJoin => self.navigate(Page::Worlds),
+            }
+        }
+        ui.add_space(8.0);
+
         let sharing = self.worlds.is_sharing();
         let session = self.worlds.status();
         let mut stop = false;
@@ -607,6 +664,11 @@ struct Save {
 }
 
 impl WorldShelf {
+    /// Name of the most recently played world (used as the shared world label).
+    pub fn latest_name(&self) -> Option<String> {
+        self.saves.first().map(|save| save.name.clone())
+    }
+
     pub fn refresh(&mut self, ctx: &Context, game: Option<&Path>) {
         let directory = game.map(|path| path.join("saves"));
         if self.directory == directory

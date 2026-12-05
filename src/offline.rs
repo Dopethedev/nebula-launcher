@@ -222,7 +222,7 @@ impl OfflineProfile {
         command.current_dir(&game);
         #[cfg(target_os = "macos")]
         command.arg("-XstartOnFirstThread");
-        let ram_mb = self.ram_mb.max(512);
+        let ram_mb = self.ram_mb.max(RAM_MIN_MB);
         command
             .args(["-Xms512m".to_owned(), format!("-Xmx{ram_mb}M")])
             .arg(system_property("java.library.path", &natives))
@@ -503,7 +503,8 @@ enum Auth {
 
 /// Default RAM (MiB) based on total system memory: ~1/4, clamped 1..8 GiB.
 pub fn default_ram_mb() -> u32 {
-    total_ram_mb().map_or(2048, |total| (total / 4).clamp(1024, 8192))
+    // 1/4 of system RAM, never below the 2 GB `RAM_MIN_MB` floor, capped at 8 GB.
+    total_ram_mb().map_or(RAM_MIN_MB, |total| (total / 4).clamp(RAM_MIN_MB, 8192))
 }
 
 /// Total system RAM in MiB (cross-platform via `sysinfo`).

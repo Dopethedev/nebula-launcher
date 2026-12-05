@@ -488,7 +488,13 @@ async fn handle_stream(
     state: ServiceState,
     peer_id: String,
 ) -> Result<()> {
-    let message = read_message(&mut recv).await?;
+    // Bound the wait for a complete framed message so a slow/garbage peer can't
+    // hold a task (and its connection) open indefinitely.
+    let message = match tokio::time::timeout(TIMEOUT, read_message(&mut recv)).await {
+        Ok(Ok(message)) => message,
+        Ok(Err(error)) => return Err(error),
+        Err(_) => anyhow::bail!("timed out waiting for message"),
+    };
     let response: Option<FriendMsg> = match message {
         FriendMsg::Request { name, mc_username } => {
             let added = {
@@ -585,6 +591,18 @@ async fn handle_stream(
 }
 
 async fn send_to(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    message: FriendMsg,
+) -> Result<Option<FriendMsg>> {
+    // Bound the entire round-trip; `connect` has its own timeout but stream
+    // setup, the write, and response read could otherwise stall.
+    tokio::time::timeout(TIMEOUT, send_to_inner(endpoint, addr, message))
+        .await
+        .context("Friend did not respond.")?
+}
+
+async fn send_to_inner(
     endpoint: &Endpoint,
     addr: EndpointAddr,
     message: FriendMsg,

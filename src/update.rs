@@ -147,8 +147,14 @@ fn asset_matches_current_os(name: &str) -> bool {
     }
 }
 
-/// Semantic-ish `a > b`. `0.2.0 > 0.1.0`, `v0.1.0`, `0.1.0-rc`.
+/// Compare SemVer versions, with the legacy numeric fallback for older tags.
 pub fn version_newer(a: &str, b: &str) -> bool {
+    if let (Ok(a), Ok(b)) = (
+        semver::Version::parse(a.trim_start_matches('v')),
+        semver::Version::parse(b.trim_start_matches('v')),
+    ) {
+        return a.cmp_precedence(&b).is_gt();
+    }
     fn parts(v: &str) -> Vec<u64> {
         v.trim_start_matches('v')
             .split(['.', '-', '+'])
@@ -224,7 +230,11 @@ fn expected_sha256(sums: &str, asset_name: &str) -> Option<String> {
     for line in sums.lines() {
         // `<hash>  <filename>` (sha256sum) or `<hash> <filename>`
         let mut parts = line.split_whitespace();
-        let hash = parts.next()?.to_owned();
+        // Skip blank lines instead of aborting the whole checksum scan.
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let hash = hash.to_owned();
         let name = parts
             .next()
             .unwrap_or("")
@@ -267,6 +277,8 @@ mod tests {
         assert!(version_newer("0.1.0.1", "0.1.0"));
         assert!(!version_newer("0.1.0", "0.1.0"));
         assert!(!version_newer("0.1.0", "0.2.0"));
+        assert!(version_newer("v0.1.4", "0.1.4-rc.1"));
+        assert!(!version_newer("0.1.4-rc.1", "0.1.4"));
     }
 
     #[test]
@@ -285,6 +297,12 @@ mod tests {
         );
         assert_eq!(
             expected_sha256(&sums, "Nebula-0.1.0-x86_64.AppImage").as_deref(),
+            Some(h.as_str())
+        );
+        // Blank lines must not abort the scan.
+        let with_blank = format!("\n\n{sums}\n\n");
+        assert_eq!(
+            expected_sha256(&with_blank, "Nebula-0.1.0-x86_64.AppImage").as_deref(),
             Some(h.as_str())
         );
     }

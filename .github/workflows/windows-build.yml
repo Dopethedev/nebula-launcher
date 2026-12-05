@@ -8,6 +8,7 @@ on:
 
 jobs:
   windows:
+    if: github.event_name != 'workflow_dispatch' || !startsWith(github.ref, 'refs/heads/rc/')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,3 +27,41 @@ jobs:
         with:
           name: nebula-launcher-windows-x86_64
           path: dist/*.zip
+
+  candidate-installer:
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/heads/rc/')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      - name: Package and hash the NSIS installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Path candidate-dist | Out-Null
+          cargo packager -f nsis -r -o candidate-dist
+          if ($LASTEXITCODE -ne 0) { throw "NSIS packaging failed" }
+          $installers = @(Get-ChildItem candidate-dist -Filter '*.exe' -File)
+          if ($installers.Count -ne 1) { throw "Expected one NSIS installer" }
+          $name = "Nebula-Setup-$version-x64.exe"
+          Rename-Item $installers[0].FullName $name
+          $hash = (Get-FileHash -Algorithm SHA256 (Join-Path candidate-dist $name)).Hash.ToLower()
+          "$hash  $name" | Set-Content (Join-Path candidate-dist 'SHA256SUMS-windows.txt') -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-candidate-installer
+          if-no-files-found: error
+          path: |
+            candidate-dist/Nebula-Setup-*-x64.exe
+            candidate-dist/SHA256SUMS-windows.txt

@@ -1,5 +1,6 @@
 mod modrinth;
 mod pack;
+pub mod setup_share;
 
 use std::{
     fs::File,
@@ -15,7 +16,8 @@ use sha2::{Digest, Sha512};
 use tokio::io::AsyncWriteExt;
 
 pub use modrinth::{
-    Kind, PAGE_SIZE, Project, SearchResults, import_mod, install_mod, installed_mods, search,
+    Kind, PAGE_SIZE, Project, ProjectDetails, SearchResults, compatible_versions, import_mod,
+    install_mod, installed_mods, load_project_artwork, project_details, search,
 };
 pub use pack::{Pack, PackSource, install_pack, installed_packs};
 

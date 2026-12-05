@@ -470,7 +470,13 @@ mod real_pack_verify {
     async fn real_modrinth_pack_installs_isolated_and_switches_back() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let project = {
-            let results = super::modrinth::search(super::Kind::Pack, String::new(), 0).await?;
+            let results = super::modrinth::search(
+                super::Kind::Pack,
+                String::new(),
+                0,
+                super::modrinth::PAGE_SIZE,
+            )
+            .await?;
             results
                 .hits
                 .into_iter()

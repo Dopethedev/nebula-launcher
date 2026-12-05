@@ -156,12 +156,13 @@ pub fn mark(painter: &Painter, rect: Rect) {
 }
 
 /// Embedded fonts (compiled into the binary; no OS font dependency).
-/// Proportional: Ubuntu-Light. Monospace: Hack. Emoji fallbacks appended.
-pub const PROPORTIONAL_FONT: &str = "nebula-ubuntu";
-pub const MONOSPACE_FONT: &str = "nebula-hack";
+/// Proportional: Inter (SIL OFL 1.1). Monospace: JetBrains Mono (SIL OFL 1.1).
+/// Emoji fallbacks appended; egui's built-ins remain as final fallback.
+pub const PROPORTIONAL_FONT: &str = "nebula-inter";
+pub const MONOSPACE_FONT: &str = "nebula-jetbrains-mono";
 
-static FONT_UBUNTU: &[u8] = include_bytes!("../assets/fonts/Ubuntu-Light.ttf");
-static FONT_HACK: &[u8] = include_bytes!("../assets/fonts/Hack-Regular.ttf");
+static FONT_INTER: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+static FONT_JETBRAINS_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 static FONT_NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf");
 static FONT_EMOJI_ICONS: &[u8] = include_bytes!("../assets/fonts/emoji-icon-font.ttf");
 
@@ -172,11 +173,11 @@ pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         PROPORTIONAL_FONT.to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(FONT_UBUNTU)),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_INTER)),
     );
     fonts.font_data.insert(
         MONOSPACE_FONT.to_owned(),
-        std::sync::Arc::new(egui::FontData::from_static(FONT_HACK)),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_JETBRAINS_MONO)),
     );
     fonts.font_data.insert(
         "nebula-noto-emoji".to_owned(),
