@@ -15,7 +15,8 @@ use sha2::{Digest, Sha512};
 use tokio::io::AsyncWriteExt;
 
 pub use modrinth::{
-    Kind, PAGE_SIZE, Project, SearchResults, import_mod, install_mod, installed_mods, search,
+    Kind, PAGE_SIZE, Project, SearchResults, import_file_content_local, import_mod,
+    install_file_content, install_mod, installed_files, installed_mods, search,
 };
 pub use pack::{Pack, PackSource, install_pack, installed_packs};
 

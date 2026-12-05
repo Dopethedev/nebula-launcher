@@ -21,6 +21,8 @@ pub enum Kind {
     #[default]
     Mod,
     Pack,
+    ResourcePack,
+    Shader,
 }
 
 impl Kind {
@@ -28,13 +30,25 @@ impl Kind {
         match self {
             Self::Mod => "mod",
             Self::Pack => "modpack",
+            Self::ResourcePack => "resource pack",
+            Self::Shader => "shader pack",
         }
     }
 
-    fn loaders(self) -> &'static str {
+    fn project_type(self) -> &'static str {
         match self {
-            Self::Mod => r#"["fabric"]"#,
-            Self::Pack => r#"["fabric","vanilla"]"#,
+            Self::Mod => "mod",
+            Self::Pack => "modpack",
+            Self::ResourcePack => "resourcepack",
+            Self::Shader => "shader",
+        }
+    }
+
+    fn loaders(self) -> Option<&'static str> {
+        match self {
+            Self::Mod => Some(r#"["fabric"]"#),
+            Self::Pack => Some(r#"["fabric","vanilla"]"#),
+            Self::ResourcePack | Self::Shader => None,
         }
     }
 
@@ -42,6 +56,16 @@ impl Kind {
         match self {
             Self::Mod => ".jar",
             Self::Pack => ".mrpack",
+            Self::ResourcePack | Self::Shader => ".zip",
+        }
+    }
+
+    pub fn folder(self) -> Option<&'static str> {
+        match self {
+            Self::Mod => Some("mods"),
+            Self::Pack => None,
+            Self::ResourcePack => Some("resourcepacks"),
+            Self::Shader => Some("shaderpacks"),
         }
     }
 }
@@ -64,24 +88,27 @@ pub struct SearchResults {
 pub const PAGE_SIZE: usize = 12;
 
 pub async fn search(kind: Kind, query: String, offset: usize) -> Result<SearchResults> {
-    let categories = match kind {
-        Kind::Mod => vec!["categories:fabric"],
-        Kind::Pack => vec!["categories:fabric", "categories:vanilla"],
-    };
-    let facets = serde_json::to_string(&[
-        vec![if kind == Kind::Mod {
-            "project_type:mod"
-        } else {
-            "project_type:modpack"
+    let mut facets: Vec<Vec<&str>> = vec![
+        vec![match kind.project_type() {
+            "mod" => "project_type:mod",
+            "modpack" => "project_type:modpack",
+            "resourcepack" => "project_type:resourcepack",
+            "shader" => "project_type:shader",
+            _ => "project_type:mod",
         }],
         vec!["versions:1.21.1"],
-        categories,
-        vec![
-            "client_side:required",
-            "client_side:optional",
-            "client_side:unknown",
-        ],
-    ])?;
+    ];
+    match kind {
+        Kind::Mod => facets.push(vec!["categories:fabric"]),
+        Kind::Pack => facets.push(vec!["categories:fabric", "categories:vanilla"]),
+        Kind::ResourcePack | Kind::Shader => {}
+    }
+    facets.push(vec![
+        "client_side:required",
+        "client_side:optional",
+        "client_side:unknown",
+    ]);
+    let facets = serde_json::to_string(&facets)?;
     let request = client()?.get(format!("{API}search")).query(&[
         ("query", query),
         ("facets", facets),
@@ -150,14 +177,19 @@ impl Release {
     }
 
     fn compatible(&self, kind: Kind) -> bool {
-        self.game_versions
+        let game_ok = self
+            .game_versions
             .iter()
-            .any(|version| version == VANILLA_ID)
-            && self
+            .any(|version| version == VANILLA_ID);
+        let loader_ok = match kind {
+            Kind::Mod => self.loaders.iter().any(|loader| loader == "fabric"),
+            Kind::Pack => self
                 .loaders
                 .iter()
-                .any(|loader| loader == "fabric" || (kind == Kind::Pack && loader == "vanilla"))
-            && self.file(kind).is_ok()
+                .any(|loader| loader == "fabric" || loader == "vanilla"),
+            Kind::ResourcePack | Kind::Shader => true,
+        };
+        game_ok && loader_ok && self.file(kind).is_ok()
     }
 }
 
@@ -184,10 +216,12 @@ fn project_id(id: &str) -> Result<&str> {
 
 pub async fn best_release(client: &Client, id: &str, kind: Kind) -> Result<Release> {
     let id = project_id(id)?;
-    let request = client.get(format!("{API}project/{id}/version")).query(&[
-        ("loaders", kind.loaders()),
-        ("game_versions", r#"["1.21.1"]"#),
-    ]);
+    let mut request = client
+        .get(format!("{API}project/{id}/version"))
+        .query(&[("game_versions", r#"["1.21.1"]"#)]);
+    if let Some(loaders) = kind.loaders() {
+        request = request.query(&[("loaders", loaders)]);
+    }
     let releases: Vec<Release> = read_json(request).await?;
     let mut compatible = releases
         .into_iter()
@@ -236,6 +270,65 @@ pub fn installed_mods(game: &Path) -> Vec<String> {
             let name = entry.file_name().into_string().ok()?;
             (entry.file_type().ok()?.is_file() && name.ends_with(".jar") && name != COMPANION_NAME)
                 .then_some(name)
+        })
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names
+}
+
+pub async fn install_file_content(
+    project: Project,
+    kind: Kind,
+    game: PathBuf,
+    progress: watch::Sender<Progress>,
+) -> Result<String> {
+    let folder = kind
+        .folder()
+        .context("This content type has no install folder.")?;
+    let directory = game.join(folder);
+    fs::create_dir_all(&directory)?;
+    let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+    let client = client()?;
+    progress.send_replace(Progress::phase("Checking compatible version"));
+    let release = best_release(&client, &project.project_id, kind).await?;
+    let file = release.file(kind)?;
+    let name = &file.filename;
+    ensure!(
+        portable_name(name) && name.ends_with(kind.extension()),
+        "The download filename is not supported."
+    );
+    let destination = directory.join(name);
+    if destination.exists() {
+        if file_matches(&destination, &file.hashes)? {
+            return Ok(format!("{} is already installed.", project.title));
+        }
+        bail!("A different file already uses the name {name} in {folder}.");
+    }
+    progress.send_replace(Progress {
+        label: "Downloading content",
+        done: 0,
+        total: 1,
+    });
+    let staging = tempfile::tempdir_in(&directory)?;
+    file.download(&client, &staging.path().join(name)).await?;
+    fs::hard_link(staging.path().join(name), &destination)
+        .or_else(|_| fs::copy(staging.path().join(name), &destination).map(|_| ()))
+        .with_context(|| format!("Could not add {name} to {folder}."))?;
+    Ok(format!("Installed {}.", project.title))
+}
+
+pub fn installed_files(kind: Kind, game: &Path) -> Vec<String> {
+    let Some(folder) = kind.folder() else {
+        return Vec::new();
+    };
+    let ext = kind.extension();
+    let mut names: Vec<_> = fs::read_dir(game.join(folder))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (entry.file_type().ok()?.is_file() && name.ends_with(ext)).then_some(name)
         })
         .collect();
     names.sort_by_key(|name| name.to_lowercase());
@@ -391,6 +484,38 @@ fn file_matches(path: &Path, hashes: &Hashes) -> Result<bool> {
     );
     let actual = super::hash_reader::<Sha512>(&mut file)?;
     Ok(actual.eq_ignore_ascii_case(&hashes.sha512))
+}
+
+pub async fn import_file_content_local(
+    source: PathBuf,
+    kind: Kind,
+    game: PathBuf,
+) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        let folder = kind
+            .folder()
+            .context("This content type has no install folder.")?;
+        let extension = kind.extension();
+        let filename = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| portable_name(name) && name.ends_with(extension))
+            .context("Choose a valid file name.")?;
+        let directory = game.join(folder);
+        fs::create_dir_all(&directory)?;
+        let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+        // Basic sanity check: readable archive/file.
+        let mut archive = open_archive(&source).context("Choose a valid zip file.")?;
+        drop(archive.by_index(0));
+        let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+        std::io::copy(&mut fs::File::open(&source)?, &mut temp)?;
+        temp.persist_noclobber(directory.join(filename))
+            .with_context(|| {
+                format!("Could not add {filename}. Check if it is already installed.")
+            })?;
+        Ok(format!("Added {filename}."))
+    })
+    .await?
 }
 
 pub async fn import_mod(source: PathBuf, game: PathBuf) -> Result<String> {

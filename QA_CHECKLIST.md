@@ -1,6 +1,6 @@
 # Nebula Launcher — QA Checklist (Phase 8)
 
-Version from `Cargo.toml` (`0.1.0`). Run on **Windows 10 + Windows 11 + Ubuntu**. Mark Pass/Fail + notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
+Record the version from `Cargo.toml` and the release or source revision under test. Run on **Windows 10, Windows 11, and Linux** and record each result with notes.
 
 **Disclaimer:** Nebula is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft. No Mojang/Microsoft logos or assets. Minecraft game files are downloaded at runtime from Mojang only, never bundled.
 
@@ -29,13 +29,51 @@ Version from `Cargo.toml` (`0.1.0`). Run on **Windows 10 + Windows 11 + Ubuntu**
 ## E. Modpacks
 - [ ] `.mrpack` local + **Modrinth modpack**; required deps; **per-pack saves/mods/settings**; `Pack::profile`; `game-files`; `active_pack`; **Installed→Select for Play→Play after restart**; **switch back Vanilla**; no partial. Real `install_pack` + isolated tested; **real GUI selected-pack launch + restart + switch-back + Friends-after-pack not run**. CurseForge/other loaders excluded. 
 
-## F. Worlds / private worlds
-- [ ] Open single-player → LAN; **Fabric + Companion**; host; `.nebula-lan-port`; `setOnlineMode(false)`; `nebula1:` invite; **`name=mc_username` exact**; `worlds::revoke`/`stop_sharing`; Stop. **two-instance local E2E**; `companion/dist/nebula-companion-0.1.0.jar`. `world_name` not tracked; `worlds.status "Hosting a private world"`. 
-- [ ] `worlds` saved worlds; real saves untouched. `nebula1` username caveat. 
+## F. Account-free private worlds
+
+Use disposable profiles and a daylight test world. On Linux, two instances on
+one machine need distinct `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and
+`XDG_CACHE_HOME` directories. For the cross-network test, use two players on
+separate internet connections, such as home broadband and a mobile hotspot.
+
+1. Use distinct offline usernames. Install Minecraft Java 1.21.1 with
+   **Fabric · World hosting** and Nebula Companion on the host and **Vanilla**
+   on the guest. Leave Microsoft sign-in off.
+2. Open the host's single-player world. Select **Esc → Open to LAN → Start LAN
+   World**. In Nebula, open **Worlds** and click **Host world** after it detects
+   the world. Keep both host apps open.
+3. On the host, add the guest's exact Minecraft username under **Friends →
+   Saved world addresses**. Select the guest on **Worlds**, click **Copy
+   invite**, and send the `nebula1:` code. On the guest, close any running
+   Minecraft, paste the code on **Worlds**, and click **Join world**.
+4. Each player walks while the other watches. Send a distinct in-game chat
+   message from each side and confirm it arrives on the other client. On the
+   guest's Nebula **Worlds** page, record **Direct** or **Relayed** and the
+   latency while Minecraft is connected.
+5. Click **Revoke invite** on the host. The active guest can continue to play.
+   On the guest, quit Minecraft and click **Disconnect** in Nebula if the
+   session is still shown. Retry the same code with **Join world**. Verify
+   Nebula rejects it before launching Minecraft and the host sees no new join.
+6. Copy a fresh invite and verify the guest can rejoin. Click **Stop sharing**
+   on the host. Verify the guest game disconnects, the host world stays open,
+   and its launcher returns to **Host world**.
+
+| Environment | Result | Route |
+| --- | --- | --- |
+| Published Linux v0.1.3 AppImage, Arch Linux, two isolated instances on one machine, 2026-12-04 | Passed with preinstalled disposable game files. Both clients saw the other avatar move and received chat. A revoked code gave the generic `connection lost` error and launched no game. A fresh code worked. Stop sharing disconnected the guest, and the host world stayed open. | Direct · 0 ms |
+| Patched source build based on `db78305`, same Linux setup, 2026-12-04 | Reran the complete sharing flow. Both clients saw movement and received chat. Revocation left the active guest connected and blocked a fresh join before Minecraft launched. Nebula reported that the invite was no longer valid or the host world was closed and asked the guest to get a new code. A new code worked. Stop sharing disconnected the guest and left the host world open. | Direct · 1 ms |
+| Two independent internet connections | Open. The QA machine had a single uplink and no independent peer was available. | Unobserved |
+| Public relay gameplay | Open. | Unobserved |
+| Windows 10 / 11 manual gameplay | Open. The v0.1.3 Windows CI and NSIS build passed. | Unobserved |
+
+The earlier v0.1.3 Linux test also recorded a clean AppImage installation and
+reopening a single-player save offline. See the [v0.1.3
+release](https://github.com/Dopethedev/nebula-launcher/releases/tag/v0.1.3)
+and [release workflow](https://github.com/Dopethedev/nebula-launcher/actions/runs/47296540438).
 
 ## G. Friends (serverless)
 - [ ] **Friends tab**; **Copy friend ID**; `nebula-friend1:`; `nebula-friends/1`; persistent Iroh `SecretKey` `0600`/Windows; `friends.json`; `chats/<peer>.json`; add; `Request/Accept`; `Presence::Online/InGame/Offline`; **≤5**; **Chat**; per-friend chat; unread; `Typing`; `format_time`; toasts; **Invite to my world**; `WorldInvite`; MC username. **`friends_enabled`** note + off. 
-- [ ] **note**: connects directly + may use public relay. **two-instance local E2E** `two_instances_add_friend_chat_and_world_invite`; **real two-GUI + cross-internet relay not run** (needs two internet connections). 
+- [ ] Run Friends requests, presence, launcher chat, and **Invite to my world** between two GUI instances on separate internet connections. Automated coverage exists in `two_instances_add_friend_chat_and_world_invite`. Section F records gameplay and code sharing through **Saved world addresses**.
 - [ ] No `microsoft_login` requirement; offline. 
 
 ## H. Updates (Phase 7)
@@ -48,9 +86,9 @@ Version from `Cargo.toml` (`0.1.0`). Run on **Windows 10 + Windows 11 + Ubuntu**
 - [ ] Real Windows 10 + 11; real GPU; **HiDPI 100/125/150/200%**; fonts; `windows_subsystem` no console; `keyring` if `microsoft_login`; `%APPDATA%`; NSIS; SmartScreen. 
 - [ ] Real Ubuntu; X11 + Wayland; `xdg-open`, `dpkg`, AppImage FUSE; `tracing`; `open_folder`. 
 - [ ] Real `microsoft_login` `microsoft_login=["dep:keyring"]` + Azure + owned MC + two internet. 
-- [ ] Real `gh` push `v0.1.0` + `windows-latest`/`ubuntu-latest` release CI. 
+- [x] v0.1.3 release CI passed on `windows-latest` and `ubuntu-latest` and published the packages.
 - [ ] Pixel layout; can't image-input. 
 
 ## Honest notes
-- Phase 1-7 verified here: `fmt`, `test`, `clippy`, `build`(+`--release`); Linux AppImage + `.deb` install + launch clean; contrast; `microsoft_login` both. **Not** real Windows GUI, not real update, not real Microsoft, not real `dpkg`, not CI-run, can't pixel-verify. 
+- Earlier QA covered `fmt`, `test`, `clippy`, debug and release builds, Linux AppImage launch, and launch from an extracted `.deb`. Windows GUI, update installation, Microsoft sign-in, and installation via `dpkg` still need manual verification.
 - `NEBULA_PAGE`, `nebula1`, `microsoft_login`, `XDG`, `%APPDATA%`. 
