@@ -5,6 +5,11 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.8] - 2026-12-07
+
+### Added
+- **Quick Offline Profile & Skin Switcher** (`src/launcher.rs`, `src/dashboard.rs`, `src/main.rs`): save multiple offline player profiles (username, skin PNG path, and Classic/Slim arm model) and swap profiles in 1 click from the top header pill, bottom-left sidebar profile card, or Settings, with automatic local skin server updates and friend skin re-broadcast.
+
 ## [0.1.7] - 2026-12-07
 
 ### Added

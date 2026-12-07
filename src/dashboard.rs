@@ -175,9 +175,19 @@ impl Nebula {
                 egui::FontId::proportional(11.0),
                 p.muted,
             );
-            if response.clicked() {
-                self.navigate(Page::Settings);
-            }
+            profile_painter.text(
+                egui::pos2(rect.right() - 14.0, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                "\u{25BE}",
+                egui::FontId::proportional(12.0),
+                p.muted,
+            );
+            let popup = egui::Popup::from_toggle_button_response(&response)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+            popup.show(|ui| {
+                self.account_switcher_menu(ui);
+            });
+            let _ = response.on_hover_text("Click to switch offline profile or open skin settings");
             ui.add_space(6.0);
             if let Some(identity) = &self.identity {
                 let id = identity.id_string();
@@ -257,8 +267,54 @@ impl Nebula {
                         theme::ThemePreset::Light => theme::ThemePreset::Midnight,
                     };
                 }
+                // Quick offline profile / skin switcher pill in header
+                let account_label = {
+                    let name = self.profile.offline.username.trim();
+                    match self.profile.mode {
+                        LaunchMode::Offline if !name.is_empty() => format!("{name} \u{25BE}"),
+                        LaunchMode::Offline => "Offline profile \u{25BE}".to_owned(),
+                        LaunchMode::Prism => "Prism \u{25BE}".to_owned(),
+                        LaunchMode::Microsoft => {
+                            let ms = self.profile.microsoft_username.trim();
+                            if ms.is_empty() {
+                                "Microsoft \u{25BE}".to_owned()
+                            } else {
+                                format!("{ms} \u{25BE}")
+                            }
+                        }
+                    }
+                };
+                let acc_btn = Button::new(RichText::new(account_label).small().color(p.text))
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .min_size(vec2(86.0, 32.0));
+                let acc_resp = ui
+                    .add(acc_btn)
+                    .on_hover_text("Quick switch offline profile & skin");
+                egui::Popup::from_toggle_button_response(&acc_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        self.account_switcher_menu(ui);
+                    });
             });
         });
+    }
+
+    pub(super) fn account_switcher_menu(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui.ctx());
+        ui.set_min_width(250.0);
+        ui.set_max_width(290.0);
+        ui.label(theme::semibold("Offline Profile & Skin").color(p.text));
+        let can_switch = self.can_switch_offline_account();
+        if self.render_saved_accounts_list(ui, can_switch) {
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Open skin & account settings…").clicked() {
+            ui.close();
+            self.navigate(Page::Settings);
+        }
     }
 
     pub(super) fn status_bar(&self, ui: &mut Ui) {

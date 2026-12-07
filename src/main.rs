@@ -248,6 +248,7 @@ struct Nebula {
     artwork: Option<egui::TextureHandle>,
     world_shelf: dashboard::WorldShelf,
     world_search: String,
+    new_account_name: String,
     first_run: first_run::FirstRun,
     library: library::Library,
     /// Friendly error dialog (Copy details + Open logs).
@@ -370,6 +371,7 @@ impl Nebula {
             artwork: background::load(&creation.egui_ctx),
             world_shelf: dashboard::WorldShelf::default(),
             world_search: String::new(),
+            new_account_name: String::new(),
             first_run: first_run::FirstRun::new(),
             library: library::Library,
             error_dialog: None,
@@ -638,6 +640,170 @@ impl Nebula {
         allowed.extend(self.invited_peers.values().cloned());
         allowed.extend(self.live_invites.iter().map(|i| i.invited_username.clone()));
         server.set_allowed_sessions(allowed);
+    }
+
+    fn can_switch_offline_account(&self) -> bool {
+        self.child.is_none() && !self.worlds.is_busy() && !self.worlds.is_sharing()
+    }
+
+    fn on_offline_account_changed(&mut self, toast_msg: Option<String>) {
+        if let Some(service) = &self.friends_service {
+            service.set_own_name(self.profile.offline.username.trim());
+        }
+        self.sync_skin_server();
+        self.broadcast_skin_to_friends();
+        if let Some(msg) = toast_msg {
+            self.set_message(msg.clone(), false);
+            self.toast(msg);
+        }
+    }
+
+    fn sync_current_account_if_saved(&mut self) {
+        let name = self.profile.offline.username.trim().to_owned();
+        if self
+            .profile
+            .saved_accounts
+            .iter()
+            .any(|acc| acc.username.eq_ignore_ascii_case(&name))
+        {
+            let _ = self.profile.save_current_offline_account();
+        }
+    }
+
+    fn render_saved_accounts_section(&mut self, ui: &mut Ui, can_switch: bool) {
+        let p = theme::palette(ui.ctx());
+        ui.separator();
+        ui.add_space(4.0);
+        ui.label(theme::semibold("Saved offline profiles").color(p.text));
+        let _ = self.render_saved_accounts_list(ui, can_switch);
+    }
+
+    fn render_saved_accounts_list(&mut self, ui: &mut Ui, can_switch: bool) -> bool {
+        let p = theme::palette(ui.ctx());
+        let active_name = self.profile.offline.username.trim().to_owned();
+        let accounts = self.profile.saved_accounts.clone();
+        let mut switch_to: Option<String> = None;
+        let mut remove_name: Option<String> = None;
+
+        if accounts.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Save your current profile or add another username to swap in 1 click.",
+                )
+                .color(p.muted)
+                .size(12.0),
+            );
+        } else {
+            for acc in &accounts {
+                let is_active = self.profile.mode == LaunchMode::Offline
+                    && acc.username.eq_ignore_ascii_case(&active_name);
+                let skin_tag = match (acc.skin_path.is_empty(), acc.skin_slim) {
+                    (true, _) => "Default",
+                    (false, true) => "Slim skin",
+                    (false, false) => "Classic skin",
+                };
+                ui.horizontal(|ui| {
+                    let label_text = if is_active {
+                        format!("\u{2713} {}", acc.username)
+                    } else {
+                        acc.username.clone()
+                    };
+                    let btn = Button::new(RichText::new(label_text).color(if is_active {
+                        Color32::WHITE
+                    } else {
+                        p.text
+                    }))
+                    .fill(if is_active { p.accent } else { p.elevated })
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8);
+                    if ui
+                        .add_enabled(can_switch && !is_active, btn)
+                        .on_disabled_hover_text(if is_active {
+                            "Currently active profile"
+                        } else {
+                            "Close running game and stop world sharing before switching profiles."
+                        })
+                        .clicked()
+                    {
+                        switch_to = Some(acc.username.clone());
+                    }
+                    ui.label(RichText::new(skin_tag).color(p.muted).size(11.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !is_active
+                            && ui
+                                .add_enabled(can_switch, Button::new("\u{00d7}").small())
+                                .on_hover_text("Remove saved profile")
+                                .clicked()
+                        {
+                            remove_name = Some(acc.username.clone());
+                        }
+                    });
+                });
+            }
+        }
+
+        let mut switched = false;
+        if let Some(name) = switch_to
+            && self.profile.select_offline_account(&name)
+        {
+            self.on_offline_account_changed(Some(format!("Switched profile to {name}.")));
+            switched = true;
+        }
+        if let Some(name) = remove_name {
+            self.profile.remove_saved_offline_account(&name);
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let current_valid = launcher::valid_username(self.profile.offline.username.trim());
+            let already_saved_exact = current_valid
+                && self.profile.saved_accounts.iter().any(|acc| {
+                    acc.username
+                        .eq_ignore_ascii_case(self.profile.offline.username.trim())
+                        && acc.skin_path == self.profile.offline.skin_path
+                        && acc.skin_slim == self.profile.offline.skin_slim
+                });
+            if current_valid
+                && !already_saved_exact
+                && ui
+                    .add_enabled(can_switch, Button::new("+ Save current"))
+                    .clicked()
+            {
+                match self.profile.save_current_offline_account() {
+                    Ok(name) => {
+                        self.on_offline_account_changed(Some(format!("Saved profile {name}.")))
+                    }
+                    Err(err) => self.set_message(err, true),
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.new_account_name)
+                    .hint_text("New username")
+                    .desired_width(130.0)
+                    .char_limit(16),
+            );
+            let submit = ui
+                .add_enabled(
+                    can_switch && !self.new_account_name.trim().is_empty(),
+                    primary_button("Add & use"),
+                )
+                .clicked()
+                || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            if submit && can_switch && !self.new_account_name.trim().is_empty() {
+                let candidate = self.new_account_name.clone();
+                match self.profile.add_and_select_offline_account(&candidate) {
+                    Ok(name) => {
+                        self.new_account_name.clear();
+                        self.on_offline_account_changed(Some(format!("Switched to {name}.")));
+                        switched = true;
+                    }
+                    Err(err) => self.set_message(err, true),
+                }
+            }
+        });
+        switched
     }
 
     fn validated_own_skin(&self) -> Option<(String, bool, Vec<u8>)> {
@@ -1343,13 +1509,14 @@ impl Nebula {
                             .checkbox(&mut self.profile.offline.skin_slim, "Slim (Alex) arm model")
                             .changed()
                         {
-                            self.sync_skin_server();
-                            self.broadcast_skin_to_friends();
+                            self.sync_current_account_if_saved();
+                            self.on_offline_account_changed(None);
                         }
                         if !self.profile.offline.skin_path.is_empty()
                             && ui.button("Clear custom skin").clicked()
                         {
                             self.profile.offline.skin_path.clear();
+                            self.sync_current_account_if_saved();
                             self.sync_skin_server();
                         }
                         if let Some(err) = &self.skin_preview.error {
@@ -1363,6 +1530,8 @@ impl Nebula {
                         }
                     });
                 });
+                ui.add_space(10.0);
+                self.render_saved_accounts_section(ui, can_change);
             });
             ui.add_space(10.0);
         }
@@ -1512,18 +1681,29 @@ impl Nebula {
                         }
                         LaunchMode::Offline => {
                             ui.label(RichText::new("Manage installations from Play or create custom instances.").color(p.muted));
-                            let offline = &mut self.profile.offline;
-                            field(ui, "Minecraft username", &mut offline.username, "Your offline username");
-                            egui::CollapsingHeader::new("Advanced paths & JVM args").show(ui, |ui| {
-                                let mut changed = field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
-                                changed |= field(ui, "Version folder name", &mut offline.version, "1.21.1");
-                                changed |= field(ui, "Java executable", &mut offline.java, "java");
-                                changed |= field(ui, "Game directory (optional)", &mut offline.game_directory, "Uses the installation directory by default");
-                                let _ = field(ui, "Extra JVM arguments", &mut offline.jvm_args, "-XX:+UseG1GC");
-                                if changed {
-                                    offline.managed_edition = None;
-                                }
-                            });
+                            let username_changed = {
+                                let offline = &mut self.profile.offline;
+                                let username_changed = field(
+                                    ui,
+                                    "Minecraft username",
+                                    &mut offline.username,
+                                    "Your offline username",
+                                );
+                                egui::CollapsingHeader::new("Advanced paths & JVM args").show(ui, |ui| {
+                                    let mut changed = field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
+                                    changed |= field(ui, "Version folder name", &mut offline.version, "1.21.1");
+                                    changed |= field(ui, "Java executable", &mut offline.java, "java");
+                                    changed |= field(ui, "Game directory (optional)", &mut offline.game_directory, "Uses the installation directory by default");
+                                    let _ = field(ui, "Extra JVM arguments", &mut offline.jvm_args, "-XX:+UseG1GC");
+                                    if changed {
+                                        offline.managed_edition = None;
+                                    }
+                                });
+                                username_changed
+                            };
+                            if username_changed {
+                                self.sync_skin_server();
+                            }
                         }
                     }
                 });
@@ -2524,8 +2704,8 @@ impl eframe::App for Nebula {
             if picker.is_finished() {
                 if let Ok(Some(path)) = self.runtime.block_on(self.skin_picker.take().unwrap()) {
                     self.profile.offline.skin_path = path.display().to_string();
-                    self.sync_skin_server();
-                    self.broadcast_skin_to_friends();
+                    self.sync_current_account_if_saved();
+                    self.on_offline_account_changed(None);
                 }
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(120));

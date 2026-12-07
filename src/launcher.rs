@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::offline::OfflineProfile;
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum LaunchMode {
     #[default]
     Prism,
@@ -73,6 +73,18 @@ pub struct Profile {
     /// Active custom instance ID (from Instance Manager), if selected.
     #[serde(default)]
     pub active_instance: Option<String>,
+    /// Saved offline player profiles (username + skin + Classic/Slim) for 1-click switching.
+    #[serde(default)]
+    pub saved_accounts: Vec<SavedOfflineAccount>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct SavedOfflineAccount {
+    pub username: String,
+    #[serde(default)]
+    pub skin_path: String,
+    #[serde(default)]
+    pub skin_slim: bool,
 }
 
 impl Default for Profile {
@@ -97,6 +109,7 @@ impl Default for Profile {
             accent_preset: crate::theme::AccentPreset::default(),
             library_grid_view: true,
             active_instance: None,
+            saved_accounts: Vec::new(),
         }
     }
 }
@@ -115,6 +128,95 @@ pub struct Friend {
 }
 
 impl Profile {
+    pub fn save_current_offline_account(&mut self) -> Result<String, &'static str> {
+        let name = self.offline.username.trim().to_owned();
+        if !valid_username(&name) {
+            return Err("Username must be 3-16 letters, numbers, or underscores.");
+        }
+        let entry = SavedOfflineAccount {
+            username: name.clone(),
+            skin_path: self.offline.skin_path.clone(),
+            skin_slim: self.offline.skin_slim,
+        };
+        if let Some(existing) = self
+            .saved_accounts
+            .iter_mut()
+            .find(|acc| acc.username.eq_ignore_ascii_case(&name))
+        {
+            *existing = entry;
+        } else {
+            self.saved_accounts.push(entry);
+        }
+        Ok(name)
+    }
+
+    pub fn add_and_select_offline_account(
+        &mut self,
+        username: &str,
+    ) -> Result<String, &'static str> {
+        let name = username.trim().to_owned();
+        if !valid_username(&name) {
+            return Err("Username must be 3-16 letters, numbers, or underscores.");
+        }
+        // Snapshot current active account before creating/switching if valid & unsaved.
+        if valid_username(self.offline.username.trim())
+            && !self.saved_accounts.iter().any(|a| {
+                a.username
+                    .eq_ignore_ascii_case(self.offline.username.trim())
+            })
+        {
+            let _ = self.save_current_offline_account();
+        }
+        if let Some(existing) = self
+            .saved_accounts
+            .iter()
+            .find(|a| a.username.eq_ignore_ascii_case(&name))
+            .cloned()
+        {
+            self.mode = LaunchMode::Offline;
+            self.offline.username = existing.username.clone();
+            self.offline.skin_path = existing.skin_path;
+            self.offline.skin_slim = existing.skin_slim;
+            return Ok(existing.username);
+        }
+        self.mode = LaunchMode::Offline;
+        self.offline.username = name.clone();
+        self.offline.skin_path.clear();
+        self.offline.skin_slim = false;
+        self.saved_accounts.push(SavedOfflineAccount {
+            username: name.clone(),
+            skin_path: String::new(),
+            skin_slim: false,
+        });
+        Ok(name)
+    }
+
+    pub fn select_offline_account(&mut self, username: &str) -> bool {
+        let Some(chosen) = self
+            .saved_accounts
+            .iter()
+            .find(|acc| acc.username.eq_ignore_ascii_case(username))
+            .cloned()
+        else {
+            return false;
+        };
+        // Persist edits on the currently active saved account before switching away.
+        let current = self.offline.username.trim().to_owned();
+        if valid_username(&current) && !current.eq_ignore_ascii_case(&chosen.username) {
+            let _ = self.save_current_offline_account();
+        }
+        self.mode = LaunchMode::Offline;
+        self.offline.username = chosen.username;
+        self.offline.skin_path = chosen.skin_path;
+        self.offline.skin_slim = chosen.skin_slim;
+        true
+    }
+
+    pub fn remove_saved_offline_account(&mut self, username: &str) {
+        self.saved_accounts
+            .retain(|acc| !acc.username.eq_ignore_ascii_case(username));
+    }
+
     pub fn add_friend(&mut self, name: &str, address: &str) -> Result<(), &'static str> {
         let name = name.trim();
         let address = address.trim();
@@ -271,4 +373,88 @@ pub fn valid_address(address: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_offline_accounts_save_switch_and_remove() {
+        let mut profile = Profile {
+            mode: LaunchMode::Offline,
+            offline: OfflineProfile {
+                username: "PlayerOne".to_owned(),
+                skin_path: "/tmp/one.png".to_owned(),
+                skin_slim: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            profile.save_current_offline_account(),
+            Ok("PlayerOne".to_owned())
+        );
+        assert_eq!(
+            profile.add_and_select_offline_account("AltBuilder"),
+            Ok("AltBuilder".to_owned())
+        );
+        assert_eq!(profile.offline.username, "AltBuilder");
+        assert!(profile.offline.skin_path.is_empty());
+        assert!(!profile.offline.skin_slim);
+        assert_eq!(profile.saved_accounts.len(), 2);
+
+        assert!(profile.select_offline_account("PlayerOne"));
+        assert_eq!(profile.offline.username, "PlayerOne");
+        assert_eq!(profile.offline.skin_path, "/tmp/one.png");
+        assert!(profile.offline.skin_slim);
+
+        profile.remove_saved_offline_account("AltBuilder");
+        assert_eq!(profile.saved_accounts.len(), 1);
+        assert_eq!(profile.saved_accounts[0].username, "PlayerOne");
+    }
+
+    #[test]
+    fn saved_offline_accounts_persist_edits_and_reject_invalid_names() {
+        let mut profile = Profile {
+            mode: LaunchMode::Prism,
+            offline: OfflineProfile {
+                username: "  BuilderOne  ".to_owned(),
+                skin_path: "/tmp/a.png".to_owned(),
+                skin_slim: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            profile.save_current_offline_account(),
+            Ok("BuilderOne".to_owned())
+        );
+        // Trimming + case-insensitive update avoids duplicates.
+        profile.offline.username = "builderone".to_owned();
+        profile.offline.skin_slim = true;
+        assert_eq!(
+            profile.save_current_offline_account(),
+            Ok("builderone".to_owned())
+        );
+        assert_eq!(profile.saved_accounts.len(), 1);
+
+        // Creating a second profile and editing it before switching back preserves edits.
+        assert_eq!(
+            profile.add_and_select_offline_account("BuilderTwo"),
+            Ok("BuilderTwo".to_owned())
+        );
+        assert_eq!(profile.mode, LaunchMode::Offline);
+        profile.offline.skin_path = "/tmp/two.png".to_owned();
+        assert!(profile.select_offline_account("BUILDERONE"));
+        assert!(profile.offline.skin_slim);
+
+        assert!(profile.select_offline_account("BuilderTwo"));
+        assert_eq!(profile.offline.skin_path, "/tmp/two.png");
+
+        // Invalid usernames are rejected cleanly without modifying saved accounts.
+        assert!(profile.add_and_select_offline_account("ab").is_err());
+        assert!(profile.add_and_select_offline_account("bad name").is_err());
+        assert_eq!(profile.saved_accounts.len(), 2);
+    }
 }
