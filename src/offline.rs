@@ -376,6 +376,7 @@ impl OfflineProfile {
         vars.insert("auth_player_name", username.to_owned());
         vars.insert("version_name", version.to_owned());
         vars.insert("game_directory", game.display().to_string());
+        vars.insert("assets_root", assets.display().to_string());
         vars.insert("assets_dir", assets.display().to_string());
         vars.insert(
             "game_assets",
@@ -1078,5 +1079,16 @@ mod launch_tests {
         assert!(supports_quick_play("1.20.4"));
         assert!(!supports_quick_play("1.19.4"));
         assert!(!supports_quick_play("1.12.2"));
+    }
+
+    #[test]
+    fn substitutes_assets_root_and_assets_dir() {
+        let mut vars = HashMap::new();
+        vars.insert("assets_root", "/tmp/mc/assets".to_owned());
+        vars.insert("assets_dir", "/tmp/mc/assets".to_owned());
+        vars.insert("assets_index_name", "17".to_owned());
+        assert_eq!(substitute_vars("${assets_root}", &vars), "/tmp/mc/assets");
+        assert_eq!(substitute_vars("${assets_dir}", &vars), "/tmp/mc/assets");
+        assert_eq!(substitute_vars("${assets_index_name}", &vars), "17");
     }
 }

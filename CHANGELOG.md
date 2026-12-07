@@ -5,6 +5,11 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-07
+
+### Fixed
+- Added `${assets_root}` launch variable substitution in `OfflineProfile::command` so Minecraft 1.21.1 finds its asset index (`17.json`), game sounds, music, and icons instead of passing literal `${assets_root}` to `--assetsDir`.
+
 ## [0.1.4] - 2026-12-07
 
 ### Added (invite-first + visual library + setup sharing; no new gameplay features)
