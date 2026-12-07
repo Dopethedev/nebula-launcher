@@ -17,8 +17,8 @@ use tokio::io::AsyncWriteExt;
 
 pub use modrinth::{
     Kind, PAGE_SIZE, Project, ProjectDetails, SearchResults, Target as ModrinthTarget,
-    compatible_versions_for, import_mod, install_content_for, installed_mods, load_project_artwork,
-    project_details, search_for,
+    compatible_versions_for, import_file_content_local, import_mod, install_content_for,
+    installed_files, installed_mods, load_project_artwork, project_details, search_for,
 };
 pub use pack::{Pack, PackSource, install_pack, installed_packs};
 

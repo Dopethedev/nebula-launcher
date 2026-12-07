@@ -55,6 +55,7 @@ async fn offline_invite_only_forwards_the_invited_username_and_revokes() -> Resu
             .relay_mode(RelayMode::Disabled)
             .bind()
             .await?;
+        let fresh_invite = Invite::parse(&invite.encode()?)?;
         let guest = Guest::with_endpoint(endpoint, invite).await?;
 
         let mut wrong_name = TcpStream::connect(guest.address()).await?;
@@ -82,6 +83,19 @@ async fn offline_invite_only_forwards_the_invited_username_and_revokes() -> Resu
         stale.write_all(&expected).await?;
         stale.shutdown().await?;
         assert_rejected(stale).await.context("revoked invite")?;
+
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let error = Guest::with_endpoint(endpoint, fresh_invite)
+            .await
+            .err()
+            .context("a fresh connection accepted a revoked invite")?;
+        assert_eq!(
+            error.to_string(),
+            "This invite is no longer valid or the host's world is closed. Ask the host for a new code."
+        );
 
         Ok(())
     })

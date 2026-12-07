@@ -455,6 +455,25 @@ pub fn installed_mods(game: &Path) -> Vec<String> {
     names
 }
 
+pub fn installed_files(kind: Kind, game: &Path) -> Vec<String> {
+    if kind == Kind::Pack {
+        return Vec::new();
+    }
+    let folder = kind.folder();
+    let ext = kind.extension();
+    let mut names: Vec<_> = fs::read_dir(game.join(folder))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            (entry.file_type().ok()?.is_file() && name.ends_with(ext)).then_some(name)
+        })
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names
+}
+
 pub async fn install_content_for(
     project: Project,
     kind: Kind,
@@ -678,6 +697,40 @@ pub(super) fn file_matches(path: &Path, hashes: &Hashes) -> Result<bool> {
     );
     let actual = super::hash_reader::<Sha512>(&mut file)?;
     Ok(actual.eq_ignore_ascii_case(&hashes.sha512))
+}
+
+pub async fn import_file_content_local(
+    source: PathBuf,
+    kind: Kind,
+    game: PathBuf,
+) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        ensure!(
+            kind != Kind::Pack,
+            "This content type has no install folder."
+        );
+        let folder = kind.folder();
+        let extension = kind.extension();
+        let filename = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| portable_name(name) && name.ends_with(extension))
+            .context("Choose a valid file name.")?;
+        let directory = game.join(folder);
+        fs::create_dir_all(&directory)?;
+        let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+        // Basic sanity check: readable archive/file.
+        let mut archive = open_archive(&source).context("Choose a valid zip file.")?;
+        drop(archive.by_index(0));
+        let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
+        std::io::copy(&mut fs::File::open(&source)?, &mut temp)?;
+        temp.persist_noclobber(directory.join(filename))
+            .with_context(|| {
+                format!("Could not add {filename}. Check if it is already installed.")
+            })?;
+        Ok(format!("Added {filename}."))
+    })
+    .await?
 }
 
 pub async fn import_mod(source: PathBuf, game: PathBuf) -> Result<String> {

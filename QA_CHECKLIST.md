@@ -1,6 +1,6 @@
 # Nebula Launcher — QA Checklist (Phase 8)
 
-Candidate version from `Cargo.toml` (`0.1.4-rc.1`). Run on **Windows 10 + Windows 11 + Ubuntu**. Mark Pass/Fail + notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
+Candidate version from `Cargo.toml` (`0.1.4`). Run on **Windows 10, Windows 11, and Linux** and record each result with notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
 
 **Disclaimer:** Nebula is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft. No Mojang/Microsoft logos or assets. Minecraft game files are downloaded at runtime from Mojang only, never bundled.
 
@@ -51,9 +51,17 @@ Candidate version from `Cargo.toml` (`0.1.4-rc.1`). Run on **Windows 10 + Window
 - [ ] Exercise the remaining launch shortcuts during Apply on installed Minecraft profiles.
 - [ ] Disposable profiles + copies of saves; verify join, movement, chat, invite revocation, **Stop sharing**, setup sharing; record **Direct/Relayed** when observed.
 
+| Environment | Result | Route |
+| --- | --- | --- |
+| Published Linux v0.1.3 AppImage, Arch Linux, two isolated instances on one machine, 2026-12-04 | Passed with preinstalled disposable game files. Both clients saw the other avatar move and received chat. A revoked code gave the generic `connection lost` error and launched no game. A fresh code worked. Stop sharing disconnected the guest, and the host world stayed open. | Direct · 0 ms |
+| Patched source build based on `db78305`, same Linux setup, 2026-12-04 | Reran the complete sharing flow. Both clients saw movement and received chat. Revocation left the active guest connected and blocked a fresh join before Minecraft launched. Nebula reported that the invite was no longer valid or the host world was closed and asked the guest to get a new code. A new code worked. Stop sharing disconnected the guest and left the host world open. | Direct · 1 ms |
+| Two independent internet connections | Open. The QA machine had a single uplink and no independent peer was available. | Unobserved |
+| Public relay gameplay | Open. | Unobserved |
+| Windows 10 / 11 manual gameplay | Open. The v0.1.3 Windows CI and NSIS build passed. | Unobserved |
+
 ## G. Friends (serverless)
 - [ ] **Friends tab**; **Copy friend ID**; `nebula-friend1:`; `nebula-friends/1`; persistent Iroh `SecretKey` `0600`/Windows; `friends.json`; `chats/<peer>.json`; add; `Request/Accept`; `Presence::Online/InGame/Offline`; **≤5**; **Chat**; per-friend chat; unread; `Typing`; `format_time`; toasts; **Invite to my world**; `WorldInvite`; MC username. **`friends_enabled`** note + off. 
-- [ ] **note**: connects directly + may use public relay. **two-instance local E2E** `two_instances_add_friend_chat_and_world_invite`; **real two-GUI + cross-internet relay not run** (needs two internet connections). 
+- [ ] Run Friends requests, presence, launcher chat, and **Invite to my world** between two GUI instances on separate internet connections. Automated coverage exists in `two_instances_add_friend_chat_and_world_invite`. Section F records gameplay and code sharing through **Saved world addresses**.
 - [ ] No `microsoft_login` requirement; offline. 
 
 ## H. Updates (Phase 7)
@@ -66,9 +74,9 @@ Candidate version from `Cargo.toml` (`0.1.4-rc.1`). Run on **Windows 10 + Window
 - [ ] Real Windows 10 + 11; real GPU; **HiDPI 100/125/150/200%**; fonts; `windows_subsystem` no console; `keyring` if `microsoft_login`; `%APPDATA%`; NSIS; SmartScreen. 
 - [ ] Real Ubuntu; X11 + Wayland; `xdg-open`, `dpkg`, AppImage FUSE; `tracing`; `open_folder`. 
 - [ ] Real `microsoft_login` `microsoft_login=["dep:keyring"]` + Azure + owned MC + two internet. 
-- [ ] Real `gh` push `v0.1.0` + `windows-latest`/`ubuntu-latest` release CI. 
+- [x] v0.1.3 release CI passed on `windows-latest` and `ubuntu-latest` and published the packages.
 - [ ] Pixel layout; can't image-input. 
 
 ## Honest notes
-- Phase 1-7 verified here: `fmt`, `test`, `clippy`, `build`(+`--release`); Linux AppImage + `.deb` install + launch clean; contrast; `microsoft_login` both. **Not** real Windows GUI, not real update, not real Microsoft, not real `dpkg`, not CI-run, can't pixel-verify. 
+- Earlier QA covered `fmt`, `test`, `clippy`, debug and release builds, Linux AppImage launch, and launch from an extracted `.deb`. Windows GUI, update installation, Microsoft sign-in, and installation via `dpkg` still need manual verification.
 - `NEBULA_PAGE`, `nebula1`, `microsoft_login`, `XDG`, `%APPDATA%`. 

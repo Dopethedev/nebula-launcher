@@ -51,6 +51,16 @@ impl Tab {
             Self::Installed => None,
         }
     }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mods => "Mods",
+            Self::Modpacks => "Modpacks",
+            Self::ResourcePacks => "Resource packs",
+            Self::Shaders => "Shaders",
+            Self::Installed => "Installed",
+        }
+    }
 }
 
 pub enum Action {
@@ -206,6 +216,8 @@ pub struct ModsPage {
     featured: Catalog,
     packs: Vec<Pack>,
     mods_list: Vec<String>,
+    resource_packs_list: Vec<String>,
+    shaders_list: Vec<String>,
     viewed_game: Option<PathBuf>,
     install: Option<Install>,
     picker: Option<(Kind, JoinHandle<Option<PathBuf>>)>,
@@ -238,6 +250,8 @@ impl ModsPage {
             featured: Catalog::default(),
             packs,
             mods_list: Vec::new(),
+            resource_packs_list: Vec::new(),
+            shaders_list: Vec::new(),
             viewed_game: None,
             install: None,
             picker: None,
@@ -338,15 +352,15 @@ impl ModsPage {
         let mut action = None;
         // Tabs fill the selected option with the primary accent.
         ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (Tab::Mods, "Mods"),
-                (Tab::Modpacks, "Modpacks"),
-                (Tab::ResourcePacks, "Resource Packs"),
-                (Tab::Shaders, "Shaders"),
-                (Tab::Installed, "Installed"),
+            for tab in [
+                Tab::Mods,
+                Tab::Modpacks,
+                Tab::ResourcePacks,
+                Tab::Shaders,
+                Tab::Installed,
             ] {
                 let selected = self.tab == tab;
-                let pill = Button::new(RichText::new(label).color(if selected {
+                let pill = Button::new(RichText::new(tab.label()).color(if selected {
                     egui::Color32::WHITE
                 } else {
                     p.muted
@@ -386,11 +400,20 @@ impl ModsPage {
                         {
                             action = Some(Action::SetupFabric);
                         }
-                    } else if ui
-                        .add_enabled(can_install, Button::new("Add local .jar"))
-                        .clicked()
-                    {
-                        self.pick(runtime, Kind::Mod);
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(can_install, Button::new("Add local .jar"))
+                                .clicked()
+                            {
+                                self.pick(runtime, Kind::Mod);
+                            }
+                            ui.label(
+                                RichText::new("Supported: Fabric .jar")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                        });
                     }
                 }
                 Tab::Modpacks => {
@@ -403,12 +426,15 @@ impl ModsPage {
                         )
                         .color(p.muted),
                     );
-                    if ui
-                        .add_enabled(can_install, Button::new("Import .mrpack"))
-                        .clicked()
-                    {
-                        self.pick(runtime, Kind::Pack);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(can_install, Button::new("Import .mrpack"))
+                            .clicked()
+                        {
+                            self.pick(runtime, Kind::Pack);
+                        }
+                        ui.label(RichText::new("Supported: .mrpack").small().color(p.muted));
+                    });
                 }
                 Tab::ResourcePacks => {
                     ui.horizontal_wrapped(|ui| {
@@ -423,6 +449,26 @@ impl ModsPage {
                         )
                         .color(p.muted),
                     );
+                    if game.is_none() {
+                        ui.label(
+                            RichText::new("Install Minecraft first to add resource packs.")
+                                .color(p.muted),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(can_install, Button::new("Add local .zip"))
+                                .clicked()
+                            {
+                                self.pick(runtime, Kind::ResourcePack);
+                            }
+                            ui.label(
+                                RichText::new("Supported: .zip resource pack")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                        });
+                    }
                 }
                 Tab::Shaders => {
                     ui.horizontal_wrapped(|ui| {
@@ -435,16 +481,45 @@ impl ModsPage {
                         )
                         .color(p.muted),
                     );
+                    if game.is_none() {
+                        ui.label(
+                            RichText::new("Install Minecraft first to add shader packs.")
+                                .color(p.muted),
+                        );
+                    } else {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(can_install, Button::new("Add local .zip"))
+                                .clicked()
+                            {
+                                self.pick(runtime, Kind::Shader);
+                            }
+                            ui.label(
+                                RichText::new("Supported: .zip shader pack")
+                                    .small()
+                                    .color(p.muted),
+                            );
+                        });
+                    }
                 }
                 Tab::Installed => {
-                    ui.label(theme::semibold("Installed modpacks"));
-                    if active.is_some()
-                        && ui
-                            .add_enabled(can_install, Button::new("Use main installation"))
+                    ui.label(theme::semibold("Installed content"));
+                    ui.horizontal_wrapped(|ui| {
+                        if active.is_some()
+                            && ui
+                                .add_enabled(can_install, Button::new("Use main installation"))
+                                .clicked()
+                        {
+                            action = Some(Action::SelectPack(None));
+                        }
+                        if ui
+                            .add_enabled(game.is_some(), Button::new("Open game folder"))
                             .clicked()
-                    {
-                        action = Some(Action::SelectPack(None));
-                    }
+                            && let Some(game) = game
+                        {
+                            crate::launcher::open_folder(game);
+                        }
+                    });
                 }
             }
             if let Some(progress) = self.progress() {
@@ -545,17 +620,78 @@ impl ModsPage {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::semibold("Installed mods in active setup"));
+                    ui.label(RichText::new(format!("({})", self.mods_list.len())).color(p.muted));
                     if ui
                         .add_enabled(game.is_some(), Button::new("Refresh"))
                         .clicked()
                     {
                         self.refresh_mods(game);
                     }
+                    if ui
+                        .add_enabled(game.is_some(), Button::new("Open folder"))
+                        .clicked()
+                        && let Some(game) = game
+                    {
+                        crate::launcher::open_folder(&game.join("mods"));
+                    }
                 });
                 if self.mods_list.is_empty() {
                     ui.label(RichText::new("Installed mods will appear here.").color(p.muted));
                 }
                 for name in &self.mods_list {
+                    ui.label(name);
+                }
+            });
+
+            ui.add_space(13.0);
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::semibold("Installed resource packs"));
+                    ui.label(
+                        RichText::new(format!("({})", self.resource_packs_list.len()))
+                            .color(p.muted),
+                    );
+                    if ui
+                        .add_enabled(game.is_some(), Button::new("Open folder"))
+                        .clicked()
+                        && let Some(game) = game
+                    {
+                        crate::launcher::open_folder(&game.join("resourcepacks"));
+                    }
+                });
+                if self.resource_packs_list.is_empty() {
+                    ui.label(
+                        RichText::new("Installed resource packs will appear here.").color(p.muted),
+                    );
+                }
+                for name in &self.resource_packs_list {
+                    ui.label(name);
+                }
+            });
+
+            ui.add_space(13.0);
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::semibold("Installed shader packs"));
+                    ui.label(
+                        RichText::new(format!("({})", self.shaders_list.len())).color(p.muted),
+                    );
+                    if ui
+                        .add_enabled(game.is_some(), Button::new("Open folder"))
+                        .clicked()
+                        && let Some(game) = game
+                    {
+                        crate::launcher::open_folder(&game.join("shaderpacks"));
+                    }
+                });
+                if self.shaders_list.is_empty() {
+                    ui.label(
+                        RichText::new("Installed shader packs will appear here.").color(p.muted),
+                    );
+                }
+                for name in &self.shaders_list {
                     ui.label(name);
                 }
             });
@@ -566,6 +702,12 @@ impl ModsPage {
     fn refresh_mods(&mut self, game: Option<&Path>) {
         self.viewed_game = game.map(Path::to_owned);
         self.mods_list = game.map(content::installed_mods).unwrap_or_default();
+        self.resource_packs_list = game
+            .map(|game| content::installed_files(content::Kind::ResourcePack, game))
+            .unwrap_or_default();
+        self.shaders_list = game
+            .map(|game| content::installed_files(content::Kind::Shader, game))
+            .unwrap_or_default();
     }
 
     fn pick(&mut self, runtime: &Runtime, kind: Kind) {
@@ -653,7 +795,16 @@ impl ModsPage {
                         }
                     }
                     Kind::Pack => self.start_pack(runtime, PackSource::Local(path)),
-                    Kind::ResourcePack | Kind::Shader => {}
+                    Kind::ResourcePack | Kind::Shader => {
+                        if let Some(game) = game {
+                            let game = game.to_owned();
+                            self.start(runtime, |_| async move {
+                                content::import_file_content_local(path, kind, game)
+                                    .await
+                                    .map(Completion::Imported)
+                            });
+                        }
+                    }
                 },
                 Ok(None) => {}
                 Err(error) => {
@@ -731,7 +882,7 @@ impl Catalog {
             let input = ui.add(
                 TextEdit::singleline(&mut self.query)
                     .hint_text(hint)
-                    .desired_width((ui.available_width() - 100.0).clamp(165.0, 340.0))
+                    .desired_width((ui.available_width() - 170.0).clamp(165.0, 340.0))
                     .char_limit(100),
             );
             if input.changed() {
@@ -739,6 +890,16 @@ impl Catalog {
             }
             submit = ui.button("Search").clicked()
                 || (input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            if ui
+                .add_enabled(
+                    !self.query.is_empty() || !self.submitted.is_empty(),
+                    Button::new("Clear"),
+                )
+                .clicked()
+            {
+                self.query.clear();
+                self.request(runtime, kind, target, 0, content::PAGE_SIZE);
+            }
         });
         if let Some(edited) = self.last_edit {
             if edited.elapsed() >= Duration::from_millis(320) {

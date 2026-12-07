@@ -265,11 +265,14 @@ async fn serve_guest(connection: Connection, address: SocketAddr, invites: Invit
     let Ok(Ok((send, recv))) = timeout(TIMEOUT, connection.accept_bi()).await else {
         return;
     };
-    if !matches!(
-        accept_stream(send, recv, address, &invites, false).await,
-        Ok(true)
-    ) {
-        return;
+    match accept_stream(send, recv, address, &invites, false).await {
+        Ok(true) => {}
+        Ok(false) => {
+            // Keep the connection alive until the guest has received the rejection and left.
+            let _ = timeout(TIMEOUT, connection.closed()).await;
+            return;
+        }
+        Err(_) => return,
     }
 
     let mut streams = JoinSet::new();
@@ -346,7 +349,7 @@ async fn authenticate(
     send.write_all(&header).await?;
     ensure!(
         recv.read_u8().await? == ACCEPTED,
-        "The invite expired or the host's world is closed."
+        "This invite is no longer valid or the host's world is closed. Ask the host for a new code."
     );
     Ok((send, recv))
 }
