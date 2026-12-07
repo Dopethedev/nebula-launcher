@@ -73,7 +73,7 @@ enum Completion {
     Imported(String),
     SharePreview(Option<Box<share::ImportPlan>>),
     Shared(String),
-    Pack(Pack),
+    Pack(Box<Pack>),
 }
 
 struct Install {
@@ -236,6 +236,7 @@ pub struct ModsPage {
     versions_task: Option<JoinHandle<Result<Vec<String>>>>,
     share_msg: Option<String>,
     pending_import: Option<Box<share::ImportPlan>>,
+    last_installed_pack: Option<(String, String)>,
 }
 
 impl ModsPage {
@@ -274,6 +275,7 @@ impl ModsPage {
             versions_task: None,
             share_msg: None,
             pending_import: None,
+            last_installed_pack: None,
         }
     }
 
@@ -626,6 +628,7 @@ impl ModsPage {
                     RichText::new("Browse or import a modpack to add it here.").color(p.muted),
                 );
             }
+            let mut export_pack: Option<Pack> = None;
             for pack in &self.packs {
                 theme::glass_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -639,19 +642,33 @@ impl ModsPage {
                         ))
                         .color(p.muted),
                     );
-                    let selected = Some(pack.id.as_str()) == active;
-                    let label = if selected {
-                        "Selected for Play"
-                    } else {
-                        "Select for Play"
-                    };
-                    if ui
-                        .add_enabled(can_install && !selected, primary_button(label))
-                        .clicked()
-                    {
-                        action = Some(Action::SelectPack(Some(pack.id.clone())));
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let selected = Some(pack.id.as_str()) == active;
+                        let label = if selected {
+                            "Selected for Play"
+                        } else {
+                            "Select for Play"
+                        };
+                        if ui
+                            .add_enabled(can_install && !selected, primary_button(label))
+                            .clicked()
+                        {
+                            action = Some(Action::SelectPack(Some(pack.id.clone())));
+                        }
+                        if ui
+                            .add_enabled(
+                                can_install && !self.is_busy(),
+                                Button::new("Export .mrpack…"),
+                            )
+                            .clicked()
+                        {
+                            export_pack = Some(pack.clone());
+                        }
+                    });
                 });
+            }
+            if let Some(pack) = export_pack {
+                self.start_export_mrpack(runtime, pack);
             }
             if self.viewed_game.as_deref() != game {
                 self.refresh_mods(game);
@@ -893,6 +910,66 @@ impl ModsPage {
         ));
     }
 
+    pub fn start_pack_by_id(
+        &mut self,
+        runtime: &Runtime,
+        project_id: String,
+        version_id: Option<String>,
+        preferred_mc: Option<String>,
+    ) {
+        self.start_pack_for(
+            runtime,
+            PackSource::CatalogVersion {
+                project_id,
+                version_id,
+            },
+            preferred_mc,
+        );
+    }
+
+    pub fn take_last_installed_pack(&mut self) -> Option<(String, String)> {
+        self.last_installed_pack.take()
+    }
+
+    fn start_export_mrpack(&mut self, runtime: &Runtime, pack: Pack) {
+        let game_dir = pack.game_dir();
+        let name = pack.name.clone();
+        let mc_version = pack.mc_version.clone();
+        let loader = pack.effective_loader();
+        let loader_version = pack.loader.clone();
+        self.start(runtime, move |report| async move {
+            report.send_replace(Progress::phase("Waiting for export location"));
+            let default_file = content::default_mrpack_filename(&name);
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Modrinth Modpack", &["mrpack"])
+                .set_file_name(&default_file)
+                .save_file()
+                .await
+            else {
+                return Ok(Completion::Imported("Export cancelled.".to_owned()));
+            };
+            report.send_replace(Progress::phase("Building .mrpack archive"));
+            let export = content::export_mrpack(
+                &name,
+                &game_dir,
+                &mc_version,
+                loader,
+                loader_version.as_deref(),
+                file.path(),
+            )
+            .await?;
+            Ok(Completion::Imported(format!(
+                "Exported {} ({} Modrinth mods, {} override files).",
+                file.path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("modpack.mrpack"),
+                export.modrinth_files,
+                export.override_files
+            )))
+        });
+    }
+
     fn start_pack(&mut self, runtime: &Runtime, source: PackSource) {
         self.start_pack_for(runtime, source, None);
     }
@@ -909,7 +986,7 @@ impl ModsPage {
         self.start(runtime, move |report| async move {
             content::install_pack_for(root, source, preferred_mc, report)
                 .await
-                .map(Completion::Pack)
+                .map(|pack| Completion::Pack(Box::new(pack)))
         });
     }
 
@@ -1044,7 +1121,9 @@ impl ModsPage {
                 message
             }
             Completion::Pack(pack) => {
+                let pack = *pack;
                 let message = format!("Installed {}. Select it to play.", pack.name);
+                self.last_installed_pack = Some((pack.id.clone(), pack.name.clone()));
                 self.packs.push(pack);
                 self.packs.sort_by(|first, second| {
                     first

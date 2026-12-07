@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Nebula Launcher for Minecraft: Java Edition 1.21.1. Play offline, manage Fabric mods and modpacks, and invite friends to private worlds on Windows and Linux.">
+  <meta name="description" content="Nebula Launcher for Minecraft: Java Edition. Manage isolated Vanilla, Fabric, Quilt, Forge, and NeoForge instances, customize offline skins, and share private P2P worlds without port forwarding.">
   <meta name="theme-color" content="#0b0814">
-  <title>Nebula Launcher — Minecraft: Java Edition 1.21.1</title>
+  <title>Nebula Launcher — Minecraft: Java Edition</title>
   <link rel="icon" href="assets/app-icon.svg?v=2" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -33,32 +33,32 @@
       <div class="shell hero-inner">
         <div class="eyebrow-badge">
           <span class="eyebrow-dot" aria-hidden="true"></span>
-          <span>Minecraft: Java Edition 1.21.1 · Windows &amp; Linux</span>
+          <span>Minecraft: Java Edition · Windows &amp; Linux</span>
         </div>
         <h1 id="hero-title">Play Minecraft<br><span>with Nebula</span></h1>
         <p class="hero-subtitle">
-          A fast, native Rust launcher for Minecraft 1.21.1. Play with an offline username, install Fabric mods from Modrinth, and share private worlds with friends.
+          A fast, native Rust launcher for Minecraft: Java Edition. Run isolated Vanilla, Fabric, Quilt, Forge, or NeoForge setups, wear custom offline skins, and share private P2P worlds without port forwarding.
         </p>
         <div class="hero-actions">
-          <a class="button button-primary" href="#download">Download v0.1.8</a>
+          <a class="button button-primary" href="#download">Download v0.1.9</a>
           <a class="button button-secondary" href="#preview">Explore the launcher</a>
         </div>
         <div class="hero-highlights" aria-label="Key highlights">
           <span class="highlight-chip">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            Offline profiles
+            Profiles &amp; custom skins
           </span>
           <span class="highlight-chip">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/></svg>
-            Auto Java 21
+            Auto Java 8 / 17 / 21
           </span>
           <span class="highlight-chip">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
-            Modrinth &amp; .mrpack
+            All-Loader .mrpack
           </span>
           <span class="highlight-chip">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-            Private world invites
+            Encrypted P2P worlds
           </span>
         </div>
       </div>
@@ -97,10 +97,10 @@
         </div>
         <div class="showcase-caption">
           <div>
-            <h3 id="preview-caption-title">Launch Vanilla or Fabric in one click</h3>
-            <p id="preview-caption-text">Set your offline username, switch between Vanilla and Fabric, repair game files, or jump straight back into a recent world.</p>
+            <h3 id="preview-caption-title">Launch any version or loader in one click</h3>
+            <p id="preview-caption-text">Swap offline profiles and skins from the top bar, tune per-setup RAM, or jump straight back into a recent world.</p>
           </div>
-          <span class="showcase-meta" id="preview-badge">Minecraft 1.21.1</span>
+          <span class="showcase-meta" id="preview-badge">All MC Versions</span>
         </div>
       </div>
     </section>
@@ -120,17 +120,17 @@
             <div class="icon-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             </div>
-            <h3>Offline &amp; Isolated</h3>
-            <p>Pick any 3–16 character offline username. Nebula stores its game files separately so your existing <code>.minecraft</code> saves stay untouched.</p>
-            <span class="card-note">Zero account lock-in</span>
+            <h3>Offline Profiles &amp; Skins</h3>
+            <p>Save multiple offline usernames with custom 64×64 / 64×32 PNG skins (Classic or Slim Alex) and swap profiles in one click. Your <code>.minecraft</code> saves stay untouched.</p>
+            <span class="card-note">Synced to friends in-game</span>
           </article>
 
           <article class="feature-card">
             <div class="icon-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
             </div>
-            <h3>Automatic Java 21</h3>
-            <p>Detects a compatible Java installation on your system first, or downloads Mojang’s official checksum-verified Java 21 runtime automatically.</p>
+            <h3>Automatic Java 8 / 17 / 21</h3>
+            <p>Picks the right Java runtime for every Minecraft version automatically from your system, or fetches Mojang’s checksum-verified runtime on demand.</p>
             <span class="card-note">SHA-1 / SHA-256 verified</span>
           </article>
 
@@ -138,36 +138,36 @@
             <div class="icon-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
             </div>
-            <h3>Vanilla, Fabric &amp; Repair</h3>
-            <p>Switch cleanly between Vanilla and Fabric 1.21.1, import an existing Minecraft folder, or run Repair to re-verify damaged files.</p>
-            <span class="card-note">Prism Launcher import ready</span>
+            <h3>All Loaders &amp; Instances</h3>
+            <p>Create isolated instances for Vanilla, Fabric, Quilt, Forge, and NeoForge across releases and snapshots, with per-instance RAM, JVM args, and resolution.</p>
+            <span class="card-note">Prism import &amp; repair ready</span>
           </article>
 
           <article class="feature-card">
             <div class="icon-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
             </div>
-            <h3>Modrinth &amp; Modpacks</h3>
-            <p>Search Modrinth mods and modpacks directly in-app or import local <code>.jar</code> and <code>.mrpack</code> files. Required dependencies install automatically.</p>
-            <span class="card-note">Isolated saves per modpack</span>
+            <h3>Modrinth &amp; .mrpack</h3>
+            <p>Browse Modrinth mods, resource packs, shaders, and modpacks, toggle or update installed files, and export your setups as shareable <code>.mrpack</code> packs.</p>
+            <span class="card-note">Auto dependency resolution</span>
           </article>
 
           <article class="feature-card">
             <div class="icon-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
             </div>
-            <h3>Private World Hosting</h3>
-            <p>Open any single-player world to LAN in Nebula’s Fabric edition and share a <code>nebula1:</code> invite. Guests can join with plain Vanilla 1.21.1.</p>
-            <span class="card-note">Encrypted P2P via Iroh</span>
+            <h3>Smart P2P World Hosting</h3>
+            <p>Auto-detects Open to LAN across any version or loader. Invite friends with 1 click, view live connected players, lock new joins, or kick guests anytime.</p>
+            <span class="card-note">Encrypted QUIC via Iroh</span>
           </article>
 
           <article class="feature-card">
             <div class="icon-badge" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             </div>
-            <h3>Serverless Friends</h3>
-            <p>Exchange friend IDs, chat, see live presence, and send direct world invites without accounts or central servers. Can be turned off anytime in Settings.</p>
-            <span class="card-note">Direct + optional relay</span>
+            <h3>Live Invite Box &amp; Sync</h3>
+            <p>Incoming friend invites arrive with mod/loader metadata, mismatch alerts, 1-click mod sync, and automatic Modrinth modpack install &amp; join.</p>
+            <span class="card-note">Serverless P2P friends</span>
           </article>
         </div>
       </div>
@@ -185,18 +185,18 @@
       <div class="steps-grid">
         <article class="step-card">
           <span class="step-number">01</span>
-          <h3>Choose an offline name</h3>
-          <p>Launch Nebula, pick your 3–16 character Minecraft username, set memory allocation, and choose where Nebula stores its isolated game data.</p>
+          <h3>Pick your profile &amp; skin</h3>
+          <p>Launch Nebula, create one or more offline profiles with your custom PNG skin, set RAM, and choose where Nebula stores its isolated game data.</p>
         </article>
         <article class="step-card">
           <span class="step-number">02</span>
-          <h3>Install Minecraft 1.21.1</h3>
-          <p>Select <strong>Vanilla</strong> for solo/guest play or <strong>Fabric · World hosting</strong> to use mods and host worlds. Nebula fetches game files from Mojang and sets up Java 21.</p>
+          <h3>Create an instance or pack</h3>
+          <p>Install Vanilla, Fabric, Quilt, Forge, or NeoForge on any version, or browse Modrinth modpacks and mods—Java sets up automatically.</p>
         </article>
         <article class="step-card">
           <span class="step-number">03</span>
-          <h3>Play or invite a friend</h3>
-          <p>Click <strong>Play Minecraft</strong>, open your world to LAN, and share an invite code or send a Friends world invite—no port forwarding needed.</p>
+          <h3>Play or host with 1 click</h3>
+          <p>Open any single-player world to LAN and Nebula auto-hosts over encrypted P2P—send live invites with modpack sync and no port forwarding.</p>
         </article>
       </div>
     </section>
@@ -205,7 +205,7 @@
       <div class="shell">
         <div class="section-header">
           <div>
-            <p class="section-kicker">Stable Release · v0.1.8</p>
+            <p class="section-kicker">Stable Release · v0.1.9</p>
             <h2 id="download-title">Download Nebula Launcher</h2>
             <p class="section-lead">Native binaries for Windows and Linux. Minecraft files and Java 21 download directly from Mojang on first setup.</p>
           </div>
@@ -223,7 +223,7 @@
             </div>
 
             <div class="download-actions">
-              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.8/Nebula-Setup-0.1.8-x64.exe">
+              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.9/Nebula-Setup-0.1.9-x64.exe">
                 Download Windows Installer (.exe)
               </a>
             </div>
@@ -231,8 +231,8 @@
             <p class="download-desc">Installs for your current user without administrator privileges, with Start menu and desktop shortcuts.</p>
 
             <div class="code-block">
-              <button class="copy-btn" type="button" data-copy="Get-FileHash .\Nebula-Setup-0.1.8-x64.exe -Algorithm SHA256">Copy</button>
-              <pre><code>Get-FileHash .\Nebula-Setup-0.1.8-x64.exe -Algorithm SHA256</code></pre>
+              <button class="copy-btn" type="button" data-copy="Get-FileHash .\Nebula-Setup-0.1.9-x64.exe -Algorithm SHA256">Copy</button>
+              <pre><code>Get-FileHash .\Nebula-Setup-0.1.9-x64.exe -Algorithm SHA256</code></pre>
             </div>
 
             <details class="download-details">
@@ -251,10 +251,10 @@
             </div>
 
             <div class="download-actions">
-              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.8/Nebula-0.1.8-x86_64.AppImage">
+              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.9/Nebula-0.1.9-x86_64.AppImage">
                 Download AppImage
               </a>
-              <a class="button button-secondary" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.8/Nebula-0.1.8-x86_64.deb">
+              <a class="button button-secondary" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.9/Nebula-0.1.9-x86_64.deb">
                 Download .deb
               </a>
             </div>
@@ -262,14 +262,14 @@
             <p class="download-desc">Run the portable AppImage anywhere without installing, or install system-wide via <code>.deb</code> on Ubuntu and Debian.</p>
 
             <div class="code-block">
-              <button class="copy-btn" type="button" data-copy="chmod +x Nebula-0.1.8-x86_64.AppImage&#10;./Nebula-0.1.8-x86_64.AppImage">Copy</button>
-              <pre><code>chmod +x Nebula-0.1.8-x86_64.AppImage
-./Nebula-0.1.8-x86_64.AppImage</code></pre>
+              <button class="copy-btn" type="button" data-copy="chmod +x Nebula-0.1.9-x86_64.AppImage&#10;./Nebula-0.1.9-x86_64.AppImage">Copy</button>
+              <pre><code>chmod +x Nebula-0.1.9-x86_64.AppImage
+./Nebula-0.1.9-x86_64.AppImage</code></pre>
             </div>
 
             <details class="download-details">
               <summary>Debian / Ubuntu .deb install command</summary>
-              <p>Install via your software manager or run <code>sudo apt install ./Nebula-0.1.8-x86_64.deb</code> in your Downloads folder.</p>
+              <p>Install via your software manager or run <code>sudo apt install ./Nebula-0.1.9-x86_64.deb</code> in your Downloads folder.</p>
             </details>
           </article>
         </div>
@@ -277,8 +277,8 @@
         <div class="checksum-bar">
           <p>Verify every installer or package before running using the official release checksums.</p>
           <div class="checksum-links">
-            <a href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.8/SHA256SUMS.txt">SHA256SUMS.txt ↗</a>
-            <a href="https://github.com/Dopethedev/nebula-launcher/releases/tag/v0.1.8">v0.1.8 Release Notes ↗</a>
+            <a href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.9/SHA256SUMS.txt">SHA256SUMS.txt ↗</a>
+            <a href="https://github.com/Dopethedev/nebula-launcher/releases/tag/v0.1.9">v0.1.9 Release Notes ↗</a>
           </div>
         </div>
       </div>
@@ -293,7 +293,7 @@
             <img src="assets/app-icon.svg?v=2" alt="" width="28" height="28">
             <span>Nebula Launcher</span>
           </a>
-          <p>Open-source Minecraft: Java Edition 1.21.1 desktop launcher written in Rust with egui/eframe and serverless Iroh world sharing.</p>
+          <p>Open-source Minecraft: Java Edition desktop launcher written in Rust with egui/eframe and serverless Iroh world sharing.</p>
         </div>
 
         <div class="footer-col">
@@ -331,40 +331,40 @@
           src: "assets/screenshots/play.png",
           alt: "Nebula Launcher Play screen showing offline profile, edition selector, recent worlds, and quick world session access",
           windowTitle: "Nebula Launcher — Play",
-          title: "Launch Vanilla or Fabric in one click",
-          text: "Set your offline username, switch between Vanilla and Fabric, repair game files, or jump straight back into a recent world.",
-          badge: "Minecraft 1.21.1"
+          title: "Launch any version or loader in one click",
+          text: "Swap offline profiles and skins from the top bar, tune per-setup RAM, or jump straight back into a recent world.",
+          badge: "All MC Versions"
         },
         mods: {
           src: "assets/screenshots/mods.png",
-          alt: "Nebula Launcher Mods and Modpacks browser showing Modrinth results for Fabric API, Sodium, and Iris Shaders",
+          alt: "Nebula Launcher Mods and Modpacks browser showing Modrinth results",
           windowTitle: "Nebula Launcher — Mods & Modpacks",
-          title: "Browse Modrinth mods and isolated modpacks",
-          text: "Search compatible 1.21.1 Fabric mods or import local .jar and .mrpack files. Required dependencies install automatically and each modpack stays isolated.",
+          title: "Browse Modrinth mods, shaders, and modpacks",
+          text: "Search mods, resource packs, shaders, and .mrpack modpacks across any loader, toggle/update files, or export your own .mrpack.",
           badge: "Modrinth + .mrpack"
         },
         worlds: {
           src: "assets/screenshots/worlds.png",
-          alt: "Nebula Launcher Worlds screen with Host a world and Join a friend via Nebula invite code",
+          alt: "Nebula Launcher Worlds screen with Host controls and Join a friend via Nebula invite code",
           windowTitle: "Nebula Launcher — Worlds",
-          title: "Host private LAN worlds without port forwarding",
-          text: "Open a single-player world to LAN in Fabric and copy a private nebula1: invite code. Friends can join directly with Vanilla 1.21.1.",
+          title: "Host private LAN worlds with live controls",
+          text: "Auto-host when opening to LAN on any loader, view connected players with route/ping, lock new joins, or kick guests anytime.",
           badge: "Encrypted P2P"
         },
         friends: {
           src: "assets/screenshots/friends.png",
-          alt: "Nebula Launcher Friends screen showing friend ID, add friend form, and saved world addresses",
+          alt: "Nebula Launcher Friends screen showing friend ID, chat, and live world invites",
           windowTitle: "Nebula Launcher — Friends",
-          title: "Serverless friends list, chat, and world invites",
-          text: "Share your friend ID or invite link to connect directly over Iroh with live presence, per-friend chat, and one-click world invites.",
+          title: "Serverless friends, chat, and 1-click pack invites",
+          text: "Connect directly over Iroh with live presence, custom skin sync, chat, and smart invites that auto-install missing Modrinth packs.",
           badge: "No central server"
         },
         settings: {
           src: "assets/screenshots/settings.png",
-          alt: "Nebula Launcher Settings screen showing profile mode, reduce motion toggle, offline username, and advanced paths",
+          alt: "Nebula Launcher Settings screen showing themes, offline skins, saved profiles, and paths",
           windowTitle: "Nebula Launcher — Settings",
-          title: "Control RAM, Java path, and directories",
-          text: "Switch between Offline and Prism Launcher profiles, configure memory in GB, customize Java or game paths, and toggle motion or Friends anytime.",
+          title: "Themes, offline skins, Java, and profile switching",
+          text: "Customize Midnight/OLED/Light themes and accents, manage saved offline skins & profiles, and tune RAM, Java, or JVM args.",
           badge: "Full control"
         }
       };

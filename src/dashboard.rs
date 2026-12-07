@@ -175,11 +175,9 @@ impl Nebula {
                 egui::FontId::proportional(11.0),
                 p.muted,
             );
-            profile_painter.text(
+            paint_chevron_down(
+                &profile_painter,
                 egui::pos2(rect.right() - 14.0, rect.center().y),
-                egui::Align2::CENTER_CENTER,
-                "\u{25BE}",
-                egui::FontId::proportional(12.0),
                 p.muted,
             );
             let popup = egui::Popup::from_toggle_button_response(&response)
@@ -271,15 +269,15 @@ impl Nebula {
                 let account_label = {
                     let name = self.profile.offline.username.trim();
                     match self.profile.mode {
-                        LaunchMode::Offline if !name.is_empty() => format!("{name} \u{25BE}"),
-                        LaunchMode::Offline => "Offline profile \u{25BE}".to_owned(),
-                        LaunchMode::Prism => "Prism \u{25BE}".to_owned(),
+                        LaunchMode::Offline if !name.is_empty() => format!("{name}   "),
+                        LaunchMode::Offline => "Offline profile   ".to_owned(),
+                        LaunchMode::Prism => "Prism   ".to_owned(),
                         LaunchMode::Microsoft => {
                             let ms = self.profile.microsoft_username.trim();
                             if ms.is_empty() {
-                                "Microsoft \u{25BE}".to_owned()
+                                "Microsoft   ".to_owned()
                             } else {
-                                format!("{ms} \u{25BE}")
+                                format!("{ms}   ")
                             }
                         }
                     }
@@ -292,6 +290,11 @@ impl Nebula {
                 let acc_resp = ui
                     .add(acc_btn)
                     .on_hover_text("Quick switch offline profile & skin");
+                paint_chevron_down(
+                    ui.painter(),
+                    egui::pos2(acc_resp.rect.right() - 12.0, acc_resp.rect.center().y),
+                    p.muted,
+                );
                 egui::Popup::from_toggle_button_response(&acc_resp)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
@@ -1200,4 +1203,21 @@ fn thumbnail(ctx: &Context, path: &Path) -> Option<TextureHandle> {
         egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
         egui::TextureOptions::LINEAR,
     ))
+}
+
+fn paint_chevron_down(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    painter.line_segment(
+        [
+            egui::pos2(center.x - 3.5, center.y - 1.5),
+            egui::pos2(center.x, center.y + 2.0),
+        ],
+        Stroke::new(1.5_f32, color),
+    );
+    painter.line_segment(
+        [
+            egui::pos2(center.x, center.y + 2.0),
+            egui::pos2(center.x + 3.5, center.y - 1.5),
+        ],
+        Stroke::new(1.5_f32, color),
+    );
 }

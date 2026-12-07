@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -10,6 +10,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::sync::watch;
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     offline::{OfflineProfile, VANILLA_ID, safe_segment},
@@ -43,6 +44,10 @@ pub struct Pack {
     pub loader_kind: Option<LoaderKind>,
     #[serde(default)]
     pub version_id: Option<String>,
+    #[serde(default)]
+    pub modrinth_project_id: Option<String>,
+    #[serde(default)]
+    pub modrinth_version_id: Option<String>,
     java: PathBuf,
     #[serde(skip)]
     root: PathBuf,
@@ -107,10 +112,14 @@ impl Pack {
 
 pub enum PackSource {
     Catalog(Project),
+    CatalogVersion {
+        project_id: String,
+        version_id: Option<String>,
+    },
     Local(PathBuf),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     format_version: u32,
@@ -121,22 +130,25 @@ struct Manifest {
     files: Vec<PackFile>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PackFile {
     path: String,
     hashes: Hashes,
     downloads: Vec<String>,
     file_size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     env: Option<Environment>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Environment {
     client: ClientSupport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<ClientSupport>,
 }
 
-#[derive(Deserialize, PartialEq)]
+#[derive(Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum ClientSupport {
     Required,
@@ -179,6 +191,27 @@ pub fn installed_packs(root: &Path) -> Vec<Pack> {
     packs
 }
 
+async fn download_catalog_pack(
+    client: &reqwest::Client,
+    staging: &Path,
+    project_id: String,
+    version_id: Option<&str>,
+    preferred_mc: Option<&str>,
+    progress: &watch::Sender<Progress>,
+) -> Result<(PathBuf, Option<String>, Option<String>, Option<String>)> {
+    progress.send_replace(Progress::phase("Finding modpack version"));
+    let release = modrinth::pack_release(client, &project_id, version_id, preferred_mc).await?;
+    progress.send_replace(Progress::phase("Downloading modpack"));
+    let archive = staging.join("download.mrpack");
+    release.file(Kind::Pack)?.download(client, &archive).await?;
+    Ok((
+        archive,
+        Some(release.version_number),
+        Some(project_id),
+        Some(release.id),
+    ))
+}
+
 pub async fn install_pack_for(
     root: PathBuf,
     source: PackSource,
@@ -191,21 +224,33 @@ pub async fn install_pack_for(
     let root = fs::canonicalize(root)?;
     let staging = tempfile::tempdir_in(&packs)?;
     let client = client()?;
-    let (archive, catalog_release) = match source {
+    let (archive, catalog_release, modrinth_project_id, modrinth_version_id) = match source {
         PackSource::Catalog(project) => {
-            progress.send_replace(Progress::phase("Finding modpack version"));
-            let release =
-                modrinth::best_pack_release(&client, &project.project_id, preferred_mc.as_deref())
-                    .await?;
-            progress.send_replace(Progress::phase("Downloading modpack"));
-            let archive = staging.path().join("download.mrpack");
-            release
-                .file(Kind::Pack)?
-                .download(&client, &archive)
-                .await?;
-            (archive, Some(release.version_number))
+            download_catalog_pack(
+                &client,
+                staging.path(),
+                project.project_id,
+                None,
+                preferred_mc.as_deref(),
+                &progress,
+            )
+            .await?
         }
-        PackSource::Local(path) => (path, None),
+        PackSource::CatalogVersion {
+            project_id,
+            version_id,
+        } => {
+            download_catalog_pack(
+                &client,
+                staging.path(),
+                project_id,
+                version_id.as_deref(),
+                preferred_mc.as_deref(),
+                &progress,
+            )
+            .await?
+        }
+        PackSource::Local(path) => (path, None, None, None),
     };
     progress.send_replace(Progress::phase("Reading modpack manifest"));
     let (manifest, id) = tokio::task::spawn_blocking({
@@ -307,6 +352,8 @@ pub async fn install_pack_for(
         loader,
         loader_kind: Some(loader_kind),
         version_id: Some(version_id),
+        modrinth_project_id,
+        modrinth_version_id,
         java: stored_java_path(&root, java),
         root,
     };
@@ -498,6 +545,234 @@ fn supports_companion(loader: &str) -> bool {
     matches!(numbers.as_deref(), Ok([major, minor, patch]) if (*major, *minor, *patch) >= (0, 16, 14))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MrpackExportReport {
+    pub modrinth_files: usize,
+    pub override_files: usize,
+}
+
+const EXPORT_OVERRIDE_LIMIT: u64 = 128 * 1024 * 1024;
+
+pub fn default_mrpack_filename(name: &str) -> String {
+    let clean = name
+        .trim()
+        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
+    let stem = if clean.is_empty() {
+        "modpack"
+    } else {
+        clean.as_str()
+    };
+    format!("{stem}.mrpack")
+}
+
+pub async fn export_mrpack(
+    name: &str,
+    game_dir: &Path,
+    mc_version: &str,
+    loader: LoaderKind,
+    loader_version: Option<&str>,
+    dest_path: &Path,
+) -> Result<MrpackExportReport> {
+    let clean_name = name.trim();
+    ensure!(
+        !clean_name.is_empty() && clean_name.chars().count() <= 128,
+        "Invalid modpack export name."
+    );
+    ensure!(
+        game_dir.is_dir(),
+        "Game directory does not exist for export."
+    );
+    let mut dependencies = BTreeMap::new();
+    dependencies.insert("minecraft".to_owned(), mc_version.trim().to_owned());
+    if loader != LoaderKind::Vanilla {
+        let ver = loader_version
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .context("Loader version is missing for this setup.")?;
+        let key = match loader {
+            LoaderKind::Vanilla => unreachable!(),
+            LoaderKind::Fabric => "fabric-loader",
+            LoaderKind::Quilt => "quilt-loader",
+            LoaderKind::Forge => "forge",
+            LoaderKind::NeoForge => "neoforge",
+        };
+        dependencies.insert(key.to_owned(), ver.to_owned());
+    }
+
+    let index = modrinth::installed_index(game_dir).unwrap_or_default();
+    let by_filename: BTreeMap<String, &modrinth::InstalledMod> = index
+        .values()
+        .map(|entry| (entry.filename.clone(), entry))
+        .collect();
+    let http = client().ok();
+
+    let mut files = Vec::new();
+    let mut overrides: Vec<(String, PathBuf)> = Vec::new();
+    let mut total_override_bytes: u64 = 0;
+
+    for (folder, kind) in [
+        ("mods", Kind::Mod),
+        ("resourcepacks", Kind::ResourcePack),
+        ("shaderpacks", Kind::Shader),
+    ] {
+        let dir = game_dir.join(folder);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.')
+                || fname.ends_with(".disabled")
+                || (folder == "mods" && fname.starts_with("nebula-companion"))
+                || !portable_name(fname)
+            {
+                continue;
+            }
+            let rel = format!("{folder}/{fname}");
+            let mut resolved = None;
+            if folder == "mods"
+                && let Some(entry) = by_filename.get(fname)
+                && let Some(http) = &http
+                && let Ok(release) = modrinth::get_release(http, &entry.version).await
+                && let Some(file) = modrinth::release_primary_file(&release, kind)
+                && file.filename == fname
+            {
+                resolved = Some(PackFile {
+                    path: rel.clone(),
+                    hashes: file.hashes.clone(),
+                    downloads: vec![file.url.clone()],
+                    file_size: file.size,
+                    env: Some(Environment {
+                        client: ClientSupport::Required,
+                        server: None,
+                    }),
+                });
+            }
+            if let Some(pack_file) = resolved {
+                files.push(pack_file);
+            } else {
+                let len = fs::metadata(&path)?.len();
+                total_override_bytes = total_override_bytes.saturating_add(len);
+                ensure!(
+                    total_override_bytes <= EXPORT_OVERRIDE_LIMIT,
+                    "Exported overrides exceed 128 MiB."
+                );
+                overrides.push((format!("overrides/{rel}"), path));
+            }
+        }
+    }
+
+    // Include safe configuration files (never saves, logs, or Nebula metadata).
+    let config_dir = game_dir.join("config");
+    if config_dir.is_dir() {
+        collect_override_tree(
+            &config_dir,
+            "overrides/config",
+            &mut overrides,
+            &mut total_override_bytes,
+        )?;
+    }
+    for single in ["options.txt", "servers.dat"] {
+        let p = game_dir.join(single);
+        if p.is_file() {
+            let len = fs::metadata(&p)?.len();
+            total_override_bytes = total_override_bytes.saturating_add(len);
+            ensure!(
+                total_override_bytes <= EXPORT_OVERRIDE_LIMIT,
+                "Exported overrides exceed 128 MiB."
+            );
+            overrides.push((format!("overrides/{single}"), p));
+        }
+    }
+
+    let manifest = Manifest {
+        format_version: 1,
+        game: "minecraft".to_owned(),
+        version_id: "1.0.0".to_owned(),
+        name: clean_name.to_owned(),
+        dependencies,
+        files,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    let modrinth_files = manifest.files.len();
+    let override_files = overrides.len();
+
+    let dest = dest_path.to_owned();
+    let parent = dest
+        .parent()
+        .context("Invalid export destination.")?
+        .to_owned();
+    fs::create_dir_all(&parent)?;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut temp = tempfile::NamedTempFile::new_in(&parent)?;
+        {
+            let mut zip = ZipWriter::new(temp.as_file_mut());
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("modrinth.index.json", opts)?;
+            zip.write_all(&manifest_bytes)?;
+            for (archive_path, disk_path) in overrides {
+                zip.start_file(archive_path, opts)?;
+                let mut src = fs::File::open(disk_path)?;
+                io::copy(&mut src, &mut zip)?;
+            }
+            zip.finish()?;
+        }
+        temp.persist(&dest)?;
+        Ok(())
+    })
+    .await??;
+
+    Ok(MrpackExportReport {
+        modrinth_files,
+        override_files,
+    })
+}
+
+fn collect_override_tree(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if name.starts_with('.') || !portable_name(&name) {
+            continue;
+        }
+        let rel = format!("{prefix}/{name}");
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_override_tree(&path, &rel, out, total_bytes)?;
+        } else if ft.is_file() {
+            let len = entry.metadata()?.len();
+            *total_bytes = total_bytes.saturating_add(len);
+            ensure!(
+                *total_bytes <= EXPORT_OVERRIDE_LIMIT,
+                "Exported overrides exceed 128 MiB."
+            );
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,6 +879,8 @@ mod tests {
             loader: Some("0.16.14".to_owned()),
             loader_kind: Some(LoaderKind::Fabric),
             version_id: Some(format!("fabric-loader-0.16.14-{VANILLA_ID}")),
+            modrinth_project_id: None,
+            modrinth_version_id: None,
             java: stored_system,
             root: canonical_root.clone(),
         };
@@ -669,6 +946,58 @@ mod tests {
             parse_pack_dependencies(&vanilla)?,
             ("1.19.2".to_owned(), LoaderKind::Vanilla, None)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn export_mrpack_round_trips_manifest_and_filters_private_dirs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        fs::create_dir_all(game.join("mods"))?;
+        fs::create_dir_all(game.join("config"))?;
+        fs::create_dir_all(game.join("saves/MyWorld"))?;
+        fs::create_dir_all(game.join("logs"))?;
+        fs::write(game.join("mods/local-mod.jar"), b"fake-jar")?;
+        fs::write(game.join("mods/local-disabled.jar.disabled"), b"disabled")?;
+        fs::write(game.join("mods/nebula-companion-0.1.0.jar"), b"companion")?;
+        fs::write(game.join("config/sodium.json"), b"{}")?;
+        fs::write(game.join("options.txt"), b"fov:90")?;
+        fs::write(game.join("saves/MyWorld/level.dat"), b"secret-save")?;
+        fs::write(game.join("logs/latest.log"), b"log-line")?;
+
+        let out = temp.path().join("MyPack.mrpack");
+        let report = export_mrpack(
+            "My Exported Pack",
+            &game,
+            "1.21.1",
+            LoaderKind::Fabric,
+            Some("0.16.14"),
+            &out,
+        )
+        .await?;
+        assert_eq!(report.override_files, 3);
+
+        let (manifest, _) = read_manifest(&out)?;
+        assert_eq!(manifest.name, "My Exported Pack");
+        assert_eq!(
+            parse_pack_dependencies(&manifest.dependencies)?,
+            (
+                "1.21.1".to_owned(),
+                LoaderKind::Fabric,
+                Some("0.16.14".to_owned())
+            )
+        );
+
+        let dest_game = temp.path().join("imported-game");
+        fs::create_dir_all(&dest_game)?;
+        apply_overrides(&out, &dest_game)?;
+        assert!(dest_game.join("mods/local-mod.jar").is_file());
+        assert!(dest_game.join("config/sodium.json").is_file());
+        assert!(dest_game.join("options.txt").is_file());
+        assert!(!dest_game.join("mods/local-disabled.jar.disabled").exists());
+        assert!(!dest_game.join("mods/nebula-companion-0.1.0.jar").exists());
+        assert!(!dest_game.join("saves").exists());
+        assert!(!dest_game.join("logs").exists());
         Ok(())
     }
 }

@@ -69,6 +69,8 @@ pub struct InviteSetupInfo {
     pub loader: String,
     pub loader_version: Option<String>,
     pub pack_name: Option<String>,
+    pub pack_project_id: Option<String>,
+    pub pack_version_id: Option<String>,
     pub mod_count: u32,
     pub setup_json: Option<String>,
 }
@@ -979,6 +981,8 @@ mod e2e_tests {
             loader: "Fabric".to_owned(),
             loader_version: Some("0.16.14".to_owned()),
             pack_name: None,
+            pack_project_id: None,
+            pack_version_id: None,
             mod_count: 3,
             setup_json: None,
         };

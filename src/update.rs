@@ -233,6 +233,48 @@ pub async fn download_and_verify(
     Ok(dest)
 }
 
+/// Launch a previously SHA-256-verified update artifact (user-initiated only).
+pub fn launch_verified_update(path: &std::path::Path) -> Result<()> {
+    anyhow::ensure!(path.is_file(), "Verified update file no longer exists.");
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new(path)
+            .spawn()
+            .context("Could not launch the update installer.")?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .context("Could not open the update package.")?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_appimage = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+        if is_appimage {
+            let mut perms = std::fs::metadata(path)?.permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms)?;
+            std::process::Command::new(path)
+                .spawn()
+                .context("Could not launch the updated AppImage.")?;
+        } else {
+            std::process::Command::new("xdg-open")
+                .arg(path)
+                .spawn()
+                .context("Could not open the downloaded update package.")?;
+        }
+        Ok(())
+    }
+}
+
 fn expected_sha256(sums: &str, asset_name: &str) -> Option<String> {
     for line in sums.lines() {
         // `<hash>  <filename>` (sha256sum) or `<hash> <filename>`

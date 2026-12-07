@@ -27,6 +27,7 @@ pub enum InviteAction {
     Join(String),
     Dismiss(String),
     SwitchSetup(String),
+    InstallPack(String),
     SyncMods(String),
     CancelJoin,
     DisconnectGuest,
@@ -40,7 +41,9 @@ pub struct InvitesView<'a> {
     pub search: &'a str,
     pub active_mc_version: &'a str,
     pub active_loader: &'a str,
+    pub active_pack_project_id: Option<&'a str>,
     pub available_setups: &'a [(String, String)],
+    pub installed_pack_projects: &'a [String],
     pub can_launch: bool,
     pub busy: bool,
     pub is_joining: bool,
@@ -56,7 +59,9 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
         search,
         active_mc_version,
         active_loader,
+        active_pack_project_id,
         available_setups,
+        installed_pack_projects,
         can_launch,
         busy,
         is_joining,
@@ -166,16 +171,27 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
         let mut join_clicked = false;
         let mut dismiss_clicked = false;
         let mut switch_clicked = false;
+        let mut install_pack_clicked = false;
         let mut sync_clicked = false;
+        let invite_pack_pid = invite
+            .setup
+            .as_ref()
+            .and_then(|s| s.pack_project_id.as_deref());
+        let pack_installed =
+            invite_pack_pid.is_some_and(|pid| installed_pack_projects.iter().any(|p| p == pid));
+        let pack_mismatch = invite_pack_pid.is_some_and(|pid| active_pack_project_id != Some(pid));
         let setup_mismatch = invite.setup.as_ref().is_some_and(|s| {
             !s.mc_version.eq_ignore_ascii_case(active_mc_version)
                 || !s.loader.eq_ignore_ascii_case(active_loader)
+                || pack_mismatch
         });
-        let has_matching_setup = invite.setup.as_ref().is_some_and(|s| {
-            available_setups.iter().any(|(mc, loader)| {
-                mc.eq_ignore_ascii_case(&s.mc_version) && loader.eq_ignore_ascii_case(&s.loader)
-            })
-        });
+        let has_matching_setup = pack_installed
+            || invite.setup.as_ref().is_some_and(|s| {
+                available_setups.iter().any(|(mc, loader)| {
+                    mc.eq_ignore_ascii_case(&s.mc_version) && loader.eq_ignore_ascii_case(&s.loader)
+                })
+            });
+        let can_install_pack = invite_pack_pid.is_some() && !pack_installed;
         let can_sync_mods = invite
             .setup
             .as_ref()
@@ -261,19 +277,25 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
                             if let Some(info) = &invite.setup
                                 && setup_mismatch
                             {
-                                let pack_hint = info
-                                    .pack_name
-                                    .as_deref()
-                                    .map(|name| format!(" ({name})"))
-                                    .unwrap_or_default();
-                                ui.label(
-                                    RichText::new(format!(
+                                let msg = if can_install_pack {
+                                    let pack_label =
+                                        info.pack_name.as_deref().unwrap_or("a Modrinth modpack");
+                                    format!(
+                                        "Modpack required: host uses {pack_label} ({} {}). Click Install & Join to download, switch, and join.",
+                                        info.mc_version, info.loader
+                                    )
+                                } else {
+                                    let pack_hint = info
+                                        .pack_name
+                                        .as_deref()
+                                        .map(|name| format!(" ({name})"))
+                                        .unwrap_or_default();
+                                    format!(
                                         "Setup mismatch: host uses {} {}{pack_hint}; you have {} {active_loader}.",
                                         info.mc_version, info.loader, active_mc_version
-                                    ))
-                                    .color(p.warn)
-                                    .size(12.0),
-                                );
+                                    )
+                                };
+                                ui.label(RichText::new(msg).color(p.warn).size(12.0));
                             }
 
                             if profile.mode == LaunchMode::Offline
@@ -307,7 +329,16 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
                         if ui.add(dismiss_btn).clicked() {
                             dismiss_clicked = true;
                         }
-                        if setup_mismatch && has_matching_setup {
+                        if can_install_pack {
+                            let install_btn =
+                                Button::new(RichText::new("Install & Join").color(p.text))
+                                    .fill(p.elevated)
+                                    .stroke(Stroke::new(1.0_f32, p.accent_icon))
+                                    .corner_radius(8);
+                            if ui.add_enabled(!busy, install_btn).clicked() {
+                                install_pack_clicked = true;
+                            }
+                        } else if setup_mismatch && has_matching_setup {
                             let switch_btn = Button::new(RichText::new("Switch setup").color(p.text))
                                 .fill(p.elevated)
                                 .stroke(Stroke::new(1.0_f32, p.border))
@@ -345,6 +376,8 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
 
         if dismiss_clicked {
             action = Some(InviteAction::Dismiss(invite.peer.clone()));
+        } else if install_pack_clicked {
+            action = Some(InviteAction::InstallPack(invite.peer.clone()));
         } else if switch_clicked {
             action = Some(InviteAction::SwitchSetup(invite.peer.clone()));
         } else if sync_clicked {
@@ -408,7 +441,9 @@ mod tests {
                     search: "",
                     active_mc_version: "1.21.1",
                     active_loader: "Fabric",
+                    active_pack_project_id: None,
                     available_setups: &[],
+                    installed_pack_projects: &[],
                     can_launch: true,
                     busy: false,
                     is_joining: false,
@@ -456,7 +491,9 @@ mod tests {
                     search: "",
                     active_mc_version: "1.21.1",
                     active_loader: "Fabric",
+                    active_pack_project_id: None,
                     available_setups: &[],
+                    installed_pack_projects: &[],
                     can_launch: true,
                     busy: false,
                     is_joining: false,
@@ -515,6 +552,8 @@ mod tests {
             loader: "Forge".to_owned(),
             loader_version: Some("47.3.0".to_owned()),
             pack_name: Some("Better MC".to_owned()),
+            pack_project_id: None,
+            pack_version_id: None,
             mod_count: 140,
             setup_json: None,
         });
@@ -537,7 +576,9 @@ mod tests {
                     search: "",
                     active_mc_version: "1.21.1",
                     active_loader: "Fabric",
+                    active_pack_project_id: None,
                     available_setups: &available,
+                    installed_pack_projects: &[],
                     can_launch: true,
                     busy: false,
                     is_joining: false,
@@ -556,6 +597,73 @@ mod tests {
         assert_eq!(
             *action.borrow(),
             Some(InviteAction::SwitchSetup("peer-alice".to_owned()))
+        );
+    }
+
+    #[test]
+    fn missing_modrinth_pack_shows_install_pack_button() {
+        let profile = Profile {
+            mode: LaunchMode::Offline,
+            offline: crate::offline::OfflineProfile {
+                username: "PlayerOne".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut invite = sample_invite();
+        invite.setup = Some(crate::friends::protocol::InviteSetupInfo {
+            mc_version: "1.21.1".to_owned(),
+            loader: "Fabric".to_owned(),
+            loader_version: Some("0.16.14".to_owned()),
+            pack_name: Some("Fabulously Optimized".to_owned()),
+            pack_project_id: Some("1KVo5zza".to_owned()),
+            pack_version_id: Some("ver123".to_owned()),
+            mod_count: 52,
+            setup_json: None,
+        });
+        let action = Rc::new(RefCell::new(None));
+        let captured = action.clone();
+        let mut fonts_ready = false;
+        let mut harness = Harness::new_ui(move |ui| {
+            if !fonts_ready {
+                theme::install_fonts(ui.ctx());
+                fonts_ready = true;
+                ui.ctx().request_repaint();
+                return;
+            }
+            if let Some(a) = show(
+                ui,
+                InvitesView {
+                    invites: std::slice::from_ref(&invite),
+                    profile: &profile,
+                    search: "",
+                    active_mc_version: "1.21.1",
+                    active_loader: "Fabric",
+                    active_pack_project_id: None,
+                    available_setups: &[],
+                    installed_pack_projects: &[],
+                    can_launch: true,
+                    busy: false,
+                    is_joining: false,
+                    joining_peer: None,
+                    joining_world: None,
+                    guest_status: None,
+                },
+            ) {
+                *captured.borrow_mut() = Some(a);
+            }
+        });
+        harness.run_steps(2);
+        assert!(
+            harness
+                .query_by_label_contains("Modpack required")
+                .is_some()
+        );
+        harness.get_by_label("Install & Join").click();
+        harness.run_steps(2);
+        assert_eq!(
+            *action.borrow(),
+            Some(InviteAction::InstallPack("peer-alice".to_owned()))
         );
     }
 }

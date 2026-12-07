@@ -1,6 +1,6 @@
 [package]
 name = "nebula-launcher"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 description = "A desktop launcher for Minecraft: Java Edition"
 repository = "https://github.com/Dopethedev/nebula-launcher"

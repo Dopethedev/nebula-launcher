@@ -234,10 +234,10 @@ struct Dependency {
 #[derive(Clone, Debug, Deserialize)]
 pub struct ReleaseFile {
     pub filename: String,
-    url: String,
+    pub(super) url: String,
     pub(super) hashes: Hashes,
     primary: bool,
-    size: u64,
+    pub(super) size: u64,
 }
 
 impl ReleaseFile {
@@ -388,6 +388,25 @@ pub async fn compatible_versions_for(
         .collect())
 }
 
+pub async fn pack_release(
+    client: &Client,
+    id: &str,
+    version_id: Option<&str>,
+    preferred_mc: Option<&str>,
+) -> Result<Release> {
+    if let Some(vid) = version_id.map(str::trim).filter(|v| !v.is_empty())
+        && let Ok(vid) = project_id(vid)
+    {
+        let req = client.get(format!("{API}version/{vid}"));
+        if let Ok(release) = read_json::<Release>(req).await
+            && release.compatible_pack()
+        {
+            return Ok(release);
+        }
+    }
+    best_pack_release(client, id, preferred_mc).await
+}
+
 pub async fn best_pack_release(
     client: &Client,
     id: &str,
@@ -459,6 +478,10 @@ pub async fn best_release_for(
             .find(|release| release.version_type == "release")
             .unwrap_or(first)
     })
+}
+
+pub(super) fn release_primary_file(release: &Release, kind: Kind) -> Option<&ReleaseFile> {
+    release.file(kind).ok()
 }
 
 pub(super) async fn get_release(client: &Client, id: &str) -> Result<Release> {
@@ -1108,6 +1131,7 @@ mod tests {
                     filename: "same.jar".to_owned(),
                     url: "https://cdn.modrinth.com/same.jar".to_owned(),
                     hashes: Hashes {
+                        sha1: None,
                         sha512: "a".repeat(128),
                     },
                     primary: true,
@@ -1129,6 +1153,7 @@ mod tests {
                     filename: "new.jar".to_owned(),
                     url: "https://cdn.modrinth.com/new.jar".to_owned(),
                     hashes: Hashes {
+                        sha1: None,
                         sha512: "c".repeat(128),
                     },
                     primary: true,

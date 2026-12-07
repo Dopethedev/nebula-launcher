@@ -113,3 +113,67 @@ async fn assert_rejected(mut game: TcpStream) -> Result<()> {
     assert!(reply.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn host_controls_track_lock_and_kick_active_guests() -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        let backend = TcpListener::bind((LOOPBACK, 0)).await?;
+        let address = backend.local_addr()?;
+        let _keep_backend_alive =
+            tokio::spawn(async move { while let Ok((_socket, _)) = backend.accept().await {} });
+
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await?;
+        let port = endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(SocketAddr::is_ipv4)
+            .context("test host has no IPv4 socket")?
+            .port();
+        let host = Host::with_endpoint(endpoint, address);
+
+        let mut invite1 = Invite::parse(&host.make_invite("PlayerOne")?)?;
+        invite1.host = EndpointAddr::new(invite1.host.id).with_ip_addr((LOOPBACK, port).into());
+        let mut invite2 = Invite::parse(&host.make_invite("PlayerTwo")?)?;
+        invite2.host = EndpointAddr::new(invite2.host.id).with_ip_addr((LOOPBACK, port).into());
+        assert_eq!(
+            host.invited_usernames(),
+            vec!["PlayerOne".to_owned(), "PlayerTwo".to_owned()]
+        );
+
+        let ep1 = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let guest1 = Guest::with_endpoint(ep1, invite1).await?;
+
+        // Give accept_guests a moment to register the connected guest.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let guests = host.connected_guests();
+        assert_eq!(guests.len(), 1);
+        assert_eq!(guests[0].username, "PlayerOne");
+
+        // Locking prevents new guests while keeping PlayerOne connected.
+        host.set_locked(true);
+        assert!(host.is_locked());
+        let ep2 = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        assert!(Guest::with_endpoint(ep2, invite2).await.is_err());
+        assert!(!guest1.is_closed());
+
+        // Kicking PlayerOne closes their tunnel and revokes their invite.
+        assert_eq!(host.kick("playerone"), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(guest1.is_closed());
+        assert_eq!(host.connected_count(), 0);
+        assert_eq!(host.invited_usernames(), vec!["PlayerTwo".to_owned()]);
+
+        Ok(())
+    })
+    .await?
+}

@@ -238,6 +238,7 @@ struct Nebula {
     toasts: std::collections::VecDeque<Toast>,
     live_invites: Vec<invites_page::LiveInvite>,
     joining_invite_peer: Option<String>,
+    pending_invite_pack_peer: Option<String>,
     invited_peers: std::collections::HashMap<String, String>,
     pending_invite_meta: std::collections::HashMap<String, friends::protocol::InviteSetupInfo>,
     was_sharing: bool,
@@ -257,6 +258,7 @@ struct Nebula {
     update_available: Option<update::UpdateInfo>,
     update_check: Option<oneshot::Receiver<anyhow::Result<Option<update::UpdateInfo>>>>,
     update_download: Option<tokio::task::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
+    verified_update_path: Option<std::path::PathBuf>,
     update_checked: bool,
     #[cfg(feature = "microsoft_login")]
     ms_signin: Option<tokio::task::JoinHandle<anyhow::Result<auth::MicrosoftAccount>>>,
@@ -361,6 +363,7 @@ impl Nebula {
             toasts: std::collections::VecDeque::new(),
             live_invites: Vec::new(),
             joining_invite_peer: None,
+            pending_invite_pack_peer: None,
             invited_peers: std::collections::HashMap::new(),
             pending_invite_meta: std::collections::HashMap::new(),
             was_sharing: false,
@@ -378,6 +381,7 @@ impl Nebula {
             update_available: None,
             update_check: None,
             update_download: None,
+            verified_update_path: None,
             update_checked: false,
             #[cfg(feature = "microsoft_login")]
             ms_signin: None,
@@ -638,6 +642,7 @@ impl Nebula {
             }
         }
         allowed.extend(self.invited_peers.values().cloned());
+        allowed.extend(self.worlds.invited_usernames());
         allowed.extend(self.live_invites.iter().map(|i| i.invited_username.clone()));
         server.set_allowed_sessions(allowed);
     }
@@ -881,10 +886,12 @@ impl Nebula {
         } else {
             self.profile.offline.loader_version.clone()
         };
-        let pack_name = self
-            .active_pack()
+        let active_pack = self.active_pack();
+        let pack_name = active_pack
             .map(|p| p.name.clone())
             .or_else(|| self.active_instance().map(|i| i.name.clone()));
+        let pack_project_id = active_pack.and_then(|p| p.modrinth_project_id.clone());
+        let pack_version_id = active_pack.and_then(|p| p.modrinth_version_id.clone());
         let setup_json = self
             .sharing_destination()
             .and_then(|dest| content::setup_share::export_manifest_bytes(&dest).ok())
@@ -898,6 +905,8 @@ impl Nebula {
             loader: target.loader.label().to_owned(),
             loader_version,
             pack_name,
+            pack_project_id,
+            pack_version_id,
             mod_count,
             setup_json,
         }
@@ -970,15 +979,29 @@ impl Nebula {
             .packs()
             .iter()
             .filter(|p| {
-                p.mc_version.eq_ignore_ascii_case(&info.mc_version)
-                    && p.effective_loader()
-                        .label()
-                        .eq_ignore_ascii_case(&info.loader)
+                let id_match = info
+                    .pack_project_id
+                    .as_deref()
+                    .is_some_and(|pid| p.modrinth_project_id.as_deref() == Some(pid));
+                id_match
+                    || (p.mc_version.eq_ignore_ascii_case(&info.mc_version)
+                        && p.effective_loader()
+                            .label()
+                            .eq_ignore_ascii_case(&info.loader))
             })
             .max_by_key(|p| {
-                info.pack_name
+                let id_score = info
+                    .pack_project_id
                     .as_deref()
-                    .is_some_and(|name| p.name.eq_ignore_ascii_case(name)) as u8
+                    .is_some_and(|pid| p.modrinth_project_id.as_deref() == Some(pid))
+                    as u8
+                    * 2;
+                let name_score = info
+                    .pack_name
+                    .as_deref()
+                    .is_some_and(|name| p.name.eq_ignore_ascii_case(name))
+                    as u8;
+                id_score + name_score
             })
         {
             self.profile.active_pack = Some(pack.id.clone());
@@ -999,6 +1022,58 @@ impl Nebula {
             "Switched to Main installation ({} · {}).",
             info.mc_version, info.loader
         );
+        self.set_message(msg.clone(), false);
+        self.toast(msg);
+    }
+
+    fn install_invite_pack(&mut self, peer: &str) {
+        if self.mods.is_busy() || self.setup.is_busy() {
+            self.set_message(
+                "Finish the current installation before installing an invite modpack.".to_owned(),
+                true,
+            );
+            return;
+        }
+        let Some(info) = self
+            .live_invites
+            .iter()
+            .find(|i| i.peer == peer)
+            .and_then(|i| i.setup.clone())
+        else {
+            return;
+        };
+        let Some(project_id) = info.pack_project_id.clone() else {
+            self.set_message(
+                "This invite does not carry a Modrinth modpack ID.".to_owned(),
+                true,
+            );
+            return;
+        };
+        if let Some(existing) = self
+            .mods
+            .packs()
+            .iter()
+            .find(|p| p.modrinth_project_id.as_deref() == Some(project_id.as_str()))
+        {
+            self.profile.active_pack = Some(existing.id.clone());
+            self.profile.active_instance = None;
+            let msg = format!("Switched to installed modpack {}.", existing.name);
+            self.set_message(msg.clone(), false);
+            self.toast(msg);
+            return;
+        }
+        let pack_label = info
+            .pack_name
+            .clone()
+            .unwrap_or_else(|| "modpack".to_owned());
+        self.pending_invite_pack_peer = Some(peer.to_owned());
+        self.mods.start_pack_by_id(
+            &self.runtime,
+            project_id,
+            info.pack_version_id,
+            Some(info.mc_version),
+        );
+        let msg = format!("Installing {pack_label} from invite…");
         self.set_message(msg.clone(), false);
         self.toast(msg);
     }
@@ -1849,14 +1924,44 @@ impl Nebula {
                                 .size(13.0),
                             );
                         }
-                        if ui.add(Button::new("Download")).clicked() {
-                            self.download_update(info.clone());
+                        if let Some(path) = self.verified_update_path.clone() {
+                            if ui.add(Button::new("Launch update")).clicked() {
+                                match update::launch_verified_update(&path) {
+                                    Ok(()) => self.set_message(
+                                        format!("Launched verified update {}.", info.tag),
+                                        false,
+                                    ),
+                                    Err(err) => self.set_message(
+                                        format!("Could not launch update: {err:#}"),
+                                        true,
+                                    ),
+                                }
+                            }
+                            if ui.add(Button::new("Open folder")).clicked()
+                                && let Some(folder) = path.parent()
+                            {
+                                open_folder(folder);
+                            }
+                        } else {
+                            let downloading = self.update_download.is_some();
+                            let dl_label = if downloading {
+                                "Downloading…"
+                            } else {
+                                "Download"
+                            };
+                            if ui
+                                .add_enabled(!downloading, Button::new(dl_label))
+                                .clicked()
+                            {
+                                self.download_update(info.clone());
+                            }
                         }
                         if ui.add(Button::new("View release")).clicked() {
                             let _ = webbrowser_open(&info.html_url);
                         }
                         if ui.add(Button::new("Dismiss")).clicked() {
                             self.update_available = None;
+                            self.verified_update_path = None;
                         }
                     });
                 });
@@ -1898,9 +2003,10 @@ impl Nebula {
         match self.runtime.block_on(task) {
             Ok(Ok(path)) => {
                 let folder = path.parent().map(|p| p.to_path_buf());
+                self.verified_update_path = Some(path.clone());
                 self.set_message(
                     format!(
-                        "Update verified (SHA-256). Saved {}. Open to install.",
+                        "Update verified (SHA-256). Saved {}. Click Launch update to install.",
                         path.display()
                     ),
                     false,
@@ -2145,13 +2251,64 @@ impl Nebula {
             }
             WorldEvent::Revoked(mc_name) => {
                 self.revoke_invited_peers_for(&mc_name);
+                self.sync_skin_server();
                 self.set_message(format!("Invite revoked for {mc_name}."), false);
+            }
+            WorldEvent::Kicked(mc_name) => {
+                self.revoke_invited_peers_for(&mc_name);
+                self.sync_skin_server();
+                self.set_message(format!("Kicked {mc_name} and revoked their invite."), false);
+            }
+            WorldEvent::InvitedCustom(mc_name) => {
+                self.sync_skin_server();
+                self.set_message(
+                    format!("Invite copied for {mc_name}. Send the code to them."),
+                    false,
+                );
+            }
+            WorldEvent::InviteFriend(peer_id) => {
+                self.invite_friend_to_world(&peer_id);
             }
             WorldEvent::AutoHost(enabled) => {
                 self.profile.auto_host_lan = enabled;
                 self.auto_hosted_port = None;
             }
         }
+    }
+
+    fn host_friend_options(&self) -> Vec<world_page::HostFriendOption> {
+        let Some(service) = &self.friends_service else {
+            return Vec::new();
+        };
+        let Ok(data) = service.data.read() else {
+            return Vec::new();
+        };
+        let mut options: Vec<world_page::HostFriendOption> = data
+            .friends
+            .iter()
+            .map(|friend| {
+                let mc_username = if friend.mc_username.trim().is_empty() {
+                    friend.name.trim().to_owned()
+                } else {
+                    friend.mc_username.trim().to_owned()
+                };
+                world_page::HostFriendOption {
+                    peer_id: friend.id.clone(),
+                    display_name: friend.name.clone(),
+                    mc_username,
+                    online: friend.presence != friends::model::Presence::Offline,
+                    already_invited: self.invited_peers.contains_key(&friend.id),
+                }
+            })
+            .collect();
+        options.sort_by(|a, b| {
+            b.online.cmp(&a.online).then_with(|| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+            })
+        });
+        options
     }
 
     fn revoke_invited_peers_for(&mut self, mc_name: &str) {
@@ -2844,13 +3001,18 @@ impl eframe::App for Nebula {
                                     Page::Worlds => {
                                         let can_launch = self.can_launch();
                                         let detected = self.detected_lan_port();
+                                        let nebula_friends = self.host_friend_options();
                                         if let Some(event) = self.worlds.show(
                                             ui,
-                                            &self.runtime,
-                                            &self.profile,
-                                            detected,
-                                            can_launch,
-                                            self.setup.is_busy() || self.mods.is_busy(),
+                                            world_page::WorldView {
+                                                runtime: &self.runtime,
+                                                profile: &self.profile,
+                                                detected_lan: detected,
+                                                nebula_friends: &nebula_friends,
+                                                can_launch,
+                                                setup_busy: self.setup.is_busy()
+                                                    || self.mods.is_busy(),
+                                            },
                                         ) {
                                             self.world_event(event);
                                         }
@@ -2864,7 +3026,16 @@ impl eframe::App for Nebula {
                                         let guest_status = self.worlds.guest_status();
                                         let (active_target, _, _) = self.active_modrinth_target();
                                         let active_loader = active_target.loader.label().to_owned();
+                                        let active_pack_project_id = self
+                                            .active_pack()
+                                            .and_then(|p| p.modrinth_project_id.clone());
                                         let available_setups = self.available_setup_tags();
+                                        let installed_pack_projects: Vec<String> = self
+                                            .mods
+                                            .packs()
+                                            .iter()
+                                            .filter_map(|p| p.modrinth_project_id.clone())
+                                            .collect();
                                         if let Some(action) = invites_page::show(
                                             ui,
                                             invites_page::InvitesView {
@@ -2873,7 +3044,10 @@ impl eframe::App for Nebula {
                                                 search: &self.world_search,
                                                 active_mc_version: &active_target.mc_version,
                                                 active_loader: &active_loader,
+                                                active_pack_project_id: active_pack_project_id
+                                                    .as_deref(),
                                                 available_setups: &available_setups,
+                                                installed_pack_projects: &installed_pack_projects,
                                                 can_launch,
                                                 busy,
                                                 is_joining,
@@ -2892,6 +3066,9 @@ impl eframe::App for Nebula {
                                                 }
                                                 invites_page::InviteAction::SwitchSetup(peer) => {
                                                     self.switch_to_invite_setup(&peer);
+                                                }
+                                                invites_page::InviteAction::InstallPack(peer) => {
+                                                    self.install_invite_pack(&peer);
                                                 }
                                                 invites_page::InviteAction::SyncMods(peer) => {
                                                     self.sync_invite_mods(&peer);
@@ -2972,8 +3149,37 @@ impl eframe::App for Nebula {
             destination.as_ref(),
         ) {
             match result {
-                Ok(message) => self.set_message(message, false),
-                Err(error) => self.set_message(format!("{error:#}"), true),
+                Ok(message) => {
+                    if let Some((pack_id, pack_name)) = self.mods.take_last_installed_pack()
+                        && let Some(peer) = self.pending_invite_pack_peer.take()
+                    {
+                        self.profile.active_pack = Some(pack_id);
+                        self.profile.active_instance = None;
+                        self.navigate(Page::Invites);
+                        if self.live_invites.iter().any(|i| i.peer == peer)
+                            && self.can_launch()
+                            && !self.worlds.is_busy()
+                            && !self.worlds.is_guest_connected()
+                        {
+                            let msg = format!("Installed {pack_name} — joining friend's world…");
+                            self.set_message(msg.clone(), false);
+                            self.toast(msg);
+                            self.join_live_invite(&peer);
+                        } else {
+                            let msg = format!(
+                                "Installed {pack_name} and selected it. Click Join World to play!"
+                            );
+                            self.set_message(msg.clone(), false);
+                            self.toast(msg);
+                        }
+                    } else {
+                        self.set_message(message, false);
+                    }
+                }
+                Err(error) => {
+                    self.pending_invite_pack_peer = None;
+                    self.set_message(format!("{error:#}"), true);
+                }
             }
         }
         self.poll_friend_events(ui.ctx());

@@ -25,6 +25,13 @@ use crate::{
 };
 
 const INSTANCE_META: &str = ".nebula-instance.json";
+const ICON_SWATCHES: [[u8; 3]; 5] = [
+    [37, 108, 204],
+    [118, 74, 224],
+    [16, 148, 106],
+    [196, 118, 16],
+    [204, 52, 86],
+];
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
@@ -229,6 +236,8 @@ pub struct InstanceManager {
     loader_error: Option<String>,
     // Active install task
     install: Option<InstallJob>,
+    // Active .mrpack export task
+    export_task: Option<JoinHandle<Result<Option<String>>>>,
     // Edit draft
     edit_draft: Option<InstanceConfig>,
 }
@@ -256,12 +265,13 @@ impl InstanceManager {
             loader_task: None,
             loader_error: None,
             install: None,
+            export_task: None,
             edit_draft: None,
         }
     }
 
     pub fn is_busy(&self) -> bool {
-        self.install.is_some()
+        self.install.is_some() || self.export_task.is_some()
     }
 
     pub fn progress(&self) -> Option<Progress> {
@@ -374,6 +384,49 @@ impl InstanceManager {
         Ok(())
     }
 
+    fn start_export_mrpack(
+        &mut self,
+        runtime: &Runtime,
+        name: String,
+        game_dir: PathBuf,
+        mc_version: String,
+        loader: LoaderKind,
+        loader_version: Option<String>,
+    ) {
+        if self.is_busy() {
+            return;
+        }
+        self.export_task = Some(runtime.spawn(async move {
+            let default_file = crate::content::default_mrpack_filename(&name);
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Modrinth Modpack", &["mrpack"])
+                .set_file_name(&default_file)
+                .save_file()
+                .await
+            else {
+                return Ok(None);
+            };
+            let report = crate::content::export_mrpack(
+                &name,
+                &game_dir,
+                &mc_version,
+                loader,
+                loader_version.as_deref(),
+                file.path(),
+            )
+            .await?;
+            Ok(Some(format!(
+                "Exported {} ({} Modrinth mods, {} override files).",
+                file.path()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("modpack.mrpack"),
+                report.modrinth_files,
+                report.override_files
+            )))
+        }));
+    }
+
     fn fetch_mc_versions(&mut self, runtime: &Runtime) {
         self.mc_error = None;
         self.mc_task = Some(runtime.spawn(async move {
@@ -444,6 +497,23 @@ impl InstanceManager {
                     Err(e) => self.loader_error = Some(format!("Loader lookup stopped: {e}")),
                 }
                 ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        if let Some(task) = &self.export_task {
+            if task.is_finished() {
+                let task = self.export_task.take().expect("active mrpack export");
+                ctx.request_repaint();
+                match runtime.block_on(task) {
+                    Ok(Ok(Some(msg))) => return Some(InstanceEvent::Ready(msg)),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => return Some(InstanceEvent::Error(format!("{e:#}"))),
+                    Err(e) => {
+                        return Some(InstanceEvent::Error(format!("Modpack export stopped: {e}")));
+                    }
+                }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(120));
             }
@@ -676,14 +746,7 @@ impl InstanceManager {
                             .clicked()
                         {
                             let id = slugify_instance_id(&self.draft_name, &self.instances);
-                            let palette_colors = [
-                                [37, 108, 204],
-                                [118, 74, 224],
-                                [16, 148, 106],
-                                [196, 118, 16],
-                                [204, 52, 86],
-                            ];
-                            let color = palette_colors[self.instances.len() % palette_colors.len()];
+                            let color = ICON_SWATCHES[self.instances.len() % ICON_SWATCHES.len()];
                             let inst = InstanceConfig {
                                 id: id.clone(),
                                 name: self.draft_name.trim().to_owned(),
@@ -722,6 +785,7 @@ impl InstanceManager {
             let mut delete = false;
             let mut repair = false;
             let mut dup = false;
+            let mut export_pack = false;
             egui::Window::new(format!("Instance Settings · {}", draft.name))
                 .open(&mut open)
                 .collapsible(false)
@@ -794,11 +858,55 @@ impl InstanceManager {
                         draft.window_height =
                             h_str.trim().parse::<u32>().ok().filter(|&v| v >= 240);
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, w, h) in [
+                            ("720p", 1280, 720),
+                            ("1080p", 1920, 1080),
+                            ("1440p", 2560, 1440),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                draft.window_width = Some(w);
+                                draft.window_height = Some(h);
+                            }
+                        }
+                        if (draft.window_width.is_some() || draft.window_height.is_some())
+                            && ui.small_button("Clear").clicked()
+                        {
+                            draft.window_width = None;
+                            draft.window_height = None;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Instance Badge Color"));
+                    ui.horizontal_wrapped(|ui| {
+                        for swatch in ICON_SWATCHES {
+                            let selected = draft.icon_color == swatch;
+                            let btn = Button::new("")
+                                .fill(Color32::from_rgb(swatch[0], swatch[1], swatch[2]))
+                                .stroke(egui::Stroke::new(
+                                    if selected { 2.0_f32 } else { 1.0_f32 },
+                                    if selected { p.text } else { p.border },
+                                ))
+                                .min_size(egui::vec2(24.0, 24.0))
+                                .corner_radius(255);
+                            if ui.add(btn).clicked() {
+                                draft.icon_color = swatch;
+                            }
+                        }
+                        ui.color_edit_button_srgb(&mut draft.icon_color);
+                    });
 
                     ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui.add(primary_button("Save")).clicked() {
                             save = true;
+                        }
+                        if ui
+                            .add_enabled(!self.is_busy(), Button::new("Export .mrpack…"))
+                            .clicked()
+                        {
+                            export_pack = true;
                         }
                         if ui
                             .add_enabled(!self.is_busy(), Button::new("Repair / Reinstall"))
@@ -831,6 +939,27 @@ impl InstanceManager {
                     *existing = draft;
                     let _ = existing.save(&root);
                 }
+                self.edit_id = None;
+            } else if export_pack {
+                let id = draft.id.clone();
+                let root = self.root.clone();
+                let name = draft.name.clone();
+                let game_dir = draft.game_dir(&root);
+                let mc_version = draft.mc_version.clone();
+                let loader = draft.loader;
+                let loader_version = draft.loader_version.clone();
+                if let Some(existing) = self.find_mut(&id) {
+                    *existing = draft;
+                    let _ = existing.save(&root);
+                }
+                self.start_export_mrpack(
+                    runtime,
+                    name,
+                    game_dir,
+                    mc_version,
+                    loader,
+                    loader_version,
+                );
                 self.edit_id = None;
             } else if repair {
                 let id = draft.id.clone();

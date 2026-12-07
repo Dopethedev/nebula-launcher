@@ -6,7 +6,7 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 
 use crate::{
     MUTED,
-    launcher::{LaunchMode, Profile},
+    launcher::{LaunchMode, Profile, valid_username},
     primary_button, theme,
     worlds::{Guest, Host, Invite},
 };
@@ -42,12 +42,37 @@ pub struct WorldPage {
     recovery: Option<String>,
     /// Set by a Quick action so the paste field is focused on the Worlds page.
     focus_join: bool,
+    /// Ad-hoc Minecraft username input for generating invite codes in Host Controls.
+    custom_invite_name: String,
+}
+
+/// Nebula friend summary passed to Host Controls for quick world inviting.
+#[derive(Clone, Debug)]
+pub struct HostFriendOption {
+    pub peer_id: String,
+    pub display_name: String,
+    pub mc_username: String,
+    pub online: bool,
+    pub already_invited: bool,
+}
+
+/// Read-only launcher context passed into `WorldPage::show`.
+pub struct WorldView<'a> {
+    pub runtime: &'a Runtime,
+    pub profile: &'a Profile,
+    pub detected_lan: Option<(u16, bool)>,
+    pub nebula_friends: &'a [HostFriendOption],
+    pub can_launch: bool,
+    pub setup_busy: bool,
 }
 
 pub enum Event {
     Message(String, bool),
     Connected(String),
     Revoked(String),
+    Kicked(String),
+    InvitedCustom(String),
+    InviteFriend(String),
     AutoHost(bool),
 }
 
@@ -131,6 +156,13 @@ impl WorldPage {
         self.host.as_ref().map(|host| host.make_invite(name))
     }
 
+    pub fn invited_usernames(&self) -> Vec<String> {
+        self.host
+            .as_ref()
+            .map(Host::invited_usernames)
+            .unwrap_or_default()
+    }
+
     /// Join a Nebula world invite code using the existing private-world flow.
     pub fn join_code(
         &mut self,
@@ -207,8 +239,14 @@ impl WorldPage {
         let world = self.world_name.as_deref().unwrap_or("your world");
         if let Some(guest) = &self.guest {
             format!("{world} · {}", guest.connection_status())
-        } else if self.host.is_some() {
-            format!("{world} · Hosting")
+        } else if let Some(host) = &self.host {
+            let count = host.connected_count();
+            let lock_tag = if host.is_locked() { " · Locked" } else { "" };
+            match count {
+                0 => format!("{world} · Hosting{lock_tag}"),
+                1 => format!("{world} · Hosting (1 player{lock_tag})"),
+                n => format!("{world} · Hosting ({n} players{lock_tag})"),
+            }
         } else if let Some(name) = &self.invited {
             format!("{world} · Invite for {name}")
         } else {
@@ -238,12 +276,21 @@ impl WorldPage {
             }
             ui.horizontal_wrapped(|ui| {
                 if self.host.is_some() {
-                    if ui.button("Copy invite").clicked()
-                        && let Some(friend) = profile.friends.first().map(|f| f.name.clone())
-                    {
-                        match self.share_invite(&friend, ui.ctx(), profile) {
-                            Ok(_) => action = None,
-                            Err(error) => self.set_recovery(&error),
+                    if ui.button("Copy invite").clicked() {
+                        if let Some(friend) = self
+                            .invited
+                            .clone()
+                            .or_else(|| profile.friends.first().map(|f| f.name.clone()))
+                        {
+                            match self.share_invite(&friend, ui.ctx(), profile) {
+                                Ok(_) => action = None,
+                                Err(error) => self.set_recovery(&error),
+                            }
+                        } else {
+                            self.recovery = Some(
+                                "Open Worlds → Host controls to choose or enter a friend's username first."
+                                    .to_owned(),
+                            );
                         }
                     }
                     if ui.button("Stop sharing").clicked() {
@@ -295,48 +342,20 @@ impl WorldPage {
         action
     }
 
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        runtime: &Runtime,
-        profile: &Profile,
-        detected_lan: Option<(u16, bool)>,
-        can_launch: bool,
-        setup_busy: bool,
-    ) -> Option<Event> {
+    pub fn show(&mut self, ui: &mut Ui, view: WorldView<'_>) -> Option<Event> {
+        let runtime = view.runtime;
+        let profile = view.profile;
+        let detected_lan = view.detected_lan;
+        let nebula_friends = view.nebula_friends;
+        let can_launch = view.can_launch;
+        let setup_busy = view.setup_busy;
         let mut event = None;
         let busy = self.pending.is_some() || setup_busy;
         crate::theme::glass_card(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(RichText::new("Host a world").size(22.0).strong());
             if self.host.is_some() {
-                ui.label(
-                    RichText::new(
-                        "Sharing is on. Send an invite from Friends or copy a code here.",
-                    )
-                    .color(MUTED),
-                );
-                let world = self.world_name.as_deref().unwrap_or("your world");
-                ui.label(RichText::new(format!("World: {world}")).strong());
-                if let Some(name) = &self.invited {
-                    ui.label(RichText::new(format!("Invited username: {name}")).color(MUTED));
-                }
-                self.friend_picker(ui, profile, &mut event);
-                if ui
-                    .add(
-                        egui::Button::new("Stop sharing")
-                            .fill(crate::theme::PANEL_BASE)
-                            .stroke(egui::Stroke::new(1.0_f32, crate::theme::GLASS_BORDER))
-                            .corner_radius(8),
-                    )
-                    .clicked()
-                {
-                    self.host = None;
-                    event = Some(Event::Message(
-                        "Sharing stopped. All invite codes ended.".to_owned(),
-                        false,
-                    ));
-                }
+                self.show_host_controls(ui, profile, nebula_friends, &mut event);
             } else {
                 let detected = detected_lan.map(|(port, _)| port);
                 let from_logs = detected_lan.is_some_and(|(_, companion)| !companion);
@@ -486,9 +505,280 @@ impl WorldPage {
         event
     }
 
+    fn show_host_controls(
+        &mut self,
+        ui: &mut Ui,
+        profile: &Profile,
+        nebula_friends: &[HostFriendOption],
+        event: &mut Option<Event>,
+    ) {
+        let p = theme::palette(ui.ctx());
+        let (connected_guests, invited_names, is_locked) = {
+            let Some(host) = &self.host else {
+                return;
+            };
+            (
+                host.connected_guests(),
+                host.invited_usernames(),
+                host.is_locked(),
+            )
+        };
+        let world = self.world_name.as_deref().unwrap_or("your world");
+        let player_badge = match connected_guests.len() {
+            0 => "Waiting for players".to_owned(),
+            1 => "1 player connected".to_owned(),
+            n => format!("{n} players connected"),
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("World: {world}")).strong());
+            theme::badge_pill(
+                ui,
+                &player_badge,
+                if connected_guests.is_empty() {
+                    p.muted
+                } else {
+                    p.online
+                },
+            );
+            if is_locked {
+                theme::badge_pill(ui, "Locked", p.warn);
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Manage connected players, lock new joins, or invite friends with 1 click.",
+            )
+            .color(MUTED)
+            .size(12.5),
+        );
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let lock_label = if is_locked {
+                "Unlock world"
+            } else {
+                "Lock world"
+            };
+            let lock_hint = if is_locked {
+                "Allow new invited players to join again."
+            } else {
+                "Pause new joins while keeping connected players in-game."
+            };
+            if ui
+                .add(
+                    egui::Button::new(lock_label)
+                        .fill(p.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8),
+                )
+                .on_hover_text(lock_hint)
+                .clicked()
+                && let Some(host) = &self.host
+            {
+                let next = !is_locked;
+                host.set_locked(next);
+                *event = Some(Event::Message(
+                    if next {
+                        "World locked. New joins are paused; connected players stay in-game."
+                    } else {
+                        "World unlocked. Invited friends can join again."
+                    }
+                    .to_owned(),
+                    false,
+                ));
+            }
+            if ui
+                .add(
+                    egui::Button::new("Stop sharing")
+                        .fill(p.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8),
+                )
+                .clicked()
+            {
+                self.host = None;
+                *event = Some(Event::Message(
+                    "Sharing stopped. All invite codes ended.".to_owned(),
+                    false,
+                ));
+            }
+        });
+        if self.host.is_none() {
+            return;
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(theme::semibold("Connected players").color(p.text));
+        if connected_guests.is_empty() {
+            ui.label(
+                RichText::new("No friends connected yet. Send an invite below.")
+                    .color(MUTED)
+                    .size(12.0),
+            );
+        } else {
+            let mut kick_target: Option<String> = None;
+            for guest in &connected_guests {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&guest.username).strong());
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            guest.route,
+                            format_duration(guest.connected_secs)
+                        ))
+                        .color(MUTED)
+                        .size(12.0),
+                    );
+                    if ui
+                        .small_button("Kick")
+                        .on_hover_text("Disconnect this player and revoke their invite")
+                        .clicked()
+                    {
+                        kick_target = Some(guest.username.clone());
+                    }
+                });
+            }
+            if let Some(name) = kick_target
+                && let Some(host) = &self.host
+            {
+                host.kick(&name);
+                *event = Some(Event::Kicked(name));
+            }
+        }
+
+        if !nebula_friends.is_empty() {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label(theme::semibold("Nebula friends").color(p.text));
+            for friend in nebula_friends {
+                ui.horizontal_wrapped(|ui| {
+                    let status_color = if friend.online { p.online } else { p.muted };
+                    ui.label(RichText::new("\u{25CF}").color(status_color).size(10.0));
+                    ui.label(RichText::new(&friend.display_name).color(p.text));
+                    if !friend.mc_username.is_empty()
+                        && !friend
+                            .mc_username
+                            .eq_ignore_ascii_case(&friend.display_name)
+                    {
+                        ui.label(
+                            RichText::new(format!("({})", friend.mc_username))
+                                .color(MUTED)
+                                .size(12.0),
+                        );
+                    }
+                    let ready = valid_username(&friend.mc_username)
+                        && !(profile.mode == LaunchMode::Offline
+                            && friend
+                                .mc_username
+                                .eq_ignore_ascii_case(profile.offline.username.trim()));
+                    let label = if friend.already_invited {
+                        "Invite again"
+                    } else {
+                        "Send invite"
+                    };
+                    if ui
+                        .add_enabled(ready, egui::Button::new(label).small())
+                        .on_disabled_hover_text(
+                            "Friend needs a valid Minecraft username distinct from yours.",
+                        )
+                        .clicked()
+                    {
+                        *event = Some(Event::InviteFriend(friend.peer_id.clone()));
+                    }
+                });
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label(theme::semibold("Invite codes").color(p.text));
+        if !invited_names.is_empty() {
+            let mut copy_for: Option<String> = None;
+            let mut revoke_for: Option<String> = None;
+            for name in &invited_names {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(name).color(p.text));
+                    if ui.small_button("Copy code").clicked() {
+                        copy_for = Some(name.clone());
+                    }
+                    if ui.small_button("Revoke").clicked() {
+                        revoke_for = Some(name.clone());
+                    }
+                });
+            }
+            if let Some(name) = copy_for {
+                self.copy_invite_for(ui.ctx(), profile, &name, event);
+            }
+            if let Some(name) = revoke_for
+                && let Some(host) = &self.host
+            {
+                host.revoke(&name);
+                *event = Some(Event::Revoked(name));
+            }
+        }
+
+        if !profile.friends.is_empty() {
+            self.friend_picker(ui, profile, event);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.custom_invite_name)
+                    .hint_text("Guest Minecraft username")
+                    .desired_width(175.0)
+                    .margin(Margin::symmetric(8, 5))
+                    .char_limit(16),
+            );
+            let candidate = self.custom_invite_name.trim().to_owned();
+            let submit = ui
+                .add_enabled(valid_username(&candidate), primary_button("Copy code"))
+                .clicked()
+                || (resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && valid_username(&candidate));
+            if submit {
+                self.copy_invite_for(ui.ctx(), profile, &candidate, event);
+                if matches!(event, Some(Event::InvitedCustom(_))) {
+                    self.custom_invite_name.clear();
+                }
+            }
+        });
+    }
+
+    fn copy_invite_for(
+        &mut self,
+        ctx: &Context,
+        profile: &Profile,
+        username: &str,
+        event: &mut Option<Event>,
+    ) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        if profile.mode == LaunchMode::Offline
+            && username.eq_ignore_ascii_case(profile.offline.username.trim())
+        {
+            *event = Some(Event::Message(
+                "The host and guest need different Minecraft usernames.".to_owned(),
+                true,
+            ));
+            return;
+        }
+        match host.make_invite(username) {
+            Ok(code) => {
+                ctx.copy_text(code);
+                self.invited = Some(username.to_owned());
+                *event = Some(Event::InvitedCustom(username.to_owned()));
+            }
+            Err(error) => {
+                *event = Some(Event::Message(error.to_string(), true));
+            }
+        }
+    }
+
     fn friend_picker(&mut self, ui: &mut Ui, profile: &Profile, event: &mut Option<Event>) {
         if profile.friends.is_empty() {
-            ui.label(RichText::new("Add a Minecraft username under Friends → Saved world addresses to copy a code here.").color(MUTED));
             return;
         }
 
@@ -501,7 +791,7 @@ impl WorldPage {
                 .selected_text(if selected {
                     &self.friend
                 } else {
-                    "Choose friend"
+                    "Saved world address"
                 })
                 .show_ui(ui, |ui| {
                     for friend in &profile.friends {
@@ -515,29 +805,9 @@ impl WorldPage {
             if ui
                 .add_enabled(selected, primary_button("Copy invite"))
                 .clicked()
-                && let Some(host) = &self.host
             {
-                if profile.mode == LaunchMode::Offline
-                    && self
-                        .friend
-                        .eq_ignore_ascii_case(profile.offline.username.trim())
-                {
-                    *event = Some(Event::Message(
-                        "The host and guest need different Minecraft usernames.".to_owned(),
-                        true,
-                    ));
-                    return;
-                }
-                *event = match host.make_invite(&self.friend) {
-                    Ok(code) => {
-                        ui.ctx().copy_text(code);
-                        Some(Event::Message(
-                            format!("Invite copied for {}. Send the code to them.", self.friend),
-                            false,
-                        ))
-                    }
-                    Err(error) => Some(Event::Message(error.to_string(), true)),
-                };
+                let name = self.friend.clone();
+                self.copy_invite_for(ui.ctx(), profile, &name, event);
             }
             if ui
                 .add_enabled(selected, egui::Button::new("Revoke invite"))
@@ -631,6 +901,16 @@ impl WorldPage {
     }
 }
 
+fn format_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 fn work_error<T>(result: Result<Result<T>, tokio::task::JoinError>) -> Event {
     let error = match result {
         Ok(Err(error)) => error.to_string(),
@@ -644,6 +924,14 @@ fn work_error<T>(result: Result<Result<T>, tokio::task::JoinError>) -> Event {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn format_duration_formats_seconds_minutes_hours() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(125), "2m 05s");
+        assert_eq!(format_duration(3725), "1h 02m");
+    }
 
     #[test]
     fn quick_join_card_stays_inside_its_column() {

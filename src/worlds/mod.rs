@@ -3,8 +3,11 @@ mod minecraft;
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -36,6 +39,21 @@ const MAX_PEERS: usize = 16;
 const MAX_STREAMS: usize = 4;
 type Token = [u8; 32];
 type Invites = Arc<RwLock<HashMap<Token, String>>>;
+type ActiveGuests = Arc<RwLock<HashMap<u64, ActiveGuestEntry>>>;
+
+struct ActiveGuestEntry {
+    username: String,
+    connection: Connection,
+    connected_at: Instant,
+}
+
+/// Live connected guest tracked by the host tunnel.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectedGuest {
+    pub username: String,
+    pub route: String,
+    pub connected_secs: u64,
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct Invite {
@@ -77,6 +95,8 @@ impl Invite {
 pub struct Host {
     endpoint: Endpoint,
     invites: Invites,
+    active_guests: ActiveGuests,
+    locked: Arc<AtomicBool>,
     task: JoinHandle<()>,
     _stop: oneshot::Sender<()>,
 }
@@ -97,16 +117,22 @@ impl Host {
 
     fn with_endpoint(endpoint: Endpoint, address: SocketAddr) -> Self {
         let invites = Invites::default();
+        let active_guests = ActiveGuests::default();
+        let locked = Arc::new(AtomicBool::new(false));
         let (stop, stopped) = oneshot::channel();
         let task = tokio::spawn(accept_guests(
             endpoint.clone(),
             address,
             invites.clone(),
+            active_guests.clone(),
+            locked.clone(),
             stopped,
         ));
         Self {
             endpoint,
             invites,
+            active_guests,
+            locked,
             task,
             _stop: stop,
         }
@@ -138,6 +164,64 @@ impl Host {
             .write()
             .expect("invite list poisoned")
             .retain(|_, invited| !invited.eq_ignore_ascii_case(name));
+    }
+
+    /// Disconnect any active tunnel connections for `name` and revoke their invite.
+    pub fn kick(&self, name: &str) -> usize {
+        self.revoke(name);
+        let removed: Vec<Connection> = {
+            let mut guests = self.active_guests.write().expect("guest list poisoned");
+            let ids: Vec<u64> = guests
+                .iter()
+                .filter(|(_, entry)| entry.username.eq_ignore_ascii_case(name))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| guests.remove(&id).map(|entry| entry.connection))
+                .collect()
+        };
+        let count = removed.len();
+        for conn in removed {
+            conn.close(0_u32.into(), b"Kicked by host");
+        }
+        count
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.locked.store(locked, Ordering::Relaxed);
+    }
+
+    pub fn connected_guests(&self) -> Vec<ConnectedGuest> {
+        let mut guests = self.active_guests.write().expect("guest list poisoned");
+        guests.retain(|_, entry| entry.connection.close_reason().is_none());
+        let mut list: Vec<ConnectedGuest> = guests
+            .values()
+            .map(|entry| ConnectedGuest {
+                username: entry.username.clone(),
+                route: format_connection_route(&entry.connection),
+                connected_secs: entry.connected_at.elapsed().as_secs(),
+            })
+            .collect();
+        list.sort_by_key(|a| a.username.to_lowercase());
+        list
+    }
+
+    pub fn connected_count(&self) -> usize {
+        let mut guests = self.active_guests.write().expect("guest list poisoned");
+        guests.retain(|_, entry| entry.connection.close_reason().is_none());
+        guests.len()
+    }
+
+    pub fn invited_usernames(&self) -> Vec<String> {
+        let invites = self.invites.read().expect("invite list poisoned");
+        let mut names: Vec<String> = invites.values().cloned().collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
     }
 
     pub fn world_closed(&self) -> bool {
@@ -195,18 +279,22 @@ impl Guest {
         if self.is_closed() {
             return "Disconnected from host".to_owned();
         }
-        let paths = self.connection.paths();
-        match paths.iter().find(|path| path.is_selected()) {
-            Some(path) => {
-                let route = if path.remote_addr().is_relay() {
-                    "Relayed"
-                } else {
-                    "Direct"
-                };
-                format!("{route} · {} ms", path.rtt().as_millis())
-            }
-            None => "Connecting".to_owned(),
+        format_connection_route(&self.connection)
+    }
+}
+
+fn format_connection_route(connection: &Connection) -> String {
+    let paths = connection.paths();
+    match paths.iter().find(|path| path.is_selected()) {
+        Some(path) => {
+            let route = if path.remote_addr().is_relay() {
+                "Relayed"
+            } else {
+                "Direct"
+            };
+            format!("{route} · {} ms", path.rtt().as_millis())
         }
+        None => "Connecting".to_owned(),
     }
 }
 
@@ -225,10 +313,27 @@ async fn check_world(address: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+static NEXT_GUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+struct GuestGuard {
+    id: u64,
+    active_guests: ActiveGuests,
+}
+
+impl Drop for GuestGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guests) = self.active_guests.write() {
+            guests.remove(&self.id);
+        }
+    }
+}
+
 async fn accept_guests(
     endpoint: Endpoint,
     address: SocketAddr,
     invites: Invites,
+    active_guests: ActiveGuests,
+    locked: Arc<AtomicBool>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     let mut peers = JoinSet::new();
@@ -248,9 +353,11 @@ async fn accept_guests(
                     continue;
                 }
                 let invites = invites.clone();
+                let active_guests = active_guests.clone();
+                let locked = locked.clone();
                 peers.spawn(async move {
                     if let Ok(Ok(connection)) = timeout(TIMEOUT, incoming).await {
-                        serve_guest(connection, address, invites).await;
+                        serve_guest(connection, address, invites, active_guests, locked).await;
                     }
                 });
             }
@@ -261,31 +368,55 @@ async fn accept_guests(
     endpoint.close().await;
 }
 
-async fn serve_guest(connection: Connection, address: SocketAddr, invites: Invites) {
+async fn serve_guest(
+    connection: Connection,
+    address: SocketAddr,
+    invites: Invites,
+    active_guests: ActiveGuests,
+    locked: Arc<AtomicBool>,
+) {
     let Ok(Ok((send, recv))) = timeout(TIMEOUT, connection.accept_bi()).await else {
         return;
     };
-    match accept_stream(send, recv, address, &invites, false).await {
-        Ok(true) => {}
-        Ok(false) => {
+    let username = match accept_stream(send, recv, address, &invites, &locked, false).await {
+        Ok(Some(name)) => name,
+        Ok(None) => {
             // Keep the connection alive until the guest has received the rejection and left.
             let _ = timeout(TIMEOUT, connection.closed()).await;
             return;
         }
         Err(_) => return,
+    };
+
+    let guest_id = NEXT_GUEST_ID.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut guests) = active_guests.write() {
+        guests.insert(
+            guest_id,
+            ActiveGuestEntry {
+                username,
+                connection: connection.clone(),
+                connected_at: Instant::now(),
+            },
+        );
     }
+    let _guard = GuestGuard {
+        id: guest_id,
+        active_guests,
+    };
 
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
+            _ = connection.closed() => break,
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break };
                 if streams.len() >= MAX_STREAMS {
                     continue;
                 }
                 let invites = invites.clone();
+                let locked = locked.clone();
                 streams.spawn(async move {
-                    let _ = accept_stream(send, recv, address, &invites, true).await;
+                    let _ = accept_stream(send, recv, address, &invites, &locked, true).await;
                 });
             }
             _ = streams.join_next(), if !streams.is_empty() => {}
@@ -298,8 +429,9 @@ async fn accept_stream(
     mut recv: RecvStream,
     address: SocketAddr,
     invites: &Invites,
+    locked: &AtomicBool,
     allow_game: bool,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let mut header = [0; 33];
     timeout(TIMEOUT, recv.read_exact(&mut header)).await??;
     let (operation, token) = header.split_first().expect("fixed-size invite header");
@@ -311,19 +443,20 @@ async fn accept_stream(
     let Some(name) = name else {
         send.write_all(&[REJECTED]).await?;
         send.finish()?;
-        return Ok(false);
+        return Ok(None);
     };
 
     match *operation {
         CHECK_INVITE => {
-            let response = if check_world(address).await.is_ok() {
+            let response = if !locked.load(Ordering::Relaxed) && check_world(address).await.is_ok()
+            {
                 ACCEPTED
             } else {
                 REJECTED
             };
             send.write_all(&[response]).await?;
             send.finish()?;
-            Ok(response == ACCEPTED)
+            Ok((response == ACCEPTED).then_some(name))
         }
         JOIN_WORLD if allow_game => {
             send.write_all(&[ACCEPTED]).await?;
@@ -331,7 +464,7 @@ async fn accept_stream(
             let mut game = timeout(TIMEOUT, TcpStream::connect(address)).await??;
             game.write_all(&prefix).await?;
             bridge(game, send, recv).await?;
-            Ok(true)
+            Ok(Some(name))
         }
         _ => bail!("Unexpected invite operation"),
     }

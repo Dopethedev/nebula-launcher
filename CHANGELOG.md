@@ -5,6 +5,20 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.9] - 2026-12-08
+
+### Added
+- **Host Controls & World Co-op Polish** (`src/worlds/mod.rs`, `src/world_page.rs`, `src/main.rs`): live connected guest list (route/RTT and duration), **Kick** (disconnect + revoke), **Lock/Unlock world** to pause new joins, 1-click Nebula Friends and custom username invites from Worlds, and `SkinServer` session authorization for custom-invited players.
+- **One-Click "Install & Join" for Modpack Invites** (`src/content/pack.rs`, `src/content/modrinth.rs`, `src/friends/protocol.rs`, `src/invites_page.rs`): tracks Modrinth project/version IDs on installed packs and `InviteSetupInfo`, offering an **Install & Join** button on missing-pack invites that downloads, activates, and auto-joins the friend's world.
+- **`.mrpack` Modpack Export & Instance Controls** (`src/content/pack.rs`, `src/instances.rs`, `src/mods_page.rs`): export any custom instance or installed modpack as a `.mrpack` archive (resolving Modrinth CDN downloads + hashes and bundling `overrides/` without saves/logs/companion), plus `720p`/`1080p`/`1440p` resolution presets and badge color swatches in Instance Settings.
+- **In-App Verified Update Launch** (`src/update.rs`, `src/main.rs`): adds a **Launch update** button in the update banner once a download passes SHA-256 verification.
+
+### Fixed
+- **Profile Switcher Chevron** (`src/dashboard.rs`): replaced missing-glyph `\u{25BE}` (`▾`) with a painted vector chevron on the header profile pill and sidebar profile card.
+
+### Changed
+- **Website Refresh** (`website/index.html`): updated hero, feature highlights, quick-start steps, and preview captions to reflect all-loader instances, custom skins, host controls, `.mrpack` export, and invite pack sync.
+
 ## [0.1.8] - 2026-12-07
 
 ### Added

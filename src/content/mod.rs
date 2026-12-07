@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url, redirect::Policy};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use tokio::io::AsyncWriteExt;
 
@@ -22,14 +22,18 @@ pub use modrinth::{
     installed_mod_entries, installed_mods, load_project_artwork, project_details,
     remove_installed_file, search_for, toggle_installed_file,
 };
-pub use pack::{Pack, PackSource, install_pack_for, installed_packs};
+pub use pack::{
+    Pack, PackSource, default_mrpack_filename, export_mrpack, install_pack_for, installed_packs,
+};
 
 const FILE_LIMIT: u64 = 512 * 1024 * 1024;
 const API: &str = "https://api.modrinth.com/v2/";
 const CDN: &str = "cdn.modrinth.com";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct Hashes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha1: Option<String>,
     sha512: String,
 }
 
