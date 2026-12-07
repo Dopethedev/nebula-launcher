@@ -42,14 +42,26 @@ impl Pack {
 
     pub fn profile(&self, username: &str) -> Result<OfflineProfile> {
         let files = self.root.join("game-files");
+        let java_path = if self.java.is_absolute() {
+            self.java.clone()
+        } else {
+            self.root.join(&self.java)
+        };
         Ok(OfflineProfile {
             username: username.to_owned(),
             install_directory: setup::displayable(&files)?,
             game_directory: setup::displayable(&self.game_dir())?,
-            java: setup::displayable(&self.root.join(&self.java))?,
+            java: setup::displayable(&java_path)?,
             version: setup::game_version(self.loader.as_deref()),
             managed_edition: None,
             ram_mb: crate::offline::default_ram_mb(),
+            loader: if self.loader.is_some() {
+                crate::setup::loaders::LoaderKind::Fabric
+            } else {
+                crate::setup::loaders::LoaderKind::Vanilla
+            },
+            loader_version: self.loader.clone(),
+            ..Default::default()
         })
     }
 
@@ -113,11 +125,7 @@ pub fn installed_packs(root: &Path) -> Vec<Pack> {
             let mut pack: Pack =
                 serde_json::from_slice(&fs::read(entry.path().join(PACK_METADATA)).ok()?).ok()?;
             if pack.id != name
-                || !pack.java.starts_with("runtime")
-                || !pack
-                    .java
-                    .components()
-                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+                || !is_valid_pack_java(&pack.java)
                 || !pack.loader.as_deref().is_none_or(safe_segment)
                 || !entry.path().join("game").is_dir()
             {
@@ -248,7 +256,7 @@ pub async fn install_pack(
         name: manifest.name,
         release: catalog_release.unwrap_or(manifest.version_id),
         loader,
-        java: java.strip_prefix(&root)?.to_owned(),
+        java: stored_java_path(&root, java),
         root,
     };
     progress.send_replace(Progress::phase("Finishing modpack setup"));
@@ -262,6 +270,31 @@ pub async fn install_pack(
     }
     fs::rename(staging.path(), &target).context("Could not save the installed modpack.")?;
     Ok(pack)
+}
+
+fn stored_java_path(root: &Path, java: PathBuf) -> PathBuf {
+    if let Ok(relative) = java.strip_prefix(root) {
+        return relative.to_owned();
+    }
+    if let Ok(canonical) = fs::canonicalize(&java)
+        && let Ok(relative) = canonical.strip_prefix(root)
+    {
+        return relative.to_owned();
+    }
+    java
+}
+
+fn is_valid_pack_java(java: &Path) -> bool {
+    if java.is_absolute() {
+        return java.file_name().is_some()
+            && !java
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir));
+    }
+    java.starts_with("runtime")
+        && java
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
 fn read_manifest(archive: &Path) -> Result<(Manifest, String)> {
@@ -460,6 +493,50 @@ mod tests {
             format!("fabric-loader-0.16.14-{}", crate::offline::VANILLA_ID)
         );
     }
+
+    #[test]
+    fn pack_java_supports_managed_and_system_java() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let canonical_root = fs::canonicalize(root.path())?;
+        let managed = canonical_root.join("runtime/abc/bin/java");
+        let stored_managed = stored_java_path(&canonical_root, managed);
+        assert_eq!(stored_managed, PathBuf::from("runtime/abc/bin/java"));
+        assert!(is_valid_pack_java(&stored_managed));
+
+        let system_dir = tempfile::tempdir()?;
+        let system_java = fs::canonicalize(system_dir.path())?.join("java");
+        let stored_system = stored_java_path(&canonical_root, system_java.clone());
+        assert_eq!(stored_system, system_java);
+        assert!(is_valid_pack_java(&stored_system));
+
+        let id = "0".repeat(64);
+        let pack_dir = canonical_root.join("packs").join(&id);
+        fs::create_dir_all(pack_dir.join("game"))?;
+        let pack = Pack {
+            id: id.clone(),
+            name: "Fabulously Optimized".to_owned(),
+            release: "6.0.0".to_owned(),
+            loader: Some("0.16.14".to_owned()),
+            java: stored_system,
+            root: canonical_root.clone(),
+        };
+        fs::write(
+            pack_dir.join(PACK_METADATA),
+            serde_json::to_vec_pretty(&pack)?,
+        )?;
+
+        let loaded = installed_packs(&canonical_root);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].profile("PlayerOne")?.java,
+            system_java.to_string_lossy()
+        );
+
+        assert!(!is_valid_pack_java(Path::new("../outside/java")));
+        assert!(!is_valid_pack_java(Path::new("/usr/../bin/java")));
+        assert!(!is_valid_pack_java(Path::new("mods/java")));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -470,7 +547,14 @@ mod real_pack_verify {
     async fn real_modrinth_pack_installs_isolated_and_switches_back() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let project = {
-            let results = super::modrinth::search(super::Kind::Pack, String::new(), 0).await?;
+            let results = super::modrinth::search_for(
+                super::Kind::Pack,
+                &super::modrinth::Target::default(),
+                String::new(),
+                0,
+                super::modrinth::PAGE_SIZE,
+            )
+            .await?;
             results
                 .hits
                 .into_iter()

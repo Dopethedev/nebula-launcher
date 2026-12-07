@@ -10,7 +10,7 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
     let _ = lang;
     match key {
         // first-run
-        "first_run.title" => "Welcome to Nebula Launcher",
+        "first_run.title" => "Welcome to Nebula",
         "first_run.subtitle" => "Minecraft: Java Edition 1.21.1. No account needed.",
         "first_run.username" => "Choose an offline username",
         "first_run.username_hint" => "3-16 letters, numbers, underscore",
@@ -34,6 +34,7 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         "settings.game_dir" => "Game directory",
         "settings.language" => "Language",
         "settings.check_updates" => "Check for updates",
+        "settings.checking_updates" => "Checking for updates…",
         "settings.open_logs" => "Open logs folder",
         "settings.reset" => "Reset launcher",
         // friends

@@ -71,15 +71,76 @@ async fn request(client: &Client, url: &str) -> Result<Response> {
                 Some(
                     "piston-meta.mojang.com"
                         | "piston-data.mojang.com"
+                        | "launchermeta.mojang.com"
                         | "libraries.minecraft.net"
                         | "resources.download.minecraft.net"
                         | "meta.fabricmc.net"
                         | "maven.fabricmc.net"
+                        | "meta.quiltmc.org"
+                        | "maven.quiltmc.org"
+                        | "files.minecraftforge.net"
+                        | "maven.minecraftforge.net"
+                        | "maven.neoforged.net"
+                        | "repo1.maven.org"
+                )
+            ),
+        "Unsupported download host: {}",
+        url.host_str().unwrap_or("unknown")
+    );
+    response_for(client, url).await
+}
+
+pub async fn get_optional_metadata(client: &Client, url: &str) -> Result<Option<Vec<u8>>> {
+    let url = Url::parse(url).context("Invalid upstream download URL.")?;
+    ensure!(
+        url.scheme() == "https"
+            && matches!(
+                url.host_str(),
+                Some(
+                    "piston-meta.mojang.com"
+                        | "piston-data.mojang.com"
+                        | "launchermeta.mojang.com"
+                        | "libraries.minecraft.net"
+                        | "resources.download.minecraft.net"
+                        | "meta.fabricmc.net"
+                        | "maven.fabricmc.net"
+                        | "meta.quiltmc.org"
+                        | "maven.quiltmc.org"
+                        | "files.minecraftforge.net"
+                        | "maven.minecraftforge.net"
+                        | "maven.neoforged.net"
+                        | "repo1.maven.org"
                 )
             ),
         "Unsupported download host."
     );
-    response_for(client, url).await
+    let resp = client.get(url).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let mut resp = resp.error_for_status()?;
+    let mut data = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(
+            (data.len() + chunk.len()) as u64 <= METADATA_LIMIT,
+            "Metadata response is too large."
+        );
+        data.extend_from_slice(&chunk);
+    }
+    Ok(Some(data))
+}
+
+pub async fn download_installer_bytes(client: &Client, url: &str) -> Result<Vec<u8>> {
+    let mut resp = request(client, url).await?;
+    let mut data = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(
+            (data.len() + chunk.len()) as u64 <= 64 * 1024 * 1024,
+            "Installer download is too large."
+        );
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 async fn response_for(client: &Client, url: Url) -> Result<Response> {
@@ -114,10 +175,12 @@ impl RemoteFile {
             self.size.is_none_or(|expected| expected == size),
             "File size check failed."
         );
-        ensure!(
-            digest.digest().to_string().eq_ignore_ascii_case(&self.sha1),
-            "File checksum failed."
-        );
+        if !self.sha1.is_empty() {
+            ensure!(
+                digest.digest().to_string().eq_ignore_ascii_case(&self.sha1),
+                "File checksum failed."
+            );
+        }
         Ok(())
     }
 
@@ -193,7 +256,10 @@ async fn install_file(
 ) -> Result<()> {
     let relative = checked_relative(&job.relative)?;
     let destination = root.join(relative);
-    if job.source.matches_digest(&destination).await {
+    if !job.source.sha1.is_empty() && job.source.matches_digest(&destination).await {
+        return set_executable(&destination, job.executable);
+    }
+    if job.source.sha1.is_empty() && destination.is_file() {
         return set_executable(&destination, job.executable);
     }
     let parent = destination
@@ -203,7 +269,7 @@ async fn install_file(
     let mut temporary = NamedTempFile::new_in(parent)?;
     let from_import = if let Some(import) = import {
         let source = import.join(relative);
-        if job.source.matches_digest(&source).await {
+        if !job.source.sha1.is_empty() && job.source.matches_digest(&source).await {
             fs::copy(source, temporary.path()).await?;
             job.source.matches_digest(temporary.path()).await
         } else {

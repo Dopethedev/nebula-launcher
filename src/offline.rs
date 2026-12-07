@@ -1,20 +1,25 @@
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
     env, fs,
+    io::Read,
     path::{Component, Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    sync::{Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use zip::ZipArchive;
 
 use crate::launcher::valid_username;
+use crate::setup::loaders::LoaderKind;
 
 pub const VANILLA_ID: &str = "1.21.1";
-const VANILLA_MAIN: &str = "net.minecraft.client.main.Main";
 const FABRIC_MAIN: &str = "net.fabricmc.loader.impl.launch.knot.KnotClient";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct OfflineProfile {
     pub username: String,
@@ -26,6 +31,23 @@ pub struct OfflineProfile {
     /// RAM for Minecraft `-Xmx`, in MiB. Default is based on total system RAM.
     #[serde(default = "crate::offline::default_ram_mb")]
     pub ram_mb: u32,
+    /// Optional local 64x64 or 64x32 PNG skin path for offline avatar preview.
+    #[serde(default)]
+    pub skin_path: String,
+    /// Optional extra JVM arguments per setup.
+    #[serde(default)]
+    pub jvm_args: String,
+    /// Optional window resolution override.
+    #[serde(default)]
+    pub window_width: Option<u32>,
+    #[serde(default)]
+    pub window_height: Option<u32>,
+    /// Mod loader used by this profile (Vanilla / Fabric / Quilt / Forge / NeoForge).
+    #[serde(default)]
+    pub loader: LoaderKind,
+    /// Specific loader version string (e.g. "0.16.14", "52.0.38", "21.1.77").
+    #[serde(default)]
+    pub loader_version: Option<String>,
 }
 
 impl Default for OfflineProfile {
@@ -38,6 +60,12 @@ impl Default for OfflineProfile {
             version: VANILLA_ID.to_owned(),
             managed_edition: None,
             ram_mb: default_ram_mb(),
+            skin_path: String::new(),
+            jvm_args: String::new(),
+            window_width: None,
+            window_height: None,
+            loader: LoaderKind::Vanilla,
+            loader_version: None,
         }
     }
 }
@@ -53,16 +81,46 @@ impl OfflineProfile {
     }
 
     pub fn needs_repair(&self) -> bool {
+        let base_id = self.base_mc_version();
         self.managed_edition.is_some()
-            && (!Path::new(&self.java).is_file()
+            && (crate::setup::runtime::resolve_java_executable(&self.java).is_none()
                 || !Path::new(&self.game_directory).is_dir()
                 || !Path::new(&self.install_directory)
-                    .join("versions/1.21.1/1.21.1.jar")
+                    .join("versions")
+                    .join(base_id.as_ref())
+                    .join(format!("{base_id}.jar"))
                     .is_file()
                 || (self.managed_edition == Some(crate::setup::Edition::Fabric)
+                    && base_id.as_ref() == VANILLA_ID
                     && !Path::new(&self.game_directory)
                         .join("mods/nebula-companion-0.1.0.jar")
                         .is_file()))
+    }
+
+    pub fn base_mc_version(&self) -> Cow<'_, str> {
+        let install = Path::new(self.install_directory.trim());
+        let v = self.version.trim();
+        if !v.is_empty()
+            && let Ok(meta) = read_version(install, v)
+            && let Some(parent) = meta.inherits_from
+        {
+            return Cow::Owned(parent);
+        }
+        // Fast non-allocating inference when version JSON isn't read yet
+        if let Some(rest) = v.strip_prefix("fabric-loader-")
+            && let Some((_, mc)) = rest.rsplit_once('-')
+        {
+            return Cow::Borrowed(mc);
+        }
+        if let Some(rest) = v.strip_prefix("quilt-loader-")
+            && let Some((_, mc)) = rest.rsplit_once('-')
+        {
+            return Cow::Borrowed(mc);
+        }
+        if let Some((mc, _)) = v.split_once("-forge-") {
+            return Cow::Borrowed(mc);
+        }
+        Cow::Borrowed(if v.is_empty() { VANILLA_ID } else { v })
     }
 
     pub fn shared_port(&self) -> Option<u16> {
@@ -154,52 +212,79 @@ impl OfflineProfile {
             absolute_directory(Path::new(self.game_directory.trim()))?
         };
         let version = self.version.trim();
-        let base = read_version(&install, VANILLA_ID)?;
-        ensure!(
-            base.id == VANILLA_ID
-                && base.main_class == VANILLA_MAIN
-                && base.inherits_from.is_none(),
-            "The base installation must be Minecraft {VANILLA_ID}."
-        );
-
-        let fabric = if version == VANILLA_ID {
-            None
-        } else {
-            let profile = read_version(&install, version)?;
+        let primary = read_version(&install, version)?;
+        let (base, loader_profile) = if let Some(parent_id) = &primary.inherits_from {
+            let parent = read_version(&install, parent_id)?;
             ensure!(
-                profile.id == version
-                    && profile.inherits_from.as_deref() == Some(VANILLA_ID)
-                    && profile.main_class == FABRIC_MAIN,
-                "Select Minecraft {VANILLA_ID} or an existing Fabric profile for {VANILLA_ID}."
+                parent.inherits_from.is_none(),
+                "Nested version inheritance is not supported."
             );
-            Some(profile)
+            (parent, Some(primary))
+        } else {
+            (primary, None)
         };
+        let base_id = base.id.clone();
 
+        // Merge libraries: loader libraries override matching base coordinates.
         let mut libraries = BTreeMap::new();
         for library in base
             .libraries
             .iter()
-            .chain(fabric.iter().flat_map(|profile| &profile.libraries))
+            .chain(loader_profile.iter().flat_map(|profile| &profile.libraries))
         {
             if library.applies() {
                 libraries.insert(library.key()?, library);
             }
         }
-        let classpath = libraries
-            .into_values()
-            .map(|library| library.path(&install))
-            .chain([Ok(install.join("versions/1.21.1/1.21.1.jar"))])
-            .map(|result| {
-                let path = result?;
+
+        let natives = game.join("nebula-natives");
+        fs::create_dir_all(&natives).context("Could not create the Minecraft natives folder.")?;
+
+        let mut cp_entries = Vec::new();
+        for library in libraries.into_values() {
+            if let Some(native_path) = library.native_path(&install)? {
+                ensure!(
+                    native_path.is_file(),
+                    "Missing Minecraft native file {}.",
+                    native_path.display()
+                );
+                extract_native_jar(
+                    &native_path,
+                    &natives,
+                    library
+                        .extract
+                        .as_ref()
+                        .map(|e| e.exclude.as_slice())
+                        .unwrap_or(&[]),
+                )?;
+            }
+            let has_artifact = library
+                .downloads
+                .as_ref()
+                .is_none_or(|d| d.artifact.is_some() || d.classifiers.is_none());
+            if has_artifact {
+                let path = library.path(&install)?;
                 ensure!(path.is_file(), "Missing Minecraft file {}.", path.display());
-                Ok(path)
-            })
-            .collect::<Result<Vec<_>>>()?;
+                cp_entries.push(path);
+            }
+        }
+        let client_jar = install
+            .join("versions")
+            .join(&base_id)
+            .join(format!("{base_id}.jar"));
+        ensure!(
+            client_jar.is_file(),
+            "Missing Minecraft file {}.",
+            client_jar.display()
+        );
+        cp_entries.push(client_jar);
+
         let classpath =
-            join_classpath(classpath).context("Could not assemble the Minecraft classpath.")?;
+            join_classpath(cp_entries).context("Could not assemble the Minecraft classpath.")?;
 
         let asset_index = base
             .asset_index
+            .clone()
             .context("This Minecraft version has no asset index.")?
             .id;
         ensure!(safe_segment(&asset_index), "Invalid Minecraft asset index.");
@@ -209,44 +294,48 @@ impl OfflineProfile {
                 .join("indexes")
                 .join(format!("{asset_index}.json"))
                 .is_file(),
-            "The Minecraft asset index is missing. Install {VANILLA_ID} in your existing launcher first."
+            "The Minecraft asset index is missing. Install {base_id} first."
         );
-        let natives = game.join("nebula-natives");
-        fs::create_dir_all(&natives).context("Could not create the Minecraft natives folder.")?;
+
         let java = self.java.trim();
         let mut command = Command::new(if java.is_empty() {
             crate::paths::exe_name("java")
         } else {
             java.to_owned()
         });
-        command.current_dir(&game);
-        #[cfg(target_os = "macos")]
-        command.arg("-XstartOnFirstThread");
-        let ram_mb = self.ram_mb.max(512);
+        // Prevent external JVM env overrides from leaking into Minecraft (matches SKLauncher 4.0).
         command
-            .args(["-Xms512m".to_owned(), format!("-Xmx{ram_mb}M")])
-            .arg(system_property("java.library.path", &natives))
-            .arg(system_property(
-                "org.lwjgl.system.SharedLibraryExtractPath",
-                &natives,
-            ))
-            .arg("-Dminecraft.launcher.brand=nebula")
-            .arg(concat!(
-                "-Dminecraft.launcher.version=",
-                env!("CARGO_PKG_VERSION")
-            ));
-        if let Some(logging) = base.logging {
-            let id = logging.client.file.id;
-            if safe_segment(&id) {
+            .env_remove("JAVA_TOOL_OPTIONS")
+            .env_remove("_JAVA_OPTIONS")
+            .env_remove("JAVA_OPTIONS");
+        command.current_dir(&game);
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let ram_mb = self.ram_mb.max(RAM_MIN_MB);
+        command.args(["-Xms512m".to_owned(), format!("-Xmx{ram_mb}M")]);
+
+        if let Some(logging) = base
+            .logging
+            .as_ref()
+            .or_else(|| loader_profile.as_ref().and_then(|l| l.logging.as_ref()))
+        {
+            let id = &logging.client.file.id;
+            if safe_segment(id) {
                 let file = assets.join("log_configs").join(id);
                 if file.is_file() {
                     command.arg(system_property("log4j.configurationFile", &file));
                 }
             }
         }
-        if fabric.is_some() {
+
+        let main_class = loader_profile
+            .as_ref()
+            .map(|l| l.main_class.as_str())
+            .unwrap_or(base.main_class.as_str());
+        if main_class == FABRIC_MAIN || main_class.contains("quilt") {
             command.args(["-XX:+UnlockDiagnosticVMOptions", "-XX:-UseBASE64Intrinsics"]);
         }
+
         let (uuid, access_token, user_type, client_id, xuid) = match &auth {
             Auth::Offline => (
                 offline_uuid(username),
@@ -265,42 +354,196 @@ impl OfflineProfile {
                 String::new(),
             ),
         };
-        command
-            .arg("-cp")
-            .arg(classpath)
-            .arg(if fabric.is_some() {
-                FABRIC_MAIN
+
+        let mut features = HashMap::new();
+        features.insert("is_demo_user", false);
+        let custom_res = self.window_width.is_some() && self.window_height.is_some();
+        features.insert("has_custom_resolution", custom_res);
+        features.insert(
+            "has_quick_plays_support",
+            quick_play.is_some() && supports_quick_play(&base_id),
+        );
+        features.insert(
+            "is_quick_play_singleplayer",
+            matches!(quick_play, Some(QuickPlay::World(_))) && supports_quick_play(&base_id),
+        );
+        features.insert(
+            "is_quick_play_multiplayer",
+            matches!(quick_play, Some(QuickPlay::Server(_))) && supports_quick_play(&base_id),
+        );
+
+        let mut vars = HashMap::new();
+        vars.insert("auth_player_name", username.to_owned());
+        vars.insert("version_name", version.to_owned());
+        vars.insert("game_directory", game.display().to_string());
+        vars.insert("assets_dir", assets.display().to_string());
+        vars.insert(
+            "game_assets",
+            assets.join("virtual/legacy").display().to_string(),
+        );
+        vars.insert("assets_index_name", asset_index.clone());
+        vars.insert("auth_uuid", uuid);
+        vars.insert("auth_access_token", access_token);
+        vars.insert("auth_session", "0".to_owned());
+        vars.insert("clientid", client_id);
+        vars.insert("auth_xuid", xuid);
+        vars.insert("user_type", user_type.to_owned());
+        vars.insert("user_properties", "{}".to_owned());
+        vars.insert(
+            "version_type",
+            base.version_type
+                .clone()
+                .unwrap_or_else(|| "release".to_owned()),
+        );
+        vars.insert("natives_directory", natives.display().to_string());
+        vars.insert("launcher_name", "nebula".to_owned());
+        vars.insert("launcher_version", env!("CARGO_PKG_VERSION").to_owned());
+        vars.insert("classpath", classpath.to_string_lossy().into_owned());
+        vars.insert(
+            "library_directory",
+            install.join("libraries").display().to_string(),
+        );
+        vars.insert(
+            "classpath_separator",
+            crate::paths::classpath_separator().to_string(),
+        );
+        if let (Some(w), Some(h)) = (self.window_width, self.window_height) {
+            vars.insert("resolution_width", w.to_string());
+            vars.insert("resolution_height", h.to_string());
+        }
+        if let Some(QuickPlay::World(world)) = quick_play {
+            vars.insert("quickPlaySingleplayer", world.to_owned());
+        }
+        if let Some(QuickPlay::Server(server)) = quick_play {
+            vars.insert("quickPlayMultiplayer", server.to_owned());
+        }
+
+        // Extra user-supplied JVM args (before Mojang/loader JVM args).
+        for arg in split_shell_args(&self.jvm_args) {
+            command.arg(arg);
+        }
+
+        // JVM arguments: if neither base nor loader supplies `arguments.jvm`, add standard defaults.
+        let mut has_jvm_args = false;
+        let mut added_cp = false;
+        for arg_list in [
+            base.arguments.as_ref().map(|a| &a.jvm),
+            loader_profile
+                .as_ref()
+                .and_then(|l| l.arguments.as_ref())
+                .map(|a| &a.jvm),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !arg_list.is_empty() {
+                has_jvm_args = true;
+            }
+            for item in arg_list {
+                for expanded in item.expand(&features, &vars) {
+                    if expanded == "-cp" || expanded == "-classpath" {
+                        added_cp = true;
+                    }
+                    command.arg(expanded);
+                }
+            }
+        }
+        if !has_jvm_args {
+            #[cfg(target_os = "macos")]
+            command.arg("-XstartOnFirstThread");
+            command
+                .arg(system_property("java.library.path", &natives))
+                .arg(system_property(
+                    "org.lwjgl.system.SharedLibraryExtractPath",
+                    &natives,
+                ))
+                .arg("-Dminecraft.launcher.brand=nebula")
+                .arg(concat!(
+                    "-Dminecraft.launcher.version=",
+                    env!("CARGO_PKG_VERSION")
+                ));
+        }
+        if !added_cp {
+            command.arg("-cp").arg(&classpath);
+        }
+
+        command.arg(main_class);
+
+        // Game arguments: modern `arguments.game` OR legacy `minecraftArguments`.
+        let mut has_game_args = false;
+        for arg_list in [
+            base.arguments.as_ref().map(|a| &a.game),
+            loader_profile
+                .as_ref()
+                .and_then(|l| l.arguments.as_ref())
+                .map(|a| &a.game),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !arg_list.is_empty() {
+                has_game_args = true;
+                for item in arg_list {
+                    for expanded in item.expand(&features, &vars) {
+                        command.arg(expanded);
+                    }
+                }
+            }
+        }
+        if !has_game_args {
+            let legacy_str = loader_profile
+                .as_ref()
+                .and_then(|l| l.minecraft_arguments.as_deref())
+                .or(base.minecraft_arguments.as_deref());
+            if let Some(legacy) = legacy_str {
+                for token in legacy.split_whitespace() {
+                    command.arg(substitute_vars(token, &vars));
+                }
             } else {
-                VANILLA_MAIN
-            })
-            .args(["--username", username, "--version", version, "--gameDir"])
-            .arg(&game)
-            .arg("--assetsDir")
-            .arg(&assets)
-            .args([
-                "--assetIndex",
-                &asset_index,
-                "--uuid",
-                &uuid,
-                "--accessToken",
-                &access_token,
-                "--clientId",
-                &client_id,
-                "--xuid",
-                &xuid,
-                "--userType",
-                user_type,
-                "--versionType",
-                "release",
-            ]);
+                command
+                    .args(["--username", username, "--version", version, "--gameDir"])
+                    .arg(&game)
+                    .arg("--assetsDir")
+                    .arg(&assets)
+                    .args([
+                        "--assetIndex",
+                        &asset_index,
+                        "--uuid",
+                        &vars["auth_uuid"],
+                        "--accessToken",
+                        &vars["auth_access_token"],
+                        "--clientId",
+                        &vars["clientid"],
+                        "--xuid",
+                        &vars["auth_xuid"],
+                        "--userType",
+                        user_type,
+                        "--versionType",
+                        &vars["version_type"],
+                    ]);
+            }
+        }
+
+        // Ensure custom resolution / QuickPlay work even on versions whose manifest omits them.
+        if custom_res
+            && !has_game_args
+            && let (Some(w), Some(h)) = (self.window_width, self.window_height)
+        {
+            command.args(["--width", &w.to_string(), "--height", &h.to_string()]);
+        }
         match quick_play {
             Some(QuickPlay::Server(server)) => {
-                command.args(["--quickPlayMultiplayer", server]);
+                if !supports_quick_play(&base_id) {
+                    let (host, port) = server.rsplit_once(':').unwrap_or((server, "25565"));
+                    command.args(["--server", host, "--port", port]);
+                } else if !has_game_args {
+                    command.args(["--quickPlayMultiplayer", server]);
+                }
             }
-            Some(QuickPlay::World(world)) => {
+            Some(QuickPlay::World(world)) if supports_quick_play(&base_id) && !has_game_args => {
                 command.args(["--quickPlaySingleplayer", world]);
             }
-            None => {}
+            Some(QuickPlay::World(_)) | None => {}
         }
         Ok(command)
     }
@@ -355,9 +598,137 @@ pub struct Version {
     pub inherits_from: Option<String>,
     pub asset_index: Option<AssetIndex>,
     pub logging: Option<Logging>,
+    #[serde(default)]
     pub libraries: Vec<Library>,
     pub downloads: Option<VersionDownloads>,
     pub java_version: Option<JavaVersion>,
+    pub arguments: Option<VersionArguments>,
+    pub minecraft_arguments: Option<String>,
+    #[serde(rename = "type")]
+    pub version_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct VersionArguments {
+    #[serde(default)]
+    pub game: Vec<ArgumentItem>,
+    #[serde(default)]
+    pub jvm: Vec<ArgumentItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ArgumentItem {
+    Plain(String),
+    Conditional {
+        #[serde(default)]
+        rules: Vec<Rule>,
+        value: StringOrVec,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum StringOrVec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl ArgumentItem {
+    fn expand(&self, features: &HashMap<&str, bool>, vars: &HashMap<&str, String>) -> Vec<String> {
+        match self {
+            Self::Plain(s) => vec![substitute_vars(s, vars)],
+            Self::Conditional { rules, value } => {
+                let allowed = rules_allow(rules, features);
+                if !allowed {
+                    return Vec::new();
+                }
+                match value {
+                    StringOrVec::One(s) => vec![substitute_vars(s, vars)],
+                    StringOrVec::Many(list) => {
+                        list.iter().map(|s| substitute_vars(s, vars)).collect()
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn substitute_vars(input: &str, vars: &HashMap<&str, String>) -> String {
+    let mut out = input.to_owned();
+    for (k, v) in vars {
+        let needle = format!("${{{k}}}");
+        if out.contains(&needle) {
+            out = out.replace(&needle, v);
+        }
+    }
+    out
+}
+
+fn split_shell_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+fn supports_quick_play(mc_version: &str) -> bool {
+    let parts: Vec<u32> = mc_version
+        .split('.')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    match parts.as_slice() {
+        [1, minor, ..] => *minor >= 20,
+        [major, ..] => *major >= 2,
+        _ => true,
+    }
+}
+
+fn extract_native_jar(jar: &Path, natives_dir: &Path, excludes: &[String]) -> Result<()> {
+    let file = fs::File::open(jar)?;
+    let mut archive = ZipArchive::new(file)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name()?.into_owned();
+        if excludes.iter().any(|ex| name.starts_with(ex.as_str())) || name.starts_with("META-INF/")
+        {
+            continue;
+        }
+        let rel = Path::new(&name);
+        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        let dest = natives_dir.join(rel);
+        if dest.is_file() && dest.metadata().is_ok_and(|m| m.len() == entry.size()) {
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(dest.parent().context("no parent")?)?;
+        std::io::copy(&mut entry.by_ref().take(64 * 1024 * 1024), &mut temp)?;
+        temp.persist(&dest)?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -372,7 +743,7 @@ pub struct JavaVersion {
     pub major: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AssetIndex {
     pub id: String,
     #[serde(flatten)]
@@ -391,20 +762,68 @@ pub struct ClientLogging {
 
 #[derive(Deserialize)]
 pub struct Library {
-    name: String,
+    pub name: String,
     pub downloads: Option<Downloads>,
     pub url: Option<String>,
+    pub natives: Option<HashMap<String, String>>,
+    pub extract: Option<ExtractRules>,
     rules: Option<Vec<Rule>>,
+}
+
+#[derive(Deserialize)]
+pub struct ExtractRules {
+    #[serde(default)]
+    pub exclude: Vec<String>,
 }
 
 impl Library {
     fn key(&self) -> Result<(&str, &str, &str)> {
-        let coordinates: Vec<_> = self.name.split(':').collect();
+        let (base, _) = self.name.split_once('@').unwrap_or((&self.name, "jar"));
+        let coordinates: Vec<_> = base.split(':').collect();
         match coordinates.as_slice() {
             [group, name, _] => Ok((group, name, "")),
             [group, name, _, classifier] => Ok((group, name, classifier)),
             _ => anyhow::bail!("Invalid Minecraft library {}.", self.name),
         }
+    }
+
+    pub fn native_classifier(&self) -> Option<String> {
+        let os_key = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "osx"
+        } else {
+            "linux"
+        };
+        let raw = self.natives.as_ref()?.get(os_key)?;
+        let arch_bits = if cfg!(target_pointer_width = "64") {
+            "64"
+        } else {
+            "32"
+        };
+        Some(raw.replace("${arch}", arch_bits))
+    }
+
+    pub fn native_artifact(&self) -> Option<&Artifact> {
+        let classifier = self.native_classifier()?;
+        self.downloads
+            .as_ref()?
+            .classifiers
+            .as_ref()?
+            .get(&classifier)
+    }
+
+    pub fn native_path(&self, install: &Path) -> Result<Option<PathBuf>> {
+        let Some(artifact) = self.native_artifact() else {
+            return Ok(None);
+        };
+        let path = PathBuf::from(&artifact.path);
+        ensure!(
+            path.components()
+                .all(|part| matches!(part, Component::Normal(_))),
+            "Invalid Minecraft native library path."
+        );
+        Ok(Some(install.join("libraries").join(path)))
     }
 
     pub fn path(&self, install: &Path) -> Result<PathBuf> {
@@ -415,12 +834,9 @@ impl Library {
         {
             PathBuf::from(&artifact.path)
         } else {
+            let (base, ext) = self.name.split_once('@').unwrap_or((&self.name, "jar"));
             let (group, name, classifier) = self.key()?;
-            let version = self
-                .name
-                .split(':')
-                .nth(2)
-                .context("Library has no version.")?;
+            let version = base.split(':').nth(2).context("Library has no version.")?;
             let suffix = if classifier.is_empty() {
                 String::new()
             } else {
@@ -429,7 +845,7 @@ impl Library {
             PathBuf::from(group.replace('.', "/"))
                 .join(name)
                 .join(version)
-                .join(format!("{name}-{version}{suffix}.jar"))
+                .join(format!("{name}-{version}{suffix}.{ext}"))
         };
         ensure!(
             path.components()
@@ -440,48 +856,64 @@ impl Library {
     }
 
     pub fn applies(&self) -> bool {
-        self.rules.as_ref().is_none_or(|rules| {
-            rules
-                .iter()
-                .rev()
-                .find(|rule| rule.applies())
-                .is_some_and(|rule| rule.action == "allow")
-        })
+        let empty = HashMap::new();
+        self.rules
+            .as_ref()
+            .is_none_or(|rules| rules_allow(rules, &empty))
     }
+}
+
+fn rules_allow(rules: &[Rule], features: &HashMap<&str, bool>) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let mut allowed = false;
+    for rule in rules {
+        if rule.applies_with(features) {
+            allowed = rule.action == "allow";
+        }
+    }
+    allowed
 }
 
 #[derive(Deserialize)]
 pub struct Downloads {
     pub artifact: Option<Artifact>,
+    pub classifiers: Option<HashMap<String, Artifact>>,
 }
 
 #[derive(Deserialize)]
 pub struct Artifact {
-    path: String,
+    pub path: String,
     #[serde(flatten)]
     pub source: Option<crate::setup::RemoteFile>,
 }
 
 #[derive(Deserialize)]
-struct Rule {
+pub struct Rule {
     action: String,
     os: Option<RuleOs>,
+    features: Option<HashMap<String, bool>>,
 }
 
 impl Rule {
-    fn applies(&self) -> bool {
+    fn applies_with(&self, active_features: &HashMap<&str, bool>) -> bool {
         let platform = if cfg!(target_os = "macos") {
             "osx"
         } else {
             env::consts::OS
         };
-        self.os.as_ref().is_none_or(|os| {
+        let os_ok = self.os.as_ref().is_none_or(|os| {
             os.name.as_deref().is_none_or(|name| name == platform)
-                && os
-                    .arch
-                    .as_deref()
-                    .is_none_or(|arch| arch == env::consts::ARCH)
-        })
+                && os.arch.as_deref().is_none_or(|arch| {
+                    arch == env::consts::ARCH || (arch == "x86" && cfg!(target_arch = "x86"))
+                })
+        });
+        let features_ok = self.features.as_ref().is_none_or(|req| {
+            req.iter()
+                .all(|(k, v)| active_features.get(k.as_str()).copied().unwrap_or(false) == *v)
+        });
+        os_ok && features_ok
     }
 }
 
@@ -503,14 +935,27 @@ enum Auth {
 
 /// Default RAM (MiB) based on total system memory: ~1/4, clamped 1..8 GiB.
 pub fn default_ram_mb() -> u32 {
-    total_ram_mb().map_or(2048, |total| (total / 4).clamp(1024, 8192))
+    // 1/4 of system RAM, never below the 2 GB `RAM_MIN_MB` floor, capped at 8 GB.
+    total_ram_mb().map_or(RAM_MIN_MB, |total| (total / 4).clamp(RAM_MIN_MB, 8192))
 }
 
 /// Total system RAM in MiB (cross-platform via `sysinfo`).
 pub fn total_ram_mb() -> Option<u32> {
-    let mut system = sysinfo::System::new().ok()?;
-    system.refresh_memory();
-    Some((system.total_memory() / (1024 * 1024)) as u32)
+    // All RAM controls share one sample for a short interval, including across frames.
+    static TOTAL_RAM: Mutex<Option<(Instant, Option<u32>)>> = Mutex::new(None);
+    let mut cached = TOTAL_RAM.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((measured_at, ram_mb)) = *cached
+        && measured_at.elapsed() < Duration::from_secs(30)
+    {
+        return ram_mb;
+    }
+
+    let ram_mb = sysinfo::System::new().ok().map(|mut system| {
+        system.refresh_memory();
+        (system.total_memory() / (1024 * 1024)) as u32
+    });
+    *cached = Some((Instant::now(), ram_mb));
+    ram_mb
 }
 
 /// RAM slider minimum, in MiB. 2 GiB.
@@ -617,5 +1062,21 @@ mod launch_tests {
     #[test]
     fn exe_name_is_os_specific() {
         assert!(!crate::paths::exe_name("java").is_empty());
+    }
+
+    #[test]
+    fn splits_quoted_jvm_args() {
+        assert_eq!(
+            split_shell_args(r#"-XX:+UseG1GC "-Dfoo=bar baz" -Xms1G"#),
+            vec!["-XX:+UseG1GC", "-Dfoo=bar baz", "-Xms1G"]
+        );
+    }
+
+    #[test]
+    fn quick_play_supported_on_modern_versions_only() {
+        assert!(supports_quick_play("1.21.1"));
+        assert!(supports_quick_play("1.20.4"));
+        assert!(!supports_quick_play("1.19.4"));
+        assert!(!supports_quick_play("1.12.2"));
     }
 }

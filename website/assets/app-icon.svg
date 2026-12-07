@@ -1,7 +1,51 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <!-- Nebula Launcher custom icon. NOT Mojang/Microsoft art. -->
-  <rect width="256" height="256" rx="48" fill="#0D0A17"/>
-  <circle cx="128" cy="128" r="92" fill="none" stroke="#8B6CF0" stroke-width="20"/>
-  <circle cx="128" cy="128" r="44" fill="#150F22"/>
-  <circle cx="128" cy="128" r="14" fill="#FFFFFF"/>
+  <!-- Nebula Launcher custom cosmic emblem. NOT Mojang/Microsoft art. -->
+  <defs>
+    <radialGradient id="bg-glow" cx="35%" cy="25%" r="75%">
+      <stop offset="0%" stop-color="#221642"/>
+      <stop offset="55%" stop-color="#110B21"/>
+      <stop offset="100%" stop-color="#080511"/>
+    </radialGradient>
+    <radialGradient id="corona" cx="50%" cy="50%" r="50%">
+      <stop offset="45%" stop-color="#8B6CF0" stop-opacity="0.55"/>
+      <stop offset="72%" stop-color="#6D4AE0" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#6D4AE0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ring-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F2E8FF"/>
+      <stop offset="42%" stop-color="#C6A4FF"/>
+      <stop offset="100%" stop-color="#6D4AE0"/>
+    </linearGradient>
+    <linearGradient id="halo-grad" x1="20%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#E8D8FF"/>
+      <stop offset="55%" stop-color="#9B79F7"/>
+      <stop offset="100%" stop-color="#5B38CC"/>
+    </linearGradient>
+    <clipPath id="front-half">
+      <rect x="0" y="128" width="256" height="128"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rounded tile -->
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bg-glow)" stroke="#C6A4FF" stroke-opacity="0.24" stroke-width="4"/>
+
+  <!-- Soft cosmic corona -->
+  <circle cx="128" cy="128" r="96" fill="url(#corona)"/>
+
+  <!-- Back arc of tilted accretion ring -->
+  <g transform="rotate(-26 128 128)">
+    <ellipse cx="128" cy="128" rx="94" ry="30" fill="none" stroke="url(#ring-grad)" stroke-width="14" stroke-opacity="0.55"/>
+  </g>
+
+  <!-- Event horizon sphere + luminous rim -->
+  <circle cx="128" cy="128" r="50" fill="#080511" stroke="url(#halo-grad)" stroke-width="8"/>
+  <circle cx="128" cy="128" r="44" fill="#0B0716"/>
+
+  <!-- Front arc of tilted accretion ring passing over the core -->
+  <g transform="rotate(-26 128 128)">
+    <ellipse cx="128" cy="128" rx="94" ry="30" fill="none" stroke="url(#ring-grad)" stroke-width="15" stroke-linecap="round" clip-path="url(#front-half)"/>
+  </g>
+
+  <!-- Crisp 4-point star accent -->
+  <path d="M188 52 L192 64 L204 68 L192 72 L188 84 L184 72 L172 68 L184 64 Z" fill="#F4ECFF"/>
 </svg>

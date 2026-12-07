@@ -10,27 +10,33 @@ use eframe::egui::{
 };
 
 use crate::{
-    ACCENT, BORDER, ERROR, MUTED, Nebula, PANEL, Page, TEXT, background, friends,
-    launcher::LaunchMode, primary_button, setup, theme, truncate_id,
+    Nebula, Page, background, friends, launcher::LaunchMode, library::LibraryAction,
+    primary_button, setup, theme, truncate_id, world_page::QuickAction,
 };
 
 impl Nebula {
     pub(super) fn navigation(&mut self, ui: &mut Ui) {
-        // small ring logo + "Nebula" (22px)
+        let p = theme::palette(ui.ctx());
+        // small ring logo + "Nebula" (22px bold)
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
-            theme::mark(ui.painter(), rect);
-            ui.label(RichText::new("Nebula").size(22.0).strong());
+            theme::mark_with_palette(ui.painter(), rect, p);
+            ui.label(theme::heading("Nebula", 21.0).color(p.text));
         });
-        ui.add_space(22.0);
+        ui.add_space(20.0);
 
-        for (page, icon) in [
+        let nav_items = [
             (Page::Play, theme::Icon::Play),
             (Page::Mods, theme::Icon::Mods),
             (Page::Worlds, theme::Icon::Worlds),
             (Page::Friends, theme::Icon::Friends),
+            (Page::Console, theme::Icon::Console),
             (Page::Settings, theme::Icon::Settings),
-        ] {
+        ];
+
+        let mut active_center_y: Option<f32> = None;
+        let mut active_left: f32 = ui.min_rect().left();
+        for (page, icon) in nav_items {
             let selected = self.page == page;
             let width = ui.available_width();
             let button = Button::new(RichText::new(page.label()).color(Color32::TRANSPARENT))
@@ -39,34 +45,53 @@ impl Nebula {
             let response = ui.add_sized([width, 38.0], button);
             let rect = response.rect;
             let painter = ui.painter();
-            // active: filled pill #1E1633 + small purple marker on left
+            let hover_t = ui.ctx().animate_bool_with_time(
+                ui.make_persistent_id(("nav_hover", page.label())),
+                response.hovered() || response.has_focus(),
+                ui.style().animation_time,
+            );
             if selected {
-                painter.rect_filled(rect, 9, theme::GLASS_ELEVATED);
-                let rail = egui::Rect::from_center_size(
-                    egui::pos2(rect.left() + 3.0, rect.center().y),
-                    egui::vec2(3.0, 16.0),
-                );
-                painter.rect_filled(rail, 2, theme::ACCENT_ICON);
-            } else if response.hovered() || response.has_focus() {
-                painter.rect_filled(rect, 9, Color32::from_rgba_premultiplied(30, 22, 51, 120));
+                painter.rect_filled(rect, 10, p.elevated);
+                active_center_y = Some(rect.center().y);
+                active_left = rect.left();
+            } else if hover_t > 0.01 {
+                painter.rect_filled(rect, 10, p.elevated.gamma_multiply(0.55 * hover_t));
             }
-            let color = if selected { theme::ACCENT_ICON } else { MUTED };
+            let color = if selected { p.accent_icon } else { p.muted };
             theme::icon(
                 painter,
                 egui::pos2(rect.left() + 18.0, rect.center().y),
                 icon,
                 color,
             );
+            let font_id = if selected {
+                egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into()))
+            } else {
+                egui::FontId::proportional(14.0)
+            };
             painter.text(
-                egui::pos2(rect.left() + 35.0, rect.center().y),
+                egui::pos2(rect.left() + 36.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 page.label(),
-                egui::FontId::proportional(14.0),
-                if selected { TEXT } else { MUTED },
+                font_id,
+                if selected { p.text } else { p.muted },
             );
             if response.clicked() {
                 self.navigate(page);
             }
+        }
+        // Smoothly sliding indicator rail along the active navigation item
+        if let Some(target_y) = active_center_y {
+            let anim_y = ui.ctx().animate_value_with_time(
+                egui::Id::new("nebula_nav_rail_y"),
+                target_y,
+                ui.style().animation_time.max(0.001),
+            );
+            let rail = egui::Rect::from_center_size(
+                egui::pos2(active_left + 3.0, anim_y),
+                egui::vec2(3.5, 18.0),
+            );
+            ui.painter().rect_filled(rail, 2, p.accent_icon);
         }
 
         let username = self.profile.offline.username.trim();
@@ -81,56 +106,70 @@ impl Nebula {
         };
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             let width = ui.available_width();
-            // In bottom_up, items added first sit higher. Profile card added last → bottom.
             let response = ui.add_sized(
                 [width, 58.0],
                 Button::new(
                     RichText::new(format!("{title}\n{detail}")).color(Color32::TRANSPARENT),
                 )
-                .fill(PANEL)
-                .stroke(Stroke::new(1.0_f32, BORDER))
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0_f32, p.border))
                 .corner_radius(10),
             );
             let rect = response.rect;
             let center = egui::pos2(rect.left() + 23.0, rect.center().y);
+            let avatar_rect = egui::Rect::from_center_size(center, vec2(28.0, 28.0));
             let profile_painter = ui.painter().with_clip_rect(rect.shrink(7.0));
-            profile_painter.circle_filled(center, 14.0, theme::GLASS_ELEVATED);
-            profile_painter.text(
-                center,
-                egui::Align2::CENTER_CENTER,
-                title
-                    .chars()
-                    .next()
-                    .unwrap_or('N')
-                    .to_uppercase()
-                    .to_string(),
-                egui::FontId::proportional(14.0),
-                theme::ACCENT_ICON,
-            );
+            if let Some(head) = &self.skin_preview.head {
+                profile_painter.add(
+                    RectShape::filled(avatar_rect, 6, Color32::WHITE).with_texture(
+                        head.id(),
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    ),
+                );
+                profile_painter.rect_stroke(
+                    avatar_rect,
+                    6,
+                    Stroke::new(1.0_f32, p.border_glow),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                profile_painter.circle_filled(center, 14.0, p.elevated);
+                profile_painter.text(
+                    center,
+                    egui::Align2::CENTER_CENTER,
+                    title
+                        .chars()
+                        .next()
+                        .unwrap_or('N')
+                        .to_uppercase()
+                        .to_string(),
+                    egui::FontId::proportional(14.0),
+                    p.accent_icon,
+                );
+            }
             profile_painter.text(
                 egui::pos2(rect.left() + 45.0, rect.center().y - 8.0),
                 egui::Align2::LEFT_CENTER,
                 &title,
-                egui::FontId::proportional(13.0),
-                TEXT,
+                egui::FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
+                p.text,
             );
             profile_painter.text(
                 egui::pos2(rect.left() + 45.0, rect.center().y + 10.0),
                 egui::Align2::LEFT_CENTER,
                 detail,
                 egui::FontId::proportional(11.0),
-                MUTED,
+                p.muted,
             );
             if response.clicked() {
                 self.navigate(Page::Settings);
             }
-            // "Copy friend ID" button sits above the profile card.
             ui.add_space(6.0);
             if let Some(identity) = &self.identity {
                 let id = identity.id_string();
-                let button = Button::new(RichText::new("Copy friend ID").color(TEXT))
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER))
+                let button = Button::new(RichText::new("Copy friend ID").color(p.text))
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(8);
                 if ui
                     .add_sized([width, 30.0], button)
@@ -145,9 +184,9 @@ impl Nebula {
     }
 
     pub(super) fn header(&mut self, ui: &mut Ui) {
-        // Page title left (22px); search field right (220px, dark glass, thin border).
+        let p = theme::palette(ui.ctx());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(self.page.label()).size(22.0).strong());
+            ui.label(theme::heading(self.page.label(), 22.0).color(p.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let width = 220.0;
                 ui.allocate_ui_with_layout(
@@ -155,8 +194,8 @@ impl Nebula {
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         egui::Frame::new()
-                            .fill(theme::GLASS)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0_f32, p.border))
                             .corner_radius(8)
                             .inner_margin(Margin::symmetric(9, 3))
                             .show(ui, |ui| {
@@ -169,7 +208,7 @@ impl Nebula {
                                         ui.painter(),
                                         rect.center(),
                                         theme::Icon::Search,
-                                        MUTED,
+                                        p.muted,
                                     );
                                     ui.add(
                                         TextEdit::singleline(&mut self.world_search)
@@ -182,28 +221,65 @@ impl Nebula {
                             });
                     },
                 );
+                // Quick theme preset toggle pill in header
+                let theme_badge = match self.profile.theme_preset {
+                    theme::ThemePreset::Midnight => "Midnight",
+                    theme::ThemePreset::Oled => "OLED",
+                    theme::ThemePreset::Light => "Light",
+                };
+                let theme_btn = Button::new(RichText::new(theme_badge).small().color(p.muted))
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(8)
+                    .min_size(vec2(68.0, 32.0));
+                if ui
+                    .add(theme_btn)
+                    .on_hover_text("Cycle theme (Midnight / OLED / Light)")
+                    .clicked()
+                {
+                    self.profile.theme_preset = match self.profile.theme_preset {
+                        theme::ThemePreset::Midnight => theme::ThemePreset::Oled,
+                        theme::ThemePreset::Oled => theme::ThemePreset::Light,
+                        theme::ThemePreset::Light => theme::ThemePreset::Midnight,
+                    };
+                }
             });
         });
     }
 
     pub(super) fn status_bar(&self, ui: &mut Ui) {
+        let p = theme::palette(ui.ctx());
         ui.horizontal(|ui| {
-            let progress = self.setup.progress().or_else(|| self.mods.progress());
+            let progress = self
+                .setup
+                .progress()
+                .or_else(|| self.instances.progress())
+                .or_else(|| self.mods.progress());
             let (status, color) = if let Some(progress) = progress {
-                (progress.label, ACCENT)
+                (progress.label, p.accent_icon)
             } else if let Some((message, error)) = &self.message {
-                (message.as_str(), if *error { ERROR } else { TEXT })
+                (message.as_str(), if *error { p.error } else { p.text })
             } else if self.child.is_some() {
-                ("Minecraft is running", theme::ONLINE)
+                ("Minecraft is running", p.online)
             } else if self.worlds.is_sharing() {
-                ("Private world is open", theme::ONLINE)
+                ("Private world is open", p.online)
             } else {
-                ("Launcher ready", MUTED)
+                ("Launcher ready", p.muted)
             };
             let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.0, color);
+            let pulse =
+                if (progress.is_some() || self.child.is_some()) && !self.profile.reduce_motion {
+                    let t = ui.ctx().input(|i| i.time) as f32;
+                    ui.ctx().request_repaint_after(Duration::from_millis(90));
+                    0.55 + 0.45 * (t * 4.0).sin()
+                } else {
+                    1.0
+                };
+            ui.painter()
+                .circle_filled(dot.center(), 3.2, color.gamma_multiply(pulse));
             let progress = progress.filter(|progress| progress.total > 0);
-            let version_width = 126.0;
+            let version_text = format!("Minecraft {}", self.active_mc_version_label());
+            let version_width = 160.0;
             let remaining = (ui.available_width() - version_width).max(88.0);
             let progress_width = if progress.is_some() && remaining > 260.0 {
                 (remaining * 0.38).min(230.0)
@@ -233,15 +309,20 @@ impl Nebula {
             if let Some(progress) = progress
                 && progress_width > 0.0
             {
+                let fraction = if progress.total == 0 {
+                    0.0
+                } else {
+                    (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0)
+                };
                 ui.add(
-                    egui::ProgressBar::new(progress.done as f32 / progress.total as f32)
+                    egui::ProgressBar::new(fraction)
                         .desired_width(progress_width)
                         .desired_height(6.0),
                 )
                 .on_hover_text(format!("{} of {} files", progress.done, progress.total));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Minecraft Java 1.21.1").small().color(MUTED));
+                ui.label(RichText::new(version_text).small().color(p.muted));
             });
         });
     }
@@ -250,15 +331,12 @@ impl Nebula {
         let width = ui.available_width();
         let gap = 24.0;
         if width >= 728.0 {
-            // two columns: left ~70%, right ~30%, 24px gap
-            let main = (width - gap) * 0.70;
-            let rail = (width - gap) * 0.30;
+            let rail_width = ((width - gap) * 0.30).clamp(280.0, 420.0);
             let area = ui.available_rect_before_wrap();
+            let rail_left = area.right() - rail_width;
             let left =
-                egui::Rect::from_min_max(area.min, egui::pos2(area.left() + main, area.bottom()));
-            let right =
-                egui::Rect::from_min_max(egui::pos2(left.right() + gap, area.top()), area.max);
-            let _ = rail;
+                egui::Rect::from_min_max(area.min, egui::pos2(rail_left - gap, area.bottom()));
+            let right = egui::Rect::from_min_max(egui::pos2(rail_left, area.top()), area.max);
             let mut main_ui = dashboard_column(ui, "dashboard_main", left);
             self.play_main(&mut main_ui);
             let mut rail_ui = dashboard_column(ui, "dashboard_rail", right);
@@ -273,119 +351,268 @@ impl Nebula {
             ui.add_space(gap);
             self.multiplayer_panel(ui);
         }
+        let can_change = self.can_change_content();
+        if self.page == Page::Play {
+            let packs = self.mods.packs().to_vec();
+            let artwork = self.artwork.as_ref();
+            let play_enabled = !self.mods.is_busy() && !self.instances.is_busy();
+            let action = self.library.show(
+                ui,
+                &mut self.profile,
+                &packs,
+                &mut self.instances,
+                &self.world_search,
+                artwork,
+                play_enabled,
+            );
+            match action {
+                Some(LibraryAction::PlayMain) => {
+                    self.profile.active_instance = None;
+                    self.profile.active_pack = None;
+                    if self.can_launch() {
+                        self.launch(None);
+                    }
+                }
+                Some(LibraryAction::PlayPack(id)) => {
+                    self.profile.active_instance = None;
+                    self.profile.active_pack = Some(id);
+                    if self.can_launch() {
+                        self.launch(None);
+                    }
+                }
+                Some(LibraryAction::PlayInstance(id)) => {
+                    self.profile.active_pack = None;
+                    self.profile.active_instance = Some(id);
+                    if self.can_launch() {
+                        self.launch(None);
+                    }
+                }
+                Some(LibraryAction::InstallInstance(id)) => {
+                    self.profile.active_pack = None;
+                    self.profile.active_instance = Some(id.clone());
+                    self.instances.start_install(&self.runtime, &id);
+                }
+                Some(LibraryAction::EditInstance(id)) => {
+                    self.instances.open_edit(&id);
+                }
+                Some(LibraryAction::CreateInstance) => {
+                    self.instances.open_create(&self.runtime);
+                }
+                None => {}
+            }
+            if self.mods.show_featured(ui, &self.runtime, can_change) {
+                self.navigate(Page::Mods);
+            }
+        }
+        if self.profile.mode == LaunchMode::Offline {
+            ui.add_space(14.0);
+            self.play_recent_worlds(ui);
+        }
     }
 
     fn play_main(&mut self, ui: &mut Ui) {
         self.play_banner(ui);
 
-        if self.profile.mode == LaunchMode::Offline {
-            if self.setup.progress().is_none() && self.active_pack().is_none() {
-                ui.add_space(8.0);
-                // collapsed "Installation options" card with a small arrow
-                theme::glass_card(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    egui::CollapsingHeader::new(RichText::new("Installation options").strong())
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            let enabled = self.child.is_none()
-                                && !self.worlds.is_busy()
-                                && !self.worlds.is_sharing()
-                                && !self.mods.is_busy();
-                            if let Some(event) = self.setup.show_options(
-                                ui,
-                                &self.profile.offline,
-                                &self.runtime,
-                                enabled,
-                            ) {
-                                self.setup_event(event);
-                            }
-                        });
-                });
-            }
+        if self.profile.mode == LaunchMode::Offline
+            && self.setup.progress().is_none()
+            && !self.instances.is_busy()
+            && self.active_pack().is_none()
+            && self.active_instance().is_none()
+        {
+            ui.add_space(8.0);
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::CollapsingHeader::new(theme::semibold("Installation options"))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let enabled = self.child.is_none()
+                            && !self.worlds.is_busy()
+                            && !self.worlds.is_sharing()
+                            && !self.mods.is_busy();
+                        if let Some(event) = self.setup.show_options(
+                            ui,
+                            &self.profile.offline,
+                            &self.runtime,
+                            enabled,
+                        ) {
+                            self.setup_event(event);
+                        }
+                    });
+            });
+        }
+    }
 
-            ui.add_space(15.0);
-            let world_directory = self.active_pack().map(crate::content::Pack::game_dir);
-            self.world_shelf.refresh(
-                ui.ctx(),
-                world_directory
-                    .as_deref()
-                    .or_else(|| self.profile.offline.game_dir()),
-            );
-            ui.ctx().request_repaint_after(Duration::from_secs(3));
-            if let Some(world) = self
-                .world_shelf
-                .show(ui, &self.world_search, self.can_launch())
-            {
-                self.launch_world(&world);
-            }
+    fn play_recent_worlds(&mut self, ui: &mut Ui) {
+        let world_directory = self.active_game_dir();
+        self.world_shelf
+            .refresh(ui.ctx(), world_directory.as_deref());
+        ui.ctx().request_repaint_after(Duration::from_secs(3));
+        if let Some(world) = self
+            .world_shelf
+            .show(ui, &self.world_search, self.can_launch())
+        {
+            self.launch_world(&world);
         }
     }
 
     fn play_banner(&mut self, ui: &mut Ui) {
+        let p = theme::palette(ui.ctx());
         let mut artwork = None;
-        let response = theme::glass()
-            .fill(theme::GLASS)
+        let response = theme::glass_for(ui.ctx())
             .inner_margin(Margin::symmetric(24, 22))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.set_min_height(230.0);
                 artwork = Some(ui.painter().add(egui::Shape::Noop));
                 let width = ui.available_width();
-                let details_width = (width * 0.63).max(238.0).min(width);
+                let details_width = (width * 0.65).max(248.0).min(width);
                 ui.allocate_ui_with_layout(
                     Vec2::new(details_width, 0.0),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(details_width);
-                        let pack = self
-                            .active_pack()
-                            .map(|pack| (pack.name.clone(), pack.loader.is_some()));
-                        ui.label(
-                            RichText::new(
-                                pack.as_ref()
-                                    .map_or("Minecraft: Java Edition", |(name, _)| name),
-                            )
-                            .size(36.0)
-                            .strong()
-                            .color(TEXT),
-                        );
-                        let detail = match self.profile.mode {
-                            LaunchMode::Offline if pack.is_some() => {
-                                let fabric = pack.as_ref().is_some_and(|(_, fabric)| *fabric);
-                                format!(
-                                    "Minecraft 1.21.1  ·  {} modpack",
-                                    if fabric { "Fabric" } else { "Vanilla" }
-                                )
-                            }
-                            LaunchMode::Offline => {
-                                let flavor = self.profile.offline.managed_edition.map_or_else(
-                                    || {
-                                        if self.profile.offline.version.starts_with("fabric") {
-                                            "Fabric"
-                                        } else {
-                                            "Vanilla"
-                                        }
-                                    },
-                                    |edition| match edition {
-                                        setup::Edition::Vanilla => "Vanilla",
-                                        setup::Edition::Fabric => "Fabric",
-                                    },
-                                );
-                                format!("1.21.1  ·  {flavor}")
-                            }
-                            LaunchMode::Prism if self.profile.is_configured() => {
-                                format!("Prism  ·  {}", self.profile.instance.trim())
-                            }
-                            LaunchMode::Prism => "Prism Launcher".to_owned(),
-                            LaunchMode::Microsoft => "Minecraft 1.21.1  ·  Microsoft".to_owned(),
+                        let inst = self.active_instance().cloned();
+                        let pack = if inst.is_none() {
+                            self.active_pack()
+                                .map(|pack| (pack.name.clone(), pack.loader.is_some()))
+                        } else {
+                            None
                         };
-                        ui.label(RichText::new(detail).color(MUTED));
+                        let title = if let Some(inst) = &inst {
+                            inst.name.as_str()
+                        } else if let Some((name, _)) = &pack {
+                            name.as_str()
+                        } else {
+                            "Minecraft: Java Edition"
+                        };
+                        ui.label(theme::bold(title).size(34.0).color(p.text));
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(inst) = &inst {
+                                theme::badge_pill(
+                                    ui,
+                                    &format!("Minecraft {}", inst.mc_version),
+                                    p.accent_icon,
+                                );
+                                let loader_label = match &inst.loader_version {
+                                    Some(v) => format!("{} {}", inst.loader.label(), v),
+                                    None => inst.loader.label().to_owned(),
+                                };
+                                theme::badge_pill(ui, &loader_label, p.online);
+                            } else if let Some((_, is_fabric)) = &pack {
+                                theme::badge_pill(ui, "Minecraft 1.21.1", p.accent_icon);
+                                theme::badge_pill(
+                                    ui,
+                                    if *is_fabric {
+                                        "Fabric modpack"
+                                    } else {
+                                        "Vanilla modpack"
+                                    },
+                                    p.online,
+                                );
+                            } else {
+                                match self.profile.mode {
+                                    LaunchMode::Offline => {
+                                        let flavor =
+                                            self.profile.offline.managed_edition.map_or_else(
+                                                || {
+                                                    if self
+                                                        .profile
+                                                        .offline
+                                                        .version
+                                                        .starts_with("fabric")
+                                                    {
+                                                        "Fabric"
+                                                    } else {
+                                                        "Vanilla"
+                                                    }
+                                                },
+                                                |edition| match edition {
+                                                    setup::Edition::Vanilla => "Vanilla",
+                                                    setup::Edition::Fabric => "Fabric",
+                                                },
+                                            );
+                                        theme::badge_pill(
+                                            ui,
+                                            &format!(
+                                                "Minecraft {}",
+                                                self.profile.offline.base_mc_version()
+                                            ),
+                                            p.accent_icon,
+                                        );
+                                        theme::badge_pill(ui, flavor, p.online);
+                                    }
+                                    LaunchMode::Prism => {
+                                        let label = if self.profile.is_configured() {
+                                            format!("Prism · {}", self.profile.instance.trim())
+                                        } else {
+                                            "Prism Launcher".to_owned()
+                                        };
+                                        theme::badge_pill(ui, &label, p.accent_icon);
+                                    }
+                                    LaunchMode::Microsoft => {
+                                        theme::badge_pill(
+                                            ui,
+                                            "Minecraft 1.21.1 · Microsoft",
+                                            p.accent_icon,
+                                        );
+                                    }
+                                }
+                            }
+                        });
                         ui.add_space(13.0);
-                        if pack.is_some() {
+
+                        if let Some(inst) = inst {
                             if !crate::launcher::valid_username(
                                 self.profile.offline.username.trim(),
                             ) {
-                                ui.label(RichText::new("Offline username").strong());
+                                ui.label(theme::semibold("Offline username"));
+                                ui.add(
+                                    TextEdit::singleline(&mut self.profile.offline.username)
+                                        .hint_text("Enter your Minecraft name")
+                                        .char_limit(16)
+                                        .desired_width(220.0),
+                                );
+                            }
+                            let needs_install = inst.needs_install(&self.instances.root);
+                            ui.horizontal_wrapped(|ui| {
+                                if self.instances.is_busy() {
+                                    ui.spinner();
+                                    if let Some(prog) = self.instances.progress() {
+                                        ui.label(RichText::new(prog.label).color(p.accent_icon));
+                                    }
+                                } else if needs_install {
+                                    if ui.add(primary_button("Install Instance")).clicked() {
+                                        self.instances.start_install(&self.runtime, &inst.id);
+                                    }
+                                } else {
+                                    let label = if self.child.is_some() {
+                                        "Minecraft is running"
+                                    } else {
+                                        "Play Minecraft \u{25B6}"
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            self.can_launch(),
+                                            primary_button(label).min_size(vec2(170.0, 42.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.launch(None);
+                                    }
+                                }
+                                if ui.button("Instance Settings").clicked() {
+                                    self.instances.open_edit(&inst.id);
+                                }
+                                if ui.button("Console").clicked() {
+                                    self.navigate(Page::Console);
+                                }
+                            });
+                        } else if pack.is_some() {
+                            if !crate::launcher::valid_username(
+                                self.profile.offline.username.trim(),
+                            ) {
+                                ui.label(theme::semibold("Offline username"));
                                 ui.add(
                                     TextEdit::singleline(&mut self.profile.offline.username)
                                         .hint_text("Enter your Minecraft name")
@@ -409,12 +636,16 @@ impl Nebula {
                                     self.mods.open_installed();
                                     self.navigate(Page::Mods);
                                 }
+                                if ui.button("Console").clicked() {
+                                    self.navigate(Page::Console);
+                                }
                             });
                         } else if self.profile.mode == LaunchMode::Offline {
                             let enabled = self.child.is_none()
                                 && !self.worlds.is_busy()
                                 && !self.worlds.is_sharing()
-                                && !self.mods.is_busy();
+                                && !self.mods.is_busy()
+                                && !self.instances.is_busy();
                             if let Some(event) = self.setup.show_quick_play(
                                 ui,
                                 &mut self.profile.offline,
@@ -453,128 +684,123 @@ impl Nebula {
     }
 
     fn multiplayer_panel(&mut self, ui: &mut Ui) {
-        let sharing = self.worlds.is_sharing();
-        let session = self.worlds.status();
-        let mut stop = false;
-        let mut navigate = false;
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                theme::icon(ui.painter(), rect.center(), theme::Icon::Cube, ACCENT);
-                ui.label(RichText::new("World session").size(17.0).strong());
-            });
-            let status = session.as_deref().unwrap_or("No active world");
-            ui.label(RichText::new(status).color(if session.is_some() {
-                theme::ONLINE
-            } else {
-                MUTED
-            }));
-            ui.add_space(4.0);
-            // full-width "Host or join →"
-            if rail_button(ui, "Host or join \u{2192}").clicked() {
-                navigate = true;
-            }
-            // when active, show world name + Stop
-            if sharing {
-                ui.add_space(4.0);
-                let full = ui.add_sized(
-                    [ui.available_width(), 32.0],
-                    Button::new(RichText::new("Stop").strong().color(Color32::WHITE))
-                        .fill(ERROR)
-                        .corner_radius(8),
-                );
-                if full.clicked() {
-                    stop = true;
+        // Quick path into a world: Share World / Join Invite within easy reach.
+        let pack = self.pack_profile().ok().flatten();
+        let detected_port = if self.profile.mode == LaunchMode::Offline {
+            pack.as_ref()
+                .or(Some(&self.profile.offline))
+                .and_then(|profile| profile.shared_port())
+        } else {
+            None
+        };
+        let can_launch = self.can_launch();
+        let busy = self.setup.is_busy() || self.mods.is_busy();
+        if let Some(action) = self.worlds.show_quick(
+            ui,
+            &self.runtime,
+            &self.profile,
+            detected_port,
+            can_launch,
+            busy,
+        ) {
+            match action {
+                QuickAction::Share(port) => {
+                    self.worlds
+                        .share(&self.runtime, port, self.world_shelf.latest_name());
+                    self.set_message("Starting private sharing…".to_owned(), false);
                 }
+                QuickAction::FocusJoin => self.navigate(Page::Worlds),
             }
-        });
-        if navigate {
-            self.navigate(Page::Worlds);
         }
-        if stop {
-            self.worlds.stop_sharing();
-            self.worlds.disconnect();
-        }
-
-        ui.add_space(7.0);
-        let snapshot = self.friends_service.as_ref().and_then(|service| {
-            let data = service.data.read().ok()?;
-            let online = data
-                .friends
-                .iter()
-                .filter(|friend| friend.presence != friends::model::Presence::Offline)
-                .count();
-            let mut contacts = data.friends.clone();
-            contacts.sort_by_key(|friend| match friend.presence {
-                friends::model::Presence::InGame => 0,
-                friends::model::Presence::Online => 1,
-                friends::model::Presence::Offline => 2,
+        ui.add_space(8.0);
+        if self.profile.friends_enabled {
+            let p = theme::palette(ui.ctx());
+            let snapshot = self.friends_service.as_ref().and_then(|service| {
+                let data = service.data.read().ok()?;
+                let online = data
+                    .friends
+                    .iter()
+                    .filter(|friend| friend.presence != friends::model::Presence::Offline)
+                    .count();
+                let mut contacts = data.friends.clone();
+                contacts.sort_by_key(|friend| match friend.presence {
+                    friends::model::Presence::InGame => 0,
+                    friends::model::Presence::Online => 1,
+                    friends::model::Presence::Offline => 2,
+                });
+                Some((online, data.incoming.len(), contacts))
             });
-            Some((online, data.incoming.len(), contacts))
-        });
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
-                theme::icon(ui.painter(), rect.center(), theme::Icon::Friends, ACCENT);
-                ui.label(RichText::new("Friends").size(17.0).strong());
-            });
-            if let Some((online, requests, contacts)) = snapshot {
-                if contacts.is_empty() {
-                    ui.label(RichText::new("Add friends to see them here.").color(MUTED));
-                } else {
-                    ui.label(RichText::new(format!("{online} online")).color(MUTED));
-                    let mut open_chat = None;
-                    let mut invite = None;
-                    for friend in contacts.iter().take(5) {
-                        ui.horizontal(|ui| {
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
-                            let color = if friend.presence == friends::model::Presence::Offline {
-                                BORDER
-                            } else {
-                                theme::ONLINE
-                            };
-                            ui.painter().circle_filled(dot.center(), 3.0, color);
-                            ui.add(egui::Label::new(&friend.name).truncate());
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Invite").clicked() {
-                                    invite = Some(friend.id.clone());
-                                }
-                                if ui.small_button("Chat").clicked() {
-                                    open_chat = Some(friend.id.clone());
-                                }
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::hover());
+                    theme::icon(
+                        ui.painter(),
+                        rect.center(),
+                        theme::Icon::Friends,
+                        p.accent_icon,
+                    );
+                    ui.label(theme::semibold("Friends").size(17.0));
+                });
+                if let Some((online, requests, contacts)) = snapshot {
+                    if contacts.is_empty() {
+                        ui.label(RichText::new("Add friends to see them here.").color(p.muted));
+                    } else {
+                        ui.label(RichText::new(format!("{online} online")).color(p.muted));
+                        let mut open_chat = None;
+                        let mut invite = None;
+                        for friend in contacts.iter().take(5) {
+                            ui.horizontal(|ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(Vec2::splat(9.0), egui::Sense::hover());
+                                let color = if friend.presence == friends::model::Presence::Offline
+                                {
+                                    p.border
+                                } else {
+                                    p.online
+                                };
+                                ui.painter().circle_filled(dot.center(), 3.0, color);
+                                ui.add(egui::Label::new(&friend.name).truncate());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Invite").clicked() {
+                                        invite = Some(friend.id.clone());
+                                    }
+                                    if ui.small_button("Chat").clicked() {
+                                        open_chat = Some(friend.id.clone());
+                                    }
+                                });
                             });
-                        });
+                        }
+                        if let Some(id) = open_chat {
+                            self.open_chat_with(&id);
+                        }
+                        if let Some(id) = invite {
+                            self.invite_friend_to_world(&id);
+                        }
                     }
-                    if let Some(id) = open_chat {
-                        self.open_chat_with(&id);
+                    if requests > 0 {
+                        ui.label(
+                            RichText::new(format!("Friend requests · {requests}"))
+                                .color(p.accent_icon),
+                        );
                     }
-                    if let Some(id) = invite {
-                        self.invite_friend_to_world(&id);
-                    }
+                } else {
+                    ui.label(RichText::new("Friends unavailable").color(p.muted));
                 }
-                if requests > 0 {
-                    ui.label(RichText::new(format!("Friend requests · {requests}")).color(ACCENT));
+                ui.add_space(4.0);
+                if rail_button(ui, "Open friends \u{2192}").clicked() {
+                    self.navigate(Page::Friends);
                 }
-            } else {
-                ui.label(RichText::new("Friends unavailable").color(MUTED));
-            }
-            ui.add_space(4.0);
-            if rail_button(ui, "Open friends \u{2192}").clicked() {
-                self.navigate(Page::Friends);
-            }
-        });
+            });
+        }
     }
 }
 
 fn rail_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let p = theme::palette(ui.ctx());
     ui.add_sized(
         [ui.available_width(), 34.0],
-        Button::new(label)
-            .fill(theme::GLASS_ELEVATED)
-            .corner_radius(7),
+        Button::new(label).fill(p.elevated).corner_radius(7),
     )
 }
 
@@ -607,6 +833,11 @@ struct Save {
 }
 
 impl WorldShelf {
+    /// Name of the most recently played world (used as the shared world label).
+    pub fn latest_name(&self) -> Option<String> {
+        self.saves.first().map(|save| save.name.clone())
+    }
+
     pub fn refresh(&mut self, ctx: &Context, game: Option<&Path>) {
         let directory = game.map(|path| path.join("saves"));
         if self.directory == directory
@@ -662,6 +893,7 @@ impl WorldShelf {
     }
 
     pub fn show(&self, ui: &mut Ui, search: &str, can_play: bool) -> Option<String> {
+        let p = theme::palette(ui.ctx());
         ui.heading("Recent worlds");
         ui.add_space(4.0);
         let filter = search.trim().to_lowercase();
@@ -672,19 +904,19 @@ impl WorldShelf {
             .collect();
 
         if saves.is_empty() {
-            theme::glass().show(ui, |ui| {
+            theme::glass_for(ui.ctx()).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     badge(ui, None);
                     ui.vertical(|ui| {
                         if self.saves.is_empty() {
-                            ui.label(RichText::new("No local worlds yet").strong());
+                            ui.label(theme::semibold("No local worlds yet"));
                             ui.label(
                                 RichText::new("Create a single-player world in Minecraft.")
-                                    .color(MUTED),
+                                    .color(p.muted),
                             );
                         } else {
-                            ui.label(RichText::new("No worlds match your search.").color(MUTED));
+                            ui.label(RichText::new("No worlds match your search.").color(p.muted));
                         }
                     });
                 });
@@ -733,7 +965,8 @@ impl WorldShelf {
 }
 
 fn show_save(ui: &mut Ui, save: &Save, can_play: bool) -> bool {
-    theme::glass()
+    let p = theme::palette(ui.ctx());
+    theme::glass_for(ui.ctx())
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -743,7 +976,7 @@ fn show_save(ui: &mut Ui, save: &Save, can_play: bool) -> bool {
                     let control = ui.add_enabled(
                         can_play,
                         Button::new("Play")
-                            .fill(theme::GLASS_ELEVATED)
+                            .fill(p.elevated)
                             .small()
                             .min_size(vec2(44.0, 29.0)),
                     );
@@ -751,13 +984,13 @@ fn show_save(ui: &mut Ui, save: &Save, can_play: bool) -> bool {
                         .on_disabled_hover_text("Set up Minecraft or close the active game first.")
                         .clicked();
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&save.name).strong()).truncate());
+                        ui.add(egui::Label::new(theme::semibold(&save.name)).truncate());
                         let date = chrono::DateTime::<chrono::Local>::from(save.modified);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!("Saved {}", date.format("%b %e")))
                                     .small()
-                                    .color(MUTED),
+                                    .color(p.muted),
                             )
                             .truncate(),
                         );
@@ -772,8 +1005,9 @@ fn show_save(ui: &mut Ui, save: &Save, can_play: bool) -> bool {
 }
 
 fn badge(ui: &mut Ui, image: Option<&TextureHandle>) {
+    let p = theme::palette(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(46.0, 46.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 9, theme::GLASS_ELEVATED);
+    ui.painter().rect_filled(rect, 9, p.elevated);
     if let Some(thumb) = image {
         ui.painter()
             .add(RectShape::filled(rect, 9, Color32::WHITE).with_texture(
@@ -785,7 +1019,7 @@ fn badge(ui: &mut Ui, image: Option<&TextureHandle>) {
             ui.painter(),
             rect.center(),
             theme::Icon::Worlds,
-            theme::ACCENT,
+            p.accent_icon,
         );
     }
 }

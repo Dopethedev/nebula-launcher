@@ -1,0 +1,899 @@
+//! SKLauncher 4.0-inspired Instance Manager:
+//! Create, configure, duplicate, repair, and delete isolated Minecraft instances
+//! across any Minecraft version (Releases + Snapshots) and mod loader
+//! (Vanilla, Fabric, Quilt, Forge, NeoForge).
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Result, ensure};
+use eframe::egui::{self, Button, Color32, Context as EguiContext, Margin, RichText, TextEdit};
+use serde::{Deserialize, Serialize};
+use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
+
+use crate::{
+    offline::{self, OfflineProfile, safe_segment},
+    paths, primary_button,
+    setup::{
+        self, Progress,
+        loaders::{self, LoaderKind, LoaderVersion, McVersionEntry, McVersionType},
+    },
+    theme,
+};
+
+const INSTANCE_META: &str = ".nebula-instance.json";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct InstanceConfig {
+    pub id: String,
+    pub name: String,
+    pub mc_version: String,
+    pub loader: LoaderKind,
+    pub loader_version: Option<String>,
+    /// Resolved version JSON id under `game-files/versions/<version_id>/<version_id>.json`.
+    pub version_id: String,
+    pub java_path: String,
+    pub ram_mb: Option<u32>,
+    pub jvm_args: String,
+    pub window_width: Option<u32>,
+    pub window_height: Option<u32>,
+    pub favorite: bool,
+    pub icon_color: [u8; 3],
+    pub installed: bool,
+    pub last_played_unix: Option<u64>,
+    pub playtime_secs: u64,
+}
+
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "New Instance".to_owned(),
+            mc_version: offline::VANILLA_ID.to_owned(),
+            loader: LoaderKind::Vanilla,
+            loader_version: None,
+            version_id: offline::VANILLA_ID.to_owned(),
+            java_path: String::new(),
+            ram_mb: None,
+            jvm_args: String::new(),
+            window_width: None,
+            window_height: None,
+            favorite: false,
+            icon_color: [56, 130, 224],
+            installed: false,
+            last_played_unix: None,
+            playtime_secs: 0,
+        }
+    }
+}
+
+impl InstanceConfig {
+    pub fn game_dir(&self, root: &Path) -> PathBuf {
+        root.join("instances").join(&self.id).join("game")
+    }
+
+    pub fn meta_path(&self, root: &Path) -> PathBuf {
+        root.join("instances").join(&self.id).join(INSTANCE_META)
+    }
+
+    pub fn save(&self, root: &Path) -> Result<()> {
+        let dir = root.join("instances").join(&self.id);
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(self.game_dir(root))?;
+        let bytes = serde_json::to_vec_pretty(self)?;
+        setup::write_atomic(&self.meta_path(root), &bytes)?;
+        Ok(())
+    }
+
+    pub fn to_offline_profile(&self, root: &Path, base: &OfflineProfile) -> OfflineProfile {
+        OfflineProfile {
+            username: base.username.clone(),
+            install_directory: root.join("game-files").display().to_string(),
+            game_directory: self.game_dir(root).display().to_string(),
+            java: if !self.java_path.trim().is_empty() {
+                self.java_path.clone()
+            } else {
+                base.java.clone()
+            },
+            version: if self.version_id.trim().is_empty() {
+                loaders::expected_version_id(
+                    &self.mc_version,
+                    self.loader,
+                    self.loader_version.as_deref(),
+                )
+            } else {
+                self.version_id.clone()
+            },
+            managed_edition: None,
+            ram_mb: self.ram_mb.unwrap_or(base.ram_mb),
+            skin_path: base.skin_path.clone(),
+            jvm_args: if !self.jvm_args.trim().is_empty() {
+                self.jvm_args.clone()
+            } else {
+                base.jvm_args.clone()
+            },
+            window_width: self.window_width.or(base.window_width),
+            window_height: self.window_height.or(base.window_height),
+            loader: self.loader,
+            loader_version: self.loader_version.clone(),
+        }
+    }
+
+    pub fn needs_install(&self, root: &Path) -> bool {
+        if !self.installed || !self.game_dir(root).is_dir() {
+            return true;
+        }
+        let files = root.join("game-files");
+        let base_jar = files
+            .join("versions")
+            .join(&self.mc_version)
+            .join(format!("{}.jar", self.mc_version));
+        let vid = if self.version_id.is_empty() {
+            &self.mc_version
+        } else {
+            &self.version_id
+        };
+        let ver_json = files.join("versions").join(vid).join(format!("{vid}.json"));
+        !base_jar.is_file()
+            || !ver_json.is_file()
+            || crate::setup::runtime::resolve_java_executable(&self.java_path).is_none()
+    }
+}
+
+pub fn load_instances(root: &Path) -> Vec<InstanceConfig> {
+    let dir = root.join("instances");
+    let mut list: Vec<InstanceConfig> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let id = entry.file_name().into_string().ok()?;
+            if !entry.file_type().ok()?.is_dir() || !safe_segment(&id) {
+                return None;
+            }
+            let bytes = fs::read(entry.path().join(INSTANCE_META)).ok()?;
+            let mut inst: InstanceConfig = serde_json::from_slice(&bytes).ok()?;
+            inst.id = id;
+            Some(inst)
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.favorite
+            .cmp(&a.favorite)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    list
+}
+
+fn slugify_instance_id(name: &str, existing: &[InstanceConfig]) -> String {
+    let mut base: String = name
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    while base.contains("--") {
+        base = base.replace("--", "-");
+    }
+    let base = base.trim_matches('-').to_owned();
+    let base = if base.is_empty() {
+        "instance".to_owned()
+    } else {
+        base
+    };
+    let mut candidate = base.clone();
+    let mut n = 2usize;
+    while existing.iter().any(|i| i.id == candidate) {
+        candidate = format!("{base}-{n}");
+        n += 1;
+    }
+    candidate
+}
+
+pub enum InstanceEvent {
+    Ready(String),
+    Error(String),
+}
+
+struct InstallJob {
+    instance_id: String,
+    task: JoinHandle<Result<(String, PathBuf)>>,
+    progress: watch::Receiver<Progress>,
+}
+
+pub struct InstanceManager {
+    pub root: PathBuf,
+    pub instances: Vec<InstanceConfig>,
+    pub create_open: bool,
+    pub edit_id: Option<String>,
+    // Create dialog state
+    draft_name: String,
+    draft_mc: String,
+    draft_loader: LoaderKind,
+    draft_loader_ver: Option<String>,
+    mc_filter: String,
+    show_snapshots: bool,
+    show_historical: bool,
+    // Cached catalogs
+    mc_versions: Vec<McVersionEntry>,
+    mc_task: Option<JoinHandle<Result<Vec<McVersionEntry>>>>,
+    mc_error: Option<String>,
+    loader_versions_for: Option<(String, LoaderKind)>,
+    loader_versions: Vec<LoaderVersion>,
+    loader_task: Option<JoinHandle<Result<Vec<LoaderVersion>>>>,
+    loader_error: Option<String>,
+    // Active install task
+    install: Option<InstallJob>,
+    // Edit draft
+    edit_draft: Option<InstanceConfig>,
+}
+
+impl InstanceManager {
+    pub fn new(root: PathBuf) -> Self {
+        let instances = load_instances(&root);
+        Self {
+            root,
+            instances,
+            create_open: false,
+            edit_id: None,
+            draft_name: String::new(),
+            draft_mc: offline::VANILLA_ID.to_owned(),
+            draft_loader: LoaderKind::Fabric,
+            draft_loader_ver: None,
+            mc_filter: String::new(),
+            show_snapshots: false,
+            show_historical: false,
+            mc_versions: Vec::new(),
+            mc_task: None,
+            mc_error: None,
+            loader_versions_for: None,
+            loader_versions: Vec::new(),
+            loader_task: None,
+            loader_error: None,
+            install: None,
+            edit_draft: None,
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.install.is_some()
+    }
+
+    pub fn progress(&self) -> Option<Progress> {
+        self.install.as_ref().map(|j| *j.progress.borrow())
+    }
+
+    pub fn find(&self, id: Option<&str>) -> Option<&InstanceConfig> {
+        let id = id?;
+        self.instances.iter().find(|i| i.id == id)
+    }
+
+    pub fn find_mut(&mut self, id: &str) -> Option<&mut InstanceConfig> {
+        self.instances.iter_mut().find(|i| i.id == id)
+    }
+
+    pub fn open_create(&mut self, runtime: &Runtime) {
+        self.create_open = true;
+        self.draft_name = format!("Minecraft {}", self.draft_mc);
+        if self.mc_versions.is_empty() && self.mc_task.is_none() {
+            self.fetch_mc_versions(runtime);
+        }
+        self.ensure_loader_versions(runtime);
+    }
+
+    pub fn open_edit(&mut self, id: &str) {
+        if let Some(inst) = self.instances.iter().find(|i| i.id == id).cloned() {
+            self.edit_id = Some(id.to_owned());
+            self.edit_draft = Some(inst);
+        }
+    }
+
+    pub fn toggle_favorite(&mut self, id: &str) {
+        if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
+            inst.favorite = !inst.favorite;
+            let _ = inst.save(&self.root);
+        }
+    }
+
+    pub fn update_ram(&mut self, id: &str, ram_mb: u32) {
+        if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
+            inst.ram_mb = Some(ram_mb);
+            let _ = inst.save(&self.root);
+        }
+    }
+
+    pub fn start_install(&mut self, runtime: &Runtime, id: &str) {
+        if self.install.is_some() {
+            return;
+        }
+        let Some(inst) = self.instances.iter().find(|i| i.id == id).cloned() else {
+            return;
+        };
+        let root = self.root.clone();
+        let game_dir = inst.game_dir(&root);
+        let (tx, rx) = watch::channel(Progress::phase("Preparing instance"));
+        let mc = inst.mc_version.clone();
+        let loader = inst.loader;
+        let lv = inst.loader_version.clone();
+        let task = runtime.spawn(async move {
+            setup::install_versioned(&root, &game_dir, &mc, loader, lv.as_deref(), &tx).await
+        });
+        self.install = Some(InstallJob {
+            instance_id: id.to_owned(),
+            task,
+            progress: rx,
+        });
+    }
+
+    pub fn duplicate(&mut self, id: &str) -> Result<String> {
+        let Some(orig) = self.instances.iter().find(|i| i.id == id).cloned() else {
+            anyhow::bail!("Instance not found.");
+        };
+        let new_name = format!("{} Copy", orig.name);
+        let new_id = slugify_instance_id(&new_name, &self.instances);
+        let mut copy = orig.clone();
+        copy.id = new_id.clone();
+        copy.name = new_name;
+        copy.favorite = false;
+        copy.save(&self.root)?;
+        // Copy mods/options/config if present (leave heavy saves untouched or copy? Copy mods & config!)
+        let src_game = orig.game_dir(&self.root);
+        let dst_game = copy.game_dir(&self.root);
+        for folder in ["mods", "config", "resourcepacks", "shaderpacks"] {
+            let from = src_game.join(folder);
+            if from.is_dir() {
+                copy_dir_recursive(&from, &dst_game.join(folder))?;
+            }
+        }
+        for file in ["options.txt", "servers.dat"] {
+            let from = src_game.join(file);
+            if from.is_file() {
+                let _ = fs::copy(&from, dst_game.join(file));
+            }
+        }
+        self.instances.push(copy);
+        Ok(new_id)
+    }
+
+    pub fn delete(&mut self, id: &str) -> Result<()> {
+        ensure!(safe_segment(id), "Invalid instance id.");
+        let dir = self.root.join("instances").join(id);
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)?;
+        }
+        self.instances.retain(|i| i.id != id);
+        if self.edit_id.as_deref() == Some(id) {
+            self.edit_id = None;
+            self.edit_draft = None;
+        }
+        Ok(())
+    }
+
+    fn fetch_mc_versions(&mut self, runtime: &Runtime) {
+        self.mc_error = None;
+        self.mc_task = Some(runtime.spawn(async move {
+            let client = reqwest::Client::builder()
+                .https_only(true)
+                .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(15))
+                .build()?;
+            loaders::fetch_mc_versions(&client).await
+        }));
+    }
+
+    fn ensure_loader_versions(&mut self, runtime: &Runtime) {
+        if self.draft_loader == LoaderKind::Vanilla {
+            self.loader_versions.clear();
+            self.loader_versions_for = Some((self.draft_mc.clone(), LoaderKind::Vanilla));
+            self.draft_loader_ver = None;
+            return;
+        }
+        let key = (self.draft_mc.clone(), self.draft_loader);
+        if self.loader_versions_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.loader_versions_for = Some(key.clone());
+        self.loader_versions.clear();
+        self.loader_error = None;
+        self.draft_loader_ver = None;
+        if let Some(t) = self.loader_task.take() {
+            t.abort();
+        }
+        self.loader_task = Some(runtime.spawn(async move {
+            let client = reqwest::Client::builder()
+                .https_only(true)
+                .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(15))
+                .build()?;
+            loaders::fetch_loader_versions(&client, key.1, &key.0).await
+        }));
+    }
+
+    pub fn poll(&mut self, ctx: &EguiContext, runtime: &Runtime) -> Option<InstanceEvent> {
+        if let Some(task) = &self.mc_task {
+            if task.is_finished() {
+                let task = self.mc_task.take().unwrap();
+                match runtime.block_on(task) {
+                    Ok(Ok(versions)) => self.mc_versions = versions,
+                    Ok(Err(e)) => self.mc_error = Some(format!("{e:#}")),
+                    Err(e) => self.mc_error = Some(format!("Version lookup stopped: {e}")),
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+        if let Some(task) = &self.loader_task {
+            if task.is_finished() {
+                let task = self.loader_task.take().unwrap();
+                match runtime.block_on(task) {
+                    Ok(Ok(versions)) => {
+                        self.draft_loader_ver = versions
+                            .iter()
+                            .find(|v| v.stable)
+                            .or_else(|| versions.first())
+                            .map(|v| v.version.clone());
+                        self.loader_versions = versions;
+                    }
+                    Ok(Err(e)) => self.loader_error = Some(format!("{e:#}")),
+                    Err(e) => self.loader_error = Some(format!("Loader lookup stopped: {e}")),
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
+        let job = self.install.as_ref()?;
+        if !job.task.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return None;
+        }
+        let job = self.install.take().expect("active instance install");
+        ctx.request_repaint();
+        match runtime.block_on(job.task) {
+            Ok(Ok((version_id, java_path))) => {
+                let root = self.root.clone();
+                if let Some(inst) = self.find_mut(&job.instance_id) {
+                    inst.version_id = version_id;
+                    inst.java_path = java_path.display().to_string();
+                    inst.installed = true;
+                    let _ = inst.save(&root);
+                    return Some(InstanceEvent::Ready(format!(
+                        "{} is ready to play.",
+                        inst.name
+                    )));
+                }
+                Some(InstanceEvent::Ready(
+                    "Instance is ready to play.".to_owned(),
+                ))
+            }
+            Ok(Err(e)) => Some(InstanceEvent::Error(format!("{e:#}"))),
+            Err(e) => Some(InstanceEvent::Error(format!(
+                "Instance installation stopped: {e}"
+            ))),
+        }
+    }
+
+    /// Show Create Instance and Edit Instance windows; returns `Some(id)` if a new instance was created & installed.
+    pub fn show_modals(
+        &mut self,
+        ctx: &EguiContext,
+        runtime: &Runtime,
+        active_instance: &mut Option<String>,
+    ) -> Option<String> {
+        let mut created_id = None;
+        let p = theme::palette(ctx);
+
+        if self.create_open {
+            let mut open = true;
+            egui::Window::new("Create Instance")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(520.0)
+                .show(ctx, |ui| {
+                    ui.label(theme::semibold("Instance Name"));
+                    ui.add(
+                        TextEdit::singleline(&mut self.draft_name)
+                            .hint_text("e.g. Survival 1.21.1, Create NeoForge")
+                            .desired_width(ui.available_width())
+                            .margin(Margin::symmetric(10, 7)),
+                    );
+                    ui.add_space(10.0);
+
+                    ui.label(theme::semibold("Mod Loader"));
+                    ui.horizontal_wrapped(|ui| {
+                        for loader in LoaderKind::ALL {
+                            let selected = self.draft_loader == loader;
+                            let btn =
+                                Button::new(RichText::new(loader.label()).color(if selected {
+                                    Color32::WHITE
+                                } else {
+                                    p.text
+                                }))
+                                .fill(if selected { p.accent } else { p.elevated })
+                                .corner_radius(255);
+                            if ui.add(btn).clicked() {
+                                self.draft_loader = loader;
+                                self.ensure_loader_versions(runtime);
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(theme::semibold("Minecraft Version"));
+                        ui.checkbox(&mut self.show_snapshots, "Snapshots");
+                        ui.checkbox(&mut self.show_historical, "Old Beta/Alpha");
+                        if ui.button("Refresh").clicked() {
+                            self.fetch_mc_versions(runtime);
+                        }
+                    });
+                    ui.add(
+                        TextEdit::singleline(&mut self.mc_filter)
+                            .hint_text("Filter version (e.g. 1.21.1, 1.20.1, 1.12.2)…")
+                            .desired_width(ui.available_width()),
+                    );
+                    if let Some(err) = &self.mc_error {
+                        ui.label(RichText::new(err).color(p.error).size(12.0));
+                    }
+
+                    let filter = self.mc_filter.trim().to_ascii_lowercase();
+                    let versions: Vec<(String, McVersionType)> = self
+                        .mc_versions
+                        .iter()
+                        .filter(|v| {
+                            let type_ok = match v.kind {
+                                McVersionType::Release => true,
+                                McVersionType::Snapshot => self.show_snapshots,
+                                McVersionType::OldBeta | McVersionType::OldAlpha => {
+                                    self.show_historical
+                                }
+                            };
+                            type_ok
+                                && (filter.is_empty()
+                                    || v.id.to_ascii_lowercase().contains(&filter))
+                        })
+                        .take(120)
+                        .map(|v| (v.id.clone(), v.kind))
+                        .collect();
+
+                    let mut clicked_mc: Option<String> = None;
+                    egui::Frame::new()
+                        .fill(p.sidebar)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8)
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(155.0)
+                                .show(ui, |ui| {
+                                    if self.mc_task.is_some() && self.mc_versions.is_empty() {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label("Loading Mojang versions…");
+                                        });
+                                    } else if versions.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Using version: {}",
+                                                self.draft_mc
+                                            ))
+                                            .color(p.muted),
+                                        );
+                                    } else {
+                                        for (id, kind) in &versions {
+                                            let sel = self.draft_mc == *id;
+                                            let tag = if *kind != McVersionType::Release {
+                                                format!("  ·  {}", kind.label())
+                                            } else {
+                                                String::new()
+                                            };
+                                            if ui
+                                                .selectable_label(sel, format!("{id}{tag}"))
+                                                .clicked()
+                                            {
+                                                clicked_mc = Some(id.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                    if let Some(mc) = clicked_mc {
+                        self.draft_mc = mc;
+                        if self.draft_name.starts_with("Minecraft ")
+                            || self.draft_name.trim().is_empty()
+                        {
+                            self.draft_name = format!("Minecraft {}", self.draft_mc);
+                        }
+                        self.ensure_loader_versions(runtime);
+                    }
+
+                    if self.draft_loader != LoaderKind::Vanilla {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(theme::semibold(format!(
+                                "{} Version",
+                                self.draft_loader.label()
+                            )));
+                            if self.loader_task.is_some() {
+                                ui.spinner();
+                            }
+                        });
+                        if let Some(err) = &self.loader_error {
+                            ui.label(RichText::new(err).color(p.error).size(12.0));
+                        } else if self.loader_versions.is_empty() && self.loader_task.is_none() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "No {} builds found for Minecraft {}.",
+                                    self.draft_loader.label(),
+                                    self.draft_mc
+                                ))
+                                .color(p.warn)
+                                .size(12.5),
+                            );
+                        } else if !self.loader_versions.is_empty() {
+                            let selected_text = self
+                                .draft_loader_ver
+                                .as_deref()
+                                .unwrap_or("Select loader version");
+                            egui::ComboBox::from_id_salt("create_loader_ver")
+                                .selected_text(selected_text)
+                                .width(260.0)
+                                .show_ui(ui, |ui| {
+                                    for lv in self.loader_versions.iter().take(60) {
+                                        let label = if lv.stable {
+                                            format!("{} (Recommended)", lv.version)
+                                        } else {
+                                            lv.version.clone()
+                                        };
+                                        ui.selectable_value(
+                                            &mut self.draft_loader_ver,
+                                            Some(lv.version.clone()),
+                                            label,
+                                        );
+                                    }
+                                });
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    let valid_name = !self.draft_name.trim().is_empty();
+                    let loader_ok =
+                        self.draft_loader == LoaderKind::Vanilla || self.draft_loader_ver.is_some();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                valid_name && loader_ok && !self.is_busy(),
+                                primary_button("Create & Install"),
+                            )
+                            .clicked()
+                        {
+                            let id = slugify_instance_id(&self.draft_name, &self.instances);
+                            let palette_colors = [
+                                [37, 108, 204],
+                                [118, 74, 224],
+                                [16, 148, 106],
+                                [196, 118, 16],
+                                [204, 52, 86],
+                            ];
+                            let color = palette_colors[self.instances.len() % palette_colors.len()];
+                            let inst = InstanceConfig {
+                                id: id.clone(),
+                                name: self.draft_name.trim().to_owned(),
+                                mc_version: self.draft_mc.clone(),
+                                loader: self.draft_loader,
+                                loader_version: self.draft_loader_ver.clone(),
+                                version_id: loaders::expected_version_id(
+                                    &self.draft_mc,
+                                    self.draft_loader,
+                                    self.draft_loader_ver.as_deref(),
+                                ),
+                                icon_color: color,
+                                ..Default::default()
+                            };
+                            if inst.save(&self.root).is_ok() {
+                                self.instances.push(inst);
+                                *active_instance = Some(id.clone());
+                                self.start_install(runtime, &id);
+                                self.create_open = false;
+                                created_id = Some(id);
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.create_open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.create_open = false;
+            }
+        }
+
+        if let Some(mut draft) = self.edit_draft.take() {
+            let mut open = true;
+            let mut save = false;
+            let mut delete = false;
+            let mut repair = false;
+            let mut dup = false;
+            egui::Window::new(format!("Instance Settings · {}", draft.name))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(470.0)
+                .show(ctx, |ui| {
+                    ui.label(theme::semibold("Instance Name"));
+                    ui.add(
+                        TextEdit::singleline(&mut draft.name).desired_width(ui.available_width()),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Minecraft {}  ·  {}{}",
+                            draft.mc_version,
+                            draft.loader.label(),
+                            draft
+                                .loader_version
+                                .as_deref()
+                                .map(|v| format!(" {v}"))
+                                .unwrap_or_default()
+                        ))
+                        .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Memory (RAM)"));
+                    let mut ram = draft.ram_mb.unwrap_or_else(offline::default_ram_mb);
+                    crate::first_run::render_ram_slider(ui, &mut ram);
+                    draft.ram_mb = Some(ram);
+
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Custom JVM Arguments"));
+                    ui.add(
+                        TextEdit::singleline(&mut draft.jvm_args)
+                            .hint_text("-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions")
+                            .desired_width(ui.available_width()),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Java Executable Override"));
+                    ui.add(
+                        TextEdit::singleline(&mut draft.java_path)
+                            .hint_text("Leave empty to use auto-detected Java")
+                            .desired_width(ui.available_width()),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Window Resolution (optional)"));
+                    ui.horizontal(|ui| {
+                        let mut w_str = draft
+                            .window_width
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        let mut h_str = draft
+                            .window_height
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        ui.add(
+                            TextEdit::singleline(&mut w_str)
+                                .hint_text("Width (e.g. 1280)")
+                                .desired_width(120.0),
+                        );
+                        ui.label("×");
+                        ui.add(
+                            TextEdit::singleline(&mut h_str)
+                                .hint_text("Height (e.g. 720)")
+                                .desired_width(120.0),
+                        );
+                        draft.window_width = w_str.trim().parse::<u32>().ok().filter(|&v| v >= 320);
+                        draft.window_height =
+                            h_str.trim().parse::<u32>().ok().filter(|&v| v >= 240);
+                    });
+
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add(primary_button("Save")).clicked() {
+                            save = true;
+                        }
+                        if ui
+                            .add_enabled(!self.is_busy(), Button::new("Repair / Reinstall"))
+                            .clicked()
+                        {
+                            repair = true;
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            dup = true;
+                        }
+                        if ui.button("Open folder").clicked() {
+                            crate::open_folder(&draft.game_dir(&self.root));
+                        }
+                        if ui
+                            .add(
+                                Button::new(RichText::new("Delete").color(Color32::WHITE))
+                                    .fill(p.error),
+                            )
+                            .clicked()
+                        {
+                            delete = true;
+                        }
+                    });
+                });
+
+            if save {
+                let id = draft.id.clone();
+                let root = self.root.clone();
+                if let Some(existing) = self.find_mut(&id) {
+                    *existing = draft;
+                    let _ = existing.save(&root);
+                }
+                self.edit_id = None;
+            } else if repair {
+                let id = draft.id.clone();
+                let root = self.root.clone();
+                if let Some(existing) = self.find_mut(&id) {
+                    *existing = draft;
+                    let _ = existing.save(&root);
+                }
+                self.start_install(runtime, &id);
+                self.edit_id = None;
+            } else if dup {
+                let id = draft.id.clone();
+                let _ = self.duplicate(&id);
+                self.edit_id = None;
+            } else if delete {
+                let id = draft.id.clone();
+                if active_instance.as_deref() == Some(&id) {
+                    *active_instance = None;
+                }
+                let _ = self.delete(&id);
+            } else if open {
+                self.edit_draft = Some(draft);
+            } else {
+                self.edit_id = None;
+            }
+        }
+
+        created_id
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else if ty.is_file() {
+            fs::copy(entry.path(), to)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn default_root() -> PathBuf {
+    paths::minecraft_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugifies_unique_instance_ids() {
+        let existing = vec![InstanceConfig {
+            id: "survival".to_owned(),
+            ..Default::default()
+        }];
+        assert_eq!(slugify_instance_id("Survival", &existing), "survival-2");
+        assert_eq!(
+            slugify_instance_id("Create Modpack!", &existing),
+            "create-modpack"
+        );
+    }
+}

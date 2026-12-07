@@ -1,6 +1,6 @@
 # Nebula Launcher — QA Checklist (Phase 8)
 
-Version from `Cargo.toml` (`0.1.0`). Run on **Windows 10 + Windows 11 + Ubuntu**. Mark Pass/Fail + notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
+Candidate version from `Cargo.toml` (`0.1.4-rc.1`). Run on **Windows 10 + Windows 11 + Ubuntu**. Mark Pass/Fail + notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
 
 **Disclaimer:** Nebula is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft. No Mojang/Microsoft logos or assets. Minecraft game files are downloaded at runtime from Mojang only, never bundled.
 
@@ -9,6 +9,16 @@ Version from `Cargo.toml` (`0.1.0`). Run on **Windows 10 + Windows 11 + Ubuntu**
 - Clean data folder: Windows `%APPDATA%\nebulalauncher`, `%LOCALAPPDATA%\nebulalauncher`, `%APPDATA%\nebulalauncher\minecraft`, `\friends`, `\logs`, config; Linux `$XDG_DATA_HOME/nebulalauncher`, `$XDG_CONFIG_HOME/nebulalauncher`, `$XDG_CACHE_HOME/nebulalauncher` (`~/.local/share`, `~/.config`, `~/.cache` defaults). For isolated tests `XDG_DATA_HOME=$(mktemp -d) XDG_CONFIG_HOME=$(mktemp -d)`. 
 - No real Minecraft saves in the test profile; later verify `~/.minecraft/saves` / `%APPDATA%\.minecraft\saves` **untouched**.
 - Internet for install + downloads; **two internet connections for real Friends cross-network test**; offline mode test separate.
+
+## v0.1.4-rc.1 verification
+
+- [x] Formatting, Clippy, full tests, and release builds passed in Ubuntu and Windows CI. The local Linux suite passed 34 tests. All three live Modrinth tests passed in separate runs, covering setup sharing, ordinary mod install, and isolated modpack install.
+- [x] Two disposable Fabric profiles. Export Iris 1.8.7, import Iris and required Sodium 0.6.9 over Sodium 0.6.1, and check the local-JAR notice. Verify that preview leaves the destination untouched.
+- [x] Force a SHA-512 failure on Iris after Sodium is prepared. Compare the recipient's original mods, index, and save byte for byte. Run the partial-preparation and commit-rollback regression tests.
+- [x] Restore after a successful Apply and compare the recipient's original files. Verify the sender's files stayed untouched.
+- [x] Linux x86_64 AppImage built. On Xvfb, `--appimage-extract-and-run` opened the clean welcome screen and the sharing screen with isolated profiles. Native FUSE launch was blocked by the host mount policy.
+- [x] Windows x64 NSIS installer built in CI. Verified the CI SHA-256 checksum, installer archive integrity, and x64 launcher payload. [Installer build](https://github.com/Dopethedev/nebula-launcher/actions/runs/47473394790)
+- [ ] Real Windows 10/11 installer run and launcher smoke test, native Ubuntu/Wayland, and cross-network Friends relay. Publishing is a separate step.
 
 ## A. Clean install
 - [ ] **Windows 10** + **Windows 11**: download `Nebula-Setup-<v>-x64.exe`, verify `SHA256SUMS.txt`, run. SmartScreen unknown-publisher → "More info→Run anyway" (not signed). `currentUser` no admin. Start menu + desktop shortcuts; app icon. Uninstall available. **Ubuntu**: `.deb` `sudo dpkg -i Nebula-<v>-x86_64.deb`; or AppImage `chmod +x` + run (`--appimage-extract-and-run`). 
@@ -32,6 +42,14 @@ Version from `Cargo.toml` (`0.1.0`). Run on **Windows 10 + Windows 11 + Ubuntu**
 ## F. Worlds / private worlds
 - [ ] Open single-player → LAN; **Fabric + Companion**; host; `.nebula-lan-port`; `setOnlineMode(false)`; `nebula1:` invite; **`name=mc_username` exact**; `worlds::revoke`/`stop_sharing`; Stop. **two-instance local E2E**; `companion/dist/nebula-companion-0.1.0.jar`. `world_name` not tracked; `worlds.status "Hosting a private world"`. 
 - [ ] `worlds` saved worlds; real saves untouched. `nebula1` username caveat. 
+- [ ] **Quick actions:** **Share World** + **Join Invite** on **Play** and **Friends**; world name + invited username + connection status (`Direct`/`Relayed`/`Disconnected`); recovery hints for **username mismatch**, **revoked invite**, **host stopped sharing**; pasted `nebula1:` code path; friend **WorldInvite** path.
+- [ ] **Installed library** (Play): card per setup w/ artwork, MC version, loader, **Play**, **favorite**, **per-setup RAM** (GB, 0.5 step, min 2, ~75% max, stored MB, recommended 4 GB, applied at launch incl. packs), **Saves** + **Logs**; isolation intact.
+- [ ] **Modrinth details** in-app: screenshots, description, compatible 1.21.1 versions, required dependencies.
+- [x] **Share setup GUI:** Verified the selected Fabric name and game directory, exact versions and local JAR notice, Cancel without a backup, Apply, and Restore. Verified that selecting a Vanilla pack hides sharing instead of targeting the main installation.
+- [x] During an AppImage Apply with an earlier backup present, Import and Restore were disabled. Clicking them opened no picker and kept the previous backup intact during preparation.
+- [x] The corrected AppImage applied the import to the selected Fabric modpack only, preserving the main profile’s mods and save. **Play modpack** was disabled during preparation.
+- [ ] Exercise the remaining launch shortcuts during Apply on installed Minecraft profiles.
+- [ ] Disposable profiles + copies of saves; verify join, movement, chat, invite revocation, **Stop sharing**, setup sharing; record **Direct/Relayed** when observed.
 
 ## G. Friends (serverless)
 - [ ] **Friends tab**; **Copy friend ID**; `nebula-friend1:`; `nebula-friends/1`; persistent Iroh `SecretKey` `0600`/Windows; `friends.json`; `chats/<peer>.json`; add; `Request/Accept`; `Presence::Online/InGame/Offline`; **≤5**; **Chat**; per-friend chat; unread; `Typing`; `format_time`; toasts; **Invite to my world**; `WorldInvite`; MC username. **`friends_enabled`** note + off. 

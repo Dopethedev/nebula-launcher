@@ -1,25 +1,43 @@
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use anyhow::{Context as _, Result};
-use eframe::egui::{self, Button, Context, ProgressBar, RichText, TextEdit, Ui};
-use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
+use eframe::egui::{self, Button, Context, ProgressBar, RichText, TextEdit, TextureHandle, Ui};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 use crate::{
-    ACCENT, ERROR, MUTED,
-    content::{self, Kind, Pack, PackSource, Project, SearchResults},
+    content::{
+        self, Kind, ModrinthTarget, Pack, PackSource, Project, SearchResults, setup_share as share,
+    },
     primary_button,
     setup::Progress,
     theme,
 };
+
+const FEATURED_PACKS: usize = 3;
+const CARD_GAP: f32 = 14.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CardClick {
+    None,
+    Install,
+    Details,
+}
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 enum Tab {
     #[default]
     Mods,
     Modpacks,
+    ResourcePacks,
+    Shaders,
     Installed,
 }
 
@@ -28,6 +46,8 @@ impl Tab {
         match self {
             Self::Mods => Some(Kind::Mod),
             Self::Modpacks => Some(Kind::Pack),
+            Self::ResourcePacks => Some(Kind::ResourcePack),
+            Self::Shaders => Some(Kind::Shader),
             Self::Installed => None,
         }
     }
@@ -40,6 +60,8 @@ pub enum Action {
 
 enum Completion {
     Imported(String),
+    SharePreview(Option<Box<share::ImportPlan>>),
+    Shared(String),
     Pack(Pack),
 }
 
@@ -48,28 +70,69 @@ struct Install {
     progress: watch::Receiver<Progress>,
 }
 
+struct ArtworkDownload {
+    task: JoinHandle<Result<()>>,
+    images: mpsc::UnboundedReceiver<(String, image::RgbaImage)>,
+}
+
 #[derive(Default)]
 struct Catalog {
     query: String,
     submitted: String,
+    target: ModrinthTarget,
+    last_edit: Option<std::time::Instant>,
     results: Option<SearchResults>,
     error: Option<String>,
     task: Option<JoinHandle<Result<SearchResults>>>,
     offset: usize,
+    artwork: HashMap<String, TextureHandle>,
+    artwork_download: Option<ArtworkDownload>,
+    details_request: Option<(Project, Kind)>,
 }
 
 impl Catalog {
-    fn request(&mut self, runtime: &Runtime, kind: Kind, offset: usize) {
+    fn request(
+        &mut self,
+        runtime: &Runtime,
+        kind: Kind,
+        target: &ModrinthTarget,
+        offset: usize,
+        limit: usize,
+    ) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        if let Some(download) = self.artwork_download.take() {
+            download.task.abort();
+        }
+        self.artwork.clear();
         if offset == 0 {
             self.submitted = self.query.trim().to_owned();
         }
+        self.target = target.clone();
+        self.last_edit = None;
         self.error = None;
         self.offset = offset;
         self.results = None;
-        self.task = Some(runtime.spawn(content::search(kind, self.submitted.clone(), offset)));
+        let query = self.submitted.clone();
+        let target_owned = target.clone();
+        self.task = Some(runtime.spawn(async move {
+            content::search_for(kind, &target_owned, query, offset, limit).await
+        }));
+    }
+
+    fn load_if_needed(
+        &mut self,
+        runtime: &Runtime,
+        kind: Kind,
+        target: &ModrinthTarget,
+        limit: usize,
+    ) {
+        let target_changed = self.target != *target;
+        if target_changed || (self.results.is_none() && self.error.is_none() && self.task.is_none())
+        {
+            self.request(runtime, kind, target, 0, limit);
+        }
     }
 
     fn poll(&mut self, ctx: &Context, runtime: &Runtime) {
@@ -84,24 +147,78 @@ impl Catalog {
                 .context("Modrinth search stopped.")
                 .and_then(|result| result)
             {
-                Ok(results) => self.results = Some(results),
+                Ok(results) => {
+                    self.start_artwork(ctx, runtime, &results);
+                    self.results = Some(results);
+                }
                 Err(error) => self.error = Some(format!("{error:#}")),
             }
             ctx.request_repaint();
         }
+        if let Some(download) = &mut self.artwork_download {
+            while let Ok((url, image)) = download.images.try_recv() {
+                let size = [image.width() as usize, image.height() as usize];
+                let texture = ctx.load_texture(
+                    &url,
+                    egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.artwork.insert(url, texture);
+            }
+            if download.images.is_closed() && download.images.is_empty() {
+                self.artwork_download = None;
+            }
+        }
+    }
+
+    fn start_artwork(&mut self, ctx: &Context, runtime: &Runtime, results: &SearchResults) {
+        let mut seen = HashSet::new();
+        let urls: Vec<_> = results
+            .hits
+            .iter()
+            .flat_map(|project| [project.icon_url.as_deref(), project.preview_url()])
+            .flatten()
+            .filter(|url| !url.is_empty() && seen.insert(*url))
+            .map(str::to_owned)
+            .collect();
+        if urls.is_empty() {
+            return;
+        }
+        let (report, images) = mpsc::unbounded_channel();
+        let ctx = ctx.clone();
+        let task = runtime.spawn(content::load_project_artwork(urls, move |url, image| {
+            if report.send((url, image)).is_ok() {
+                ctx.request_repaint();
+            }
+        }));
+        self.artwork_download = Some(ArtworkDownload { task, images });
     }
 }
 
 pub struct ModsPage {
     root: Option<PathBuf>,
     tab: Tab,
+    target: ModrinthTarget,
     mods: Catalog,
     modpacks: Catalog,
+    resourcepacks: Catalog,
+    shaders: Catalog,
+    featured: Catalog,
     packs: Vec<Pack>,
     mods_list: Vec<String>,
     viewed_game: Option<PathBuf>,
     install: Option<Install>,
     picker: Option<(Kind, JoinHandle<Option<PathBuf>>)>,
+    details_for: Option<String>,
+    details_data: Option<content::ProjectDetails>,
+    details_task: Option<JoinHandle<Result<content::ProjectDetails>>>,
+    details_shots: Vec<TextureHandle>,
+    shots_task: Option<JoinHandle<Result<()>>>,
+    shots_rx: Option<mpsc::UnboundedReceiver<(String, image::RgbaImage)>>,
+    versions: Vec<String>,
+    versions_task: Option<JoinHandle<Result<Vec<String>>>>,
+    share_msg: Option<String>,
+    pending_import: Option<Box<share::ImportPlan>>,
 }
 
 impl ModsPage {
@@ -113,18 +230,36 @@ impl ModsPage {
         Self {
             root,
             tab: Tab::default(),
+            target: ModrinthTarget::default(),
             mods: Catalog::default(),
             modpacks: Catalog::default(),
+            resourcepacks: Catalog::default(),
+            shaders: Catalog::default(),
+            featured: Catalog::default(),
             packs,
             mods_list: Vec::new(),
             viewed_game: None,
             install: None,
             picker: None,
+            details_for: None,
+            details_data: None,
+            details_task: None,
+            details_shots: Vec::new(),
+            shots_task: None,
+            shots_rx: None,
+            versions: Vec::new(),
+            versions_task: None,
+            share_msg: None,
+            pending_import: None,
         }
     }
 
     pub fn pack(&self, id: Option<&str>) -> Option<&Pack> {
         self.packs.iter().find(|pack| Some(pack.id.as_str()) == id)
+    }
+
+    pub fn packs(&self) -> &[Pack] {
+        &self.packs
     }
 
     pub fn open_installed(&mut self) {
@@ -141,35 +276,83 @@ impl ModsPage {
             .map(|install| *install.progress.borrow())
     }
 
+    pub fn show_featured(&mut self, ui: &mut Ui, runtime: &Runtime, enabled: bool) -> bool {
+        let p = theme::palette(ui.ctx());
+        let default_target = ModrinthTarget::default();
+        self.featured
+            .load_if_needed(runtime, Kind::Pack, &default_target, FEATURED_PACKS);
+        let Some(results) = &self.featured.results else {
+            return false;
+        };
+        if results.hits.is_empty() {
+            return false;
+        }
+
+        ui.add_space(14.0);
+        let mut browse = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::heading("Discover modpacks", 20.0).color(p.text));
+            browse = ui.button("Browse modpacks").clicked();
+        });
+        ui.add_space(5.0);
+
+        let can_install = enabled && !self.is_busy() && self.root.is_some();
+        let columns = card_columns(ui.available_width());
+        let featured = &results.hits[..columns.min(results.hits.len())];
+        match self
+            .featured
+            .show_cards(ui, featured, Kind::Pack, can_install)
+        {
+            Some((project, CardClick::Install)) => {
+                self.start_pack(runtime, PackSource::Catalog(project));
+                browse = true;
+            }
+            Some((project, CardClick::Details)) => {
+                self.open_details(runtime, &project, Kind::Pack, &default_target)
+            }
+            _ => {}
+        }
+        if browse {
+            self.tab = Tab::Modpacks;
+        }
+        browse
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         runtime: &Runtime,
         game: Option<&Path>,
+        target: &ModrinthTarget,
+        target_label: &str,
         active: Option<&str>,
+        destination: Option<&share::Destination>,
         enabled: bool,
     ) -> Option<Action> {
+        self.target = target.clone();
+        let p = theme::palette(ui.ctx());
+        self.show_details_window(ui.ctx());
+        self.share_setup_ui(ui, runtime, destination, enabled && !self.is_busy());
         let can_install = enabled && !self.is_busy() && self.root.is_some();
         let mut action = None;
-        // pill group; active tab in purple
+        // Tabs fill the selected option with the primary accent.
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
-                (Tab::Mods, "Browse mods"),
-                (Tab::Modpacks, "Browse modpacks"),
+                (Tab::Mods, "Mods"),
+                (Tab::Modpacks, "Modpacks"),
+                (Tab::ResourcePacks, "Resource Packs"),
+                (Tab::Shaders, "Shaders"),
                 (Tab::Installed, "Installed"),
             ] {
                 let selected = self.tab == tab;
                 let pill = Button::new(RichText::new(label).color(if selected {
                     egui::Color32::WHITE
                 } else {
-                    MUTED
+                    p.muted
                 }))
-                .fill(if selected {
-                    ACCENT
-                } else {
-                    theme::GLASS_ELEVATED
-                })
-                .stroke(egui::Stroke::new(1.0_f32, theme::GLASS_BORDER))
+                .fill(if selected { p.accent } else { p.elevated })
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
                 .corner_radius(255);
                 if ui.add(pill).clicked() {
                     self.tab = tab;
@@ -181,17 +364,25 @@ impl ModsPage {
             ui.set_min_width(ui.available_width());
             match self.tab {
                 Tab::Mods => {
-                    ui.label(RichText::new("Add to your main Fabric installation").strong());
-                    if game.is_none() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::semibold(format!("Target: {target_label}")));
+                        theme::badge_pill(
+                            ui,
+                            &format!("{} · {}", target.mc_version, target.loader.label()),
+                            p.accent_icon,
+                        );
+                    });
+                    if game.is_none() || !target.loader.is_modded() {
                         ui.label(
                             RichText::new(
-                                "Set up Fabric for Minecraft 1.21.1 to install individual mods.",
+                                "Select a modded instance (Fabric, Quilt, Forge, NeoForge) or set up Fabric to install individual mods.",
                             )
-                            .color(MUTED),
+                            .color(p.muted),
                         );
-                        if ui
-                            .add_enabled(can_install, primary_button("Set up Fabric"))
-                            .clicked()
+                        if game.is_none()
+                            && ui
+                                .add_enabled(can_install, primary_button("Set up Fabric"))
+                                .clicked()
                         {
                             action = Some(Action::SetupFabric);
                         }
@@ -203,14 +394,14 @@ impl ModsPage {
                     }
                 }
                 Tab::Modpacks => {
-                    ui.label(
-                        RichText::new("Each pack gets its own mods, settings, and worlds").strong(),
-                    );
+                    ui.label(theme::semibold(
+                        "Each modpack gets its own isolated mods, settings, and worlds",
+                    ));
                     ui.label(
                         RichText::new(
-                            "Minecraft 1.21.1 · Fabric or Vanilla · Required client files",
+                            "Browse Modrinth modpacks or import a local .mrpack archive.",
                         )
-                        .color(MUTED),
+                        .color(p.muted),
                     );
                     if ui
                         .add_enabled(can_install, Button::new("Import .mrpack"))
@@ -219,8 +410,34 @@ impl ModsPage {
                         self.pick(runtime, Kind::Pack);
                     }
                 }
+                Tab::ResourcePacks => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::semibold(format!(
+                            "Resource Packs for {target_label}"
+                        )));
+                        theme::badge_pill(ui, &target.mc_version, p.accent_icon);
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Installed directly into the selected setup's resourcepacks folder.",
+                        )
+                        .color(p.muted),
+                    );
+                }
+                Tab::Shaders => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::semibold(format!("Shader Packs for {target_label}")));
+                        theme::badge_pill(ui, &target.mc_version, p.accent_icon);
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Installed into shaderpacks (requires Iris or Oculus mod in your setup).",
+                        )
+                        .color(p.muted),
+                    );
+                }
                 Tab::Installed => {
-                    ui.label(RichText::new("Installed modpacks").strong());
+                    ui.label(theme::semibold("Installed modpacks"));
                     if active.is_some()
                         && ui
                             .add_enabled(can_install, Button::new("Use main installation"))
@@ -232,7 +449,7 @@ impl ModsPage {
             }
             if let Some(progress) = self.progress() {
                 if progress.total == 0 {
-                    ui.label(RichText::new(progress.label).color(ACCENT));
+                    ui.label(RichText::new(progress.label).color(p.accent_icon));
                 } else {
                     ui.add(
                         ProgressBar::new(progress.done as f32 / progress.total as f32).text(
@@ -248,19 +465,35 @@ impl ModsPage {
 
         if let Some(kind) = self.tab.kind() {
             let install_project = match kind {
-                Kind::Mod => self
-                    .mods
-                    .show(ui, runtime, kind, can_install && game.is_some()),
-                Kind::Pack => self.modpacks.show(ui, runtime, kind, can_install),
+                Kind::Mod => self.mods.show(
+                    ui,
+                    runtime,
+                    kind,
+                    target,
+                    can_install && game.is_some() && target.loader.is_modded(),
+                ),
+                Kind::Pack => self.modpacks.show(ui, runtime, kind, target, can_install),
+                Kind::ResourcePack => self.resourcepacks.show(
+                    ui,
+                    runtime,
+                    kind,
+                    target,
+                    can_install && game.is_some(),
+                ),
+                Kind::Shader => {
+                    self.shaders
+                        .show(ui, runtime, kind, target, can_install && game.is_some())
+                }
             };
             if let Some(project) = install_project {
                 match kind {
-                    Kind::Mod => {
+                    Kind::Mod | Kind::ResourcePack | Kind::Shader => {
                         let Some(game) = game.map(Path::to_owned) else {
                             return action;
                         };
+                        let target_owned = target.clone();
                         self.start(runtime, move |report| async move {
-                            content::install_mod(project, game, report)
+                            content::install_content_for(project, kind, target_owned, game, report)
                                 .await
                                 .map(Completion::Imported)
                         });
@@ -270,12 +503,14 @@ impl ModsPage {
             }
         } else {
             if self.packs.is_empty() {
-                ui.label(RichText::new("Browse or import a modpack to add it here.").color(MUTED));
+                ui.label(
+                    RichText::new("Browse or import a modpack to add it here.").color(p.muted),
+                );
             }
             for pack in &self.packs {
                 theme::glass_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(&pack.name).size(18.0).strong());
+                    ui.label(theme::heading(&pack.name, 18.0));
                     let loader = if pack.loader.is_some() {
                         format!("Fabric {}", pack.loader_name())
                     } else {
@@ -286,7 +521,7 @@ impl ModsPage {
                             "{}  ·  Minecraft 1.21.1  ·  {loader}",
                             pack.release
                         ))
-                        .color(MUTED),
+                        .color(p.muted),
                     );
                     let selected = Some(pack.id.as_str()) == active;
                     let label = if selected {
@@ -309,7 +544,7 @@ impl ModsPage {
             theme::glass_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Main installation mods").strong());
+                    ui.label(theme::semibold("Installed mods in active setup"));
                     if ui
                         .add_enabled(game.is_some(), Button::new("Refresh"))
                         .clicked()
@@ -318,7 +553,7 @@ impl ModsPage {
                     }
                 });
                 if self.mods_list.is_empty() {
-                    ui.label(RichText::new("Installed Fabric mods will appear here.").color(MUTED));
+                    ui.label(RichText::new("Installed mods will appear here.").color(p.muted));
                 }
                 for name in &self.mods_list {
                     ui.label(name);
@@ -335,8 +570,10 @@ impl ModsPage {
 
     fn pick(&mut self, runtime: &Runtime, kind: Kind) {
         let (label, extension) = match kind {
-            Kind::Mod => ("Fabric mod", "jar"),
+            Kind::Mod => ("Mod JAR", "jar"),
             Kind::Pack => ("Modrinth modpack", "mrpack"),
+            Kind::ResourcePack => ("Resource pack", "zip"),
+            Kind::Shader => ("Shader pack", "zip"),
         };
         self.picker = Some((
             kind,
@@ -378,9 +615,21 @@ impl ModsPage {
         ctx: &Context,
         runtime: &Runtime,
         game: Option<&Path>,
+        destination: Option<&share::Destination>,
     ) -> Option<Result<String>> {
+        if self
+            .pending_import
+            .as_ref()
+            .is_some_and(|plan| Some(&plan.destination) != destination)
+        {
+            self.pending_import = None;
+        }
+        self.poll_details(ctx, runtime);
         self.mods.poll(ctx, runtime);
         self.modpacks.poll(ctx, runtime);
+        self.resourcepacks.poll(ctx, runtime);
+        self.shaders.poll(ctx, runtime);
+        self.featured.poll(ctx, runtime);
         if let Some((_, picker)) = &self.picker {
             if !picker.is_finished() {
                 ctx.request_repaint_after(Duration::from_millis(120));
@@ -390,14 +639,21 @@ impl ModsPage {
             match runtime.block_on(picker) {
                 Ok(Some(path)) => match kind {
                     Kind::Mod => {
-                        let game = game?.to_owned();
-                        self.start(runtime, |_| async move {
-                            content::import_mod(path, game)
-                                .await
-                                .map(Completion::Imported)
-                        });
+                        if let Some(game) = game {
+                            let game = game.to_owned();
+                            self.start(runtime, |_| async move {
+                                content::import_mod(path, game)
+                                    .await
+                                    .map(Completion::Imported)
+                            });
+                        } else {
+                            return Some(Err(anyhow::anyhow!(
+                                "Select a modded instance before importing a local mod."
+                            )));
+                        }
                     }
                     Kind::Pack => self.start_pack(runtime, PackSource::Local(path)),
+                    Kind::ResourcePack | Kind::Shader => {}
                 },
                 Ok(None) => {}
                 Err(error) => {
@@ -417,24 +673,36 @@ impl ModsPage {
             .context("Content installation stopped.")
             .and_then(|result| result);
         ctx.request_repaint();
-        Some(result.map(|completion| {
-            self.tab = Tab::Installed;
-            match completion {
-                Completion::Imported(message) => {
-                    self.refresh_mods(game);
-                    message
-                }
-                Completion::Pack(pack) => {
-                    let message = format!("Installed {}. Select it to play.", pack.name);
-                    self.packs.push(pack);
-                    self.packs.sort_by(|first, second| {
-                        first
-                            .name
-                            .cmp(&second.name)
-                            .then(first.release.cmp(&second.release))
-                    });
-                    message
-                }
+        let completion = match result {
+            Ok(Completion::SharePreview(plan)) => {
+                self.pending_import = plan.filter(|plan| Some(&plan.destination) == destination);
+                return None;
+            }
+            Ok(completion) => completion,
+            Err(error) => return Some(Err(error)),
+        };
+        self.tab = Tab::Installed;
+        Some(Ok(match completion {
+            Completion::SharePreview(_) => unreachable!(),
+            Completion::Shared(message) => {
+                self.refresh_mods(game);
+                self.share_msg = Some(message.clone());
+                message
+            }
+            Completion::Imported(message) => {
+                self.refresh_mods(game);
+                message
+            }
+            Completion::Pack(pack) => {
+                let message = format!("Installed {}. Select it to play.", pack.name);
+                self.packs.push(pack);
+                self.packs.sort_by(|first, second| {
+                    first
+                        .name
+                        .cmp(&second.name)
+                        .then(first.release.cmp(&second.release))
+                });
+                message
             }
         }))
     }
@@ -446,16 +714,17 @@ impl Catalog {
         ui: &mut Ui,
         runtime: &Runtime,
         kind: Kind,
+        target: &ModrinthTarget,
         enabled: bool,
     ) -> Option<Project> {
-        if self.results.is_none() && self.error.is_none() && self.task.is_none() {
-            self.request(runtime, kind, 0);
-        }
+        let p = theme::palette(ui.ctx());
+        self.load_if_needed(runtime, kind, target, content::PAGE_SIZE);
         ui.add_space(12.0);
-        let hint = if kind == Kind::Mod {
-            "Search Modrinth mods"
-        } else {
-            "Search Modrinth modpacks"
+        let hint = match kind {
+            Kind::Mod => "Search Modrinth mods",
+            Kind::Pack => "Search Modrinth modpacks",
+            Kind::ResourcePack => "Search Modrinth resource packs",
+            Kind::Shader => "Search Modrinth shaders",
         };
         let mut submit = false;
         ui.horizontal_wrapped(|ui| {
@@ -465,49 +734,50 @@ impl Catalog {
                     .desired_width((ui.available_width() - 100.0).clamp(165.0, 340.0))
                     .char_limit(100),
             );
+            if input.changed() {
+                self.last_edit = Some(std::time::Instant::now());
+            }
             submit = ui.button("Search").clicked()
                 || (input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
         });
+        if let Some(edited) = self.last_edit {
+            if edited.elapsed() >= Duration::from_millis(320) {
+                submit = true;
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+        }
         if submit {
-            self.request(runtime, kind, 0);
+            self.request(runtime, kind, target, 0, content::PAGE_SIZE);
         }
         if let Some(error) = &self.error {
-            ui.label(RichText::new(error).color(ERROR));
+            ui.label(RichText::new(error).color(p.error));
         }
         if self.task.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Searching Modrinth…").color(MUTED));
+                ui.label(RichText::new("Searching Modrinth…").color(p.muted));
             });
         }
         let results = self.results.as_ref()?;
         if results.hits.is_empty() {
-            ui.label(RichText::new("No compatible results. Try a different search.").color(MUTED));
+            ui.label(
+                RichText::new("No compatible results. Try a different search.").color(p.muted),
+            );
             return None;
         }
-        let mut selected = None;
-        for project in &results.hits {
-            theme::glass_card(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new(&project.title).strong().size(17.0));
-                ui.label(RichText::new(&project.description).color(MUTED));
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(enabled, primary_button("Install")).clicked() {
-                        selected = Some(project.clone());
-                    }
-                    if let Some(slug) = &project.slug {
-                        let url = format!("https://modrinth.com/{}/{}", kind.name(), slug);
-                        ui.hyperlink_to("Modrinth", url);
-                    }
-                    ui.label(
-                        RichText::new(format!("by {}", project.author))
-                            .small()
-                            .color(MUTED),
-                    );
-                });
-            });
-        }
+        ui.add_space(7.0);
+        let clicked = self.show_cards(ui, &results.hits, kind, enabled);
+        ui.add_space(7.0);
         let mut page = None;
+        let selected = match clicked {
+            Some((project, CardClick::Install)) => Some(project),
+            Some((project, CardClick::Details)) => {
+                self.details_request = Some((project, kind));
+                None
+            }
+            _ => None,
+        };
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.offset > 0, Button::new("Previous"))
@@ -526,8 +796,530 @@ impl Catalog {
             }
         });
         if let Some(page) = page {
-            self.request(runtime, kind, page);
+            self.request(runtime, kind, target, page, content::PAGE_SIZE);
         }
         selected
+    }
+
+    fn show_cards(
+        &self,
+        ui: &mut Ui,
+        projects: &[Project],
+        kind: Kind,
+        enabled: bool,
+    ) -> Option<(Project, CardClick)> {
+        let width = ui.available_width();
+        let columns = card_columns(width);
+        let card_width = ((width + CARD_GAP) / columns as f32 - CARD_GAP).floor();
+        let mut selected = None;
+        for row in projects.chunks(columns) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = CARD_GAP;
+                for project in row {
+                    let cover = project.preview_url().and_then(|url| self.artwork.get(url));
+                    let icon = project
+                        .icon_url
+                        .as_ref()
+                        .and_then(|url| self.artwork.get(url));
+                    ui.push_id(&project.project_id, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(card_width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                let click = project_card(
+                                    ui, project, kind, card_width, cover, icon, enabled,
+                                );
+                                if click != CardClick::None {
+                                    selected = Some((project.clone(), click));
+                                }
+                            },
+                        );
+                    });
+                }
+            });
+            ui.add_space(5.0);
+        }
+        selected
+    }
+}
+
+fn card_columns(width: f32) -> usize {
+    const MIN_CARD_WIDTH: f32 = 245.0;
+    (((width + CARD_GAP) / (MIN_CARD_WIDTH + CARD_GAP)) as usize).clamp(1, FEATURED_PACKS)
+}
+
+fn project_card(
+    ui: &mut Ui,
+    project: &Project,
+    kind: Kind,
+    width: f32,
+    cover: Option<&TextureHandle>,
+    icon: Option<&TextureHandle>,
+    enabled: bool,
+) -> CardClick {
+    let p = theme::palette(ui.ctx());
+    let inner_width = width - 2.0;
+    theme::glass_for(ui.ctx())
+        .inner_margin(0)
+        .show(ui, |ui| {
+            ui.set_width(inner_width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            project_cover(ui, project, cover, icon, inner_width);
+
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(13, 12))
+                .show(ui, |ui| {
+                    ui.set_width(inner_width - 26.0);
+                    ui.add(
+                        egui::Label::new(theme::semibold(&project.title).size(17.0).color(p.text))
+                            .truncate(),
+                    )
+                    .on_hover_text(&project.title);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("by {}", project.author))
+                                .small()
+                                .color(p.muted),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(6.0);
+                    let mut description = egui::text::LayoutJob::simple(
+                        project.description.clone(),
+                        egui::FontId::proportional(13.5),
+                        p.muted,
+                        ui.available_width(),
+                    );
+                    description.wrap.max_rows = 2;
+                    ui.allocate_ui(egui::vec2(ui.available_width(), 36.0), |ui| {
+                        ui.set_min_height(36.0);
+                        ui.add(egui::Label::new(description).selectable(false))
+                            .on_hover_text(&project.description);
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let install = ui.add_enabled(enabled, primary_button("Install")).clicked();
+                        let details = ui.button("Details").clicked();
+                        if let Some(slug) = &project.slug {
+                            let url = format!("https://modrinth.com/{}/{}", kind.name(), slug);
+                            ui.hyperlink_to("Modrinth", url);
+                        }
+                        if install {
+                            CardClick::Install
+                        } else if details {
+                            CardClick::Details
+                        } else {
+                            CardClick::None
+                        }
+                    })
+                    .inner
+                })
+                .inner
+        })
+        .inner
+}
+
+fn project_cover(
+    ui: &mut Ui,
+    project: &Project,
+    cover: Option<&TextureHandle>,
+    icon: Option<&TextureHandle>,
+    width: f32,
+) {
+    let p = theme::palette(ui.ctx());
+    // Keep the same image area while artwork arrives and when it is unavailable.
+    let height = (width * 0.52).clamp(120.0, 200.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let corners = egui::CornerRadius {
+        nw: theme::CARD_RADIUS - 1,
+        ne: theme::CARD_RADIUS - 1,
+        ..egui::CornerRadius::ZERO
+    };
+    let accent = project.color.map_or(p.accent_icon, |rgb| {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        egui::Color32::from_rgb(r, g, b)
+    });
+    ui.painter()
+        .rect_filled(rect, corners, p.elevated.lerp_to_gamma(accent, 0.30));
+    if let Some(cover) = cover {
+        let ratio = cover.aspect_ratio() / (width / height);
+        let crop = egui::vec2((1.0 / ratio).min(1.0), ratio.min(1.0));
+        egui::Image::from_texture(cover)
+            .uv(egui::Rect::from_center_size(egui::pos2(0.5, 0.5), crop))
+            .corner_radius(corners)
+            .paint_at(ui, rect);
+    }
+
+    let size = if cover.is_some() { 48.0 } else { height * 0.71 };
+    let center = if cover.is_some() {
+        rect.left_bottom() + egui::vec2(12.0 + size / 2.0, -12.0 - size / 2.0)
+    } else {
+        rect.center()
+    };
+    let badge = egui::Rect::from_center_size(center, egui::Vec2::splat(size));
+    ui.painter().rect_filled(badge, 10, p.panel);
+    if let Some(icon) = icon {
+        let image_size = icon.size_vec2();
+        let fitted = image_size * ((size - 4.0) / image_size.max_elem());
+        egui::Image::from_texture(icon)
+            .corner_radius(8)
+            .paint_at(ui, egui::Rect::from_center_size(center, fitted));
+    } else {
+        theme::icon(ui.painter(), center, theme::Icon::Mods, p.accent_icon);
+    }
+}
+
+impl ModsPage {
+    fn open_details(
+        &mut self,
+        runtime: &Runtime,
+        project: &Project,
+        kind: Kind,
+        target: &ModrinthTarget,
+    ) {
+        if let Some(task) = self.details_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.versions_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.shots_task.take() {
+            task.abort();
+        }
+        self.shots_rx = None;
+        self.details_for = Some(project.project_id.clone());
+        self.details_data = None;
+        self.details_shots.clear();
+        self.versions.clear();
+        let id = project.project_id.clone();
+        self.details_task = Some(runtime.spawn(content::project_details(id.clone())));
+        let target_owned = target.clone();
+        self.versions_task =
+            Some(runtime.spawn(async move {
+                content::compatible_versions_for(id, kind, target_owned).await
+            }));
+    }
+
+    fn poll_details(&mut self, ctx: &Context, runtime: &Runtime) {
+        // drain detail requests from catalogs
+        let mut requests = Vec::new();
+        for catalog in [
+            &mut self.mods,
+            &mut self.modpacks,
+            &mut self.resourcepacks,
+            &mut self.shaders,
+            &mut self.featured,
+        ] {
+            if let Some(req) = catalog.details_request.take() {
+                requests.push(req);
+            }
+        }
+        let target = self.target.clone();
+        for (project, kind) in requests {
+            self.open_details(runtime, &project, kind, &target);
+        }
+        if let Some(task) = &self.details_task
+            && task.is_finished()
+        {
+            let task = self.details_task.take().unwrap();
+            match runtime.block_on(task) {
+                Ok(Ok(details)) => {
+                    let urls: Vec<String> = details
+                        .gallery
+                        .iter()
+                        .filter(|item| !item.url.is_empty())
+                        .map(|item| item.url.clone())
+                        .collect();
+                    if !urls.is_empty() {
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        let ctx2 = ctx.clone();
+                        let shots_task = runtime.spawn(content::load_project_artwork(
+                            urls,
+                            move |url, image| {
+                                let _ = tx.send((url, image));
+                                ctx2.request_repaint();
+                            },
+                        ));
+                        self.shots_task = Some(shots_task);
+                        self.shots_rx = Some(rx);
+                    }
+                    self.details_data = Some(details);
+                }
+                Ok(Err(_)) | Err(_) => self.details_data = None,
+            }
+            ctx.request_repaint();
+        }
+        if let Some(task) = &self.versions_task
+            && task.is_finished()
+        {
+            let task = self.versions_task.take().unwrap();
+            if let Ok(Ok(versions)) = runtime.block_on(task) {
+                self.versions = versions;
+            }
+        }
+        if let Some(rx) = &mut self.shots_rx {
+            while let Ok((_url, image)) = rx.try_recv() {
+                let size = [image.width() as usize, image.height() as usize];
+                let texture = ctx.load_texture(
+                    format!("shot-{}", self.details_shots.len()),
+                    egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.details_shots.push(texture);
+            }
+            if rx.is_closed() && rx.is_empty() {
+                self.shots_rx = None;
+            }
+        }
+    }
+
+    fn show_details_window(&mut self, ctx: &Context) {
+        let Some(_id) = &self.details_for else { return };
+        let p = theme::palette(ctx);
+        let mut close = false;
+        egui::Window::new("Modrinth project")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                if let Some(details) = &self.details_data {
+                    ui.heading(&details.title);
+                    ui.label(RichText::new(&details.description).color(p.muted));
+                    ui.add_space(6.0);
+                    ui.label(format!("Downloads: {}", details.downloads));
+                    if let Some(updated) = &details.updated {
+                        ui.label(
+                            RichText::new(format!("Updated {updated}"))
+                                .color(p.muted)
+                                .size(12.0),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold(format!(
+                        "Compatible Minecraft {} versions",
+                        self.target.mc_version
+                    )));
+                    let versions = if !self.versions.is_empty() {
+                        &self.versions
+                    } else {
+                        &details.game_versions
+                    };
+                    if versions.is_empty() {
+                        ui.label(RichText::new("…").color(p.muted));
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                versions
+                                    .iter()
+                                    .take(8)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            )
+                            .color(p.muted),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(format!("Loaders: {}", details.loaders.join(", ")))
+                            .color(p.muted)
+                            .size(12.0),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Dependencies"));
+                    let required: Vec<_> = details
+                        .dependencies
+                        .iter()
+                        .filter(|d| d.dependency_type == "required")
+                        .collect();
+                    if required.is_empty() {
+                        ui.label(RichText::new("No required dependencies.").color(p.muted));
+                    } else {
+                        for dep in required {
+                            let name = dep
+                                .file_name
+                                .clone()
+                                .or_else(|| dep.project_id.clone())
+                                .unwrap_or_else(|| "unknown".into());
+                            ui.label(format!("• {name} (required)"));
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Screenshots"));
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for shot in &self.details_shots {
+                                ui.add(
+                                    egui::Image::from_texture(shot)
+                                        .max_size(egui::vec2(240.0, 150.0))
+                                        .corner_radius(8),
+                                );
+                                ui.add_space(6.0);
+                            }
+                        });
+                    });
+                } else {
+                    ui.label(RichText::new("Loading…").color(p.muted));
+                }
+                ui.add_space(8.0);
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        if close {
+            if let Some(task) = self.details_task.take() {
+                task.abort();
+            }
+            if let Some(task) = self.versions_task.take() {
+                task.abort();
+            }
+            if let Some(task) = self.shots_task.take() {
+                task.abort();
+            }
+            self.shots_rx = None;
+            self.details_for = None;
+            self.details_data = None;
+            self.details_shots.clear();
+        }
+    }
+
+    fn share_setup_ui(
+        &mut self,
+        ui: &mut Ui,
+        runtime: &Runtime,
+        destination: Option<&share::Destination>,
+        enabled: bool,
+    ) {
+        let p = theme::palette(ui.ctx());
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(theme::heading("Share setup", 18.0));
+            let Some(destination) = destination else {
+                ui.label(
+                    RichText::new("Select an offline Fabric setup for Minecraft 1.21.1 to share.")
+                        .color(p.muted),
+                );
+                return;
+            };
+            ui.label(theme::semibold(format!(
+                "Selected setup · {} · Fabric 1.21.1",
+                destination.name
+            )));
+            ui.label(RichText::new(destination.game.display().to_string()).color(p.muted));
+            ui.horizontal_wrapped(|ui| {
+                let available = enabled && self.pending_import.is_none();
+                if ui
+                    .add_enabled(available, Button::new("Export setup…"))
+                    .clicked()
+                    && let Some(mut path) = rfd::FileDialog::new()
+                        .add_filter("Nebula setup", &[share::SETUP_EXTENSION])
+                        .set_file_name("setup.nebula-setup")
+                        .save_file()
+                {
+                    if path
+                        .extension()
+                        .is_none_or(|ext| ext != share::SETUP_EXTENSION)
+                    {
+                        path.set_extension(share::SETUP_EXTENSION);
+                    }
+                    self.share_msg = Some(match share::export_manifest(destination, &path) {
+                        Ok(count) => {
+                            format!("Exported {count} mod listing(s) to {}.", path.display())
+                        }
+                        Err(error) => format!("Export failed: {error:#}"),
+                    });
+                }
+                if ui
+                    .add_enabled(available, Button::new("Import setup…"))
+                    .clicked()
+                {
+                    let destination = destination.clone();
+                    self.share_msg = None;
+                    self.start(runtime, move |progress| async move {
+                        let selected = rfd::AsyncFileDialog::new()
+                            .add_filter("Nebula setup", &[share::SETUP_EXTENSION])
+                            .pick_file()
+                            .await;
+                        let Some(path) = selected else {
+                            return Ok(Completion::SharePreview(None));
+                        };
+                        let plan = share::plan_import(path.path(), destination, progress)
+                            .await
+                            .context("Could not preview shared setup.")?;
+                        Ok(Completion::SharePreview(Some(Box::new(plan))))
+                    });
+                }
+                if share::has_backup(&destination.game)
+                    && ui
+                        .add_enabled(
+                            available && !self.is_busy(),
+                            Button::new("Restore previous setup"),
+                        )
+                        .clicked()
+                {
+                    let game = destination.game.clone();
+                    self.share_msg = None;
+                    self.start(runtime, move |_| async move {
+                        tokio::task::spawn_blocking(move || share::restore_setup(&game))
+                            .await?
+                            .context("Could not restore previous setup.")?;
+                        Ok(Completion::Shared("Restored previous setup.".to_owned()))
+                    });
+                }
+            });
+            if let Some(msg) = &self.share_msg {
+                ui.label(RichText::new(msg).color(p.accent_icon));
+            }
+            let Some(plan) = self
+                .pending_import
+                .as_ref()
+                .filter(|plan| &plan.destination == destination)
+            else {
+                return;
+            };
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "Review import · {} → {}",
+                    plan.source, destination.name
+                ))
+                .strong(),
+            );
+            ui.label(
+                "Unlisted mods will stay installed. Apply saves a backup of the current mods.",
+            );
+            for change in &plan.changes {
+                ui.label(change);
+            }
+            if plan.changes.is_empty() {
+                ui.label("No Modrinth changes to apply.");
+            }
+            if !plan.missing_local.is_empty() {
+                ui.label(
+                    RichText::new("Add these local mods manually to the destination’s mods folder")
+                        .strong(),
+                );
+                for filename in &plan.missing_local {
+                    ui.label(filename);
+                }
+            }
+            let has_changes = !plan.changes.is_empty();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(enabled && has_changes, primary_button("Apply changes"))
+                    .clicked()
+                    && let Some(plan) = self.pending_import.take()
+                {
+                    self.start(runtime, move |progress| async move {
+                        share::apply_import(*plan, progress)
+                            .await
+                            .context("Could not apply shared setup.")
+                            .map(Completion::Shared)
+                    });
+                }
+                if ui.button("Cancel").clicked() {
+                    self.pending_import = None;
+                }
+            });
+        });
     }
 }

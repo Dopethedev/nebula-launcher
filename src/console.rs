@@ -1,0 +1,412 @@
+//! Live virtualized Minecraft game console and smart crash analyzer
+//! (masks sensitive session tokens, formats hex exit codes, diagnoses common crashes).
+
+use std::{
+    collections::VecDeque,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::Child,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use eframe::egui::{self, Button, RichText, ScrollArea, TextEdit, Ui};
+
+use crate::theme;
+
+const MAX_LINES: usize = 5000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogLine {
+    pub text: String,
+    pub level: LogLevel,
+}
+
+#[derive(Clone, Default)]
+pub struct LogBuffer {
+    lines: Arc<Mutex<VecDeque<LogLine>>>,
+}
+
+impl LogBuffer {
+    pub fn push_raw(&self, raw: &str) {
+        let masked = mask_sensitive(raw);
+        let level = detect_level(&masked);
+        let mut guard = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.len() >= MAX_LINES {
+            guard.pop_front();
+        }
+        guard.push_back(LogLine {
+            text: masked,
+            level,
+        });
+    }
+
+    pub fn push_launcher(&self, msg: &str) {
+        self.push_raw(&format!("[Nebula] {msg}"));
+    }
+
+    pub fn snapshot(&self) -> Vec<LogLine> {
+        self.lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn clear(&self) {
+        self.lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub fn full_text(&self) -> String {
+        let guard = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Attach background reader threads to a spawned Minecraft process's piped stdout/stderr.
+pub fn attach_child_logs(child: &mut Child, buffer: &LogBuffer, ctx: Option<egui::Context>) {
+    if let Some(stdout) = child.stdout.take() {
+        let buf = buffer.clone();
+        let ctx_clone = ctx.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                buf.push_raw(&line);
+                if let Some(c) = &ctx_clone {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let buf = buffer.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stderr);
+            for line in reader.lines().map_while(Result::ok) {
+                buf.push_raw(&line);
+                if let Some(c) = &ctx {
+                    c.request_repaint();
+                }
+            }
+        });
+    }
+}
+
+pub fn mask_sensitive(line: &str) -> String {
+    let mut out = line.to_owned();
+    for marker in ["--accessToken ", "--accessToken=", "XBL3.0 x="] {
+        if let Some(pos) = out.find(marker) {
+            let start = pos + marker.len();
+            let end = out[start..]
+                .find(char::is_whitespace)
+                .map(|i| start + i)
+                .unwrap_or(out.len());
+            out.replace_range(start..end, "<redacted>");
+        }
+    }
+    if let Some(pos) = out.find("Session ID is token:") {
+        let start = pos + "Session ID is token:".len();
+        let end = out[start..]
+            .find(|c: char| c.is_whitespace() || c == ')')
+            .map(|i| start + i)
+            .unwrap_or(out.len());
+        out.replace_range(start..end, "<redacted>");
+    }
+    out
+}
+
+fn detect_level(line: &str) -> LogLevel {
+    if line.contains("/ERROR]")
+        || line.contains("/FATAL]")
+        || line.contains("Exception")
+        || line.contains("Caused by:")
+        || line.contains("ERROR")
+    {
+        LogLevel::Error
+    } else if line.contains("/WARN]") || line.contains("WARNING") {
+        LogLevel::Warn
+    } else if line.contains("/DEBUG]") || line.contains("/TRACE]") {
+        LogLevel::Debug
+    } else {
+        LogLevel::Info
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CrashDiagnosis {
+    pub title: String,
+    pub suggestion: String,
+}
+
+pub fn format_exit_code(status: std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exit code {code} (0x{:08X})", code as u32),
+        None => format!("signal ({status})"),
+    }
+}
+
+pub fn analyze_crash(lines: &[LogLine]) -> Vec<CrashDiagnosis> {
+    let joined: String = lines
+        .iter()
+        .rev()
+        .take(250)
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let lower = joined.to_ascii_lowercase();
+    let mut findings = Vec::new();
+
+    if lower.contains("outofmemoryerror") || lower.contains("insufficient memory") {
+        findings.push(CrashDiagnosis {
+            title: "Out of Memory (RAM exhausted)".to_owned(),
+            suggestion: "Increase allocated RAM for this setup in its card or Settings (e.g. 4–6 GB for modpacks).".to_owned(),
+        });
+    }
+    if lower.contains("unsupportedclassversionerror") || lower.contains("class file version") {
+        findings.push(CrashDiagnosis {
+            title: "Incompatible Java Version".to_owned(),
+            suggestion: "This Minecraft or mod version needs a different Java release (Java 8 for ≤1.16.5, Java 17 for 1.17–1.20.4, Java 21 for ≥1.20.5). Clear Java override or run Repair.".to_owned(),
+        });
+    }
+    if lower.contains("modresolutionexception")
+        || lower.contains("missing or unsupported mandatory dependencies")
+        || lower.contains("requires any version of")
+    {
+        findings.push(CrashDiagnosis {
+            title: "Missing Mod Dependency".to_owned(),
+            suggestion: "Check the highlighted error lines for the missing mod (such as Fabric API or a library mod) and install it from Mods.".to_owned(),
+        });
+    }
+    if lower.contains("duplicate mods") || lower.contains("provides the same mod") {
+        findings.push(CrashDiagnosis {
+            title: "Duplicate Mod Detected".to_owned(),
+            suggestion: "Remove the older duplicate .jar from the instance's mods folder."
+                .to_owned(),
+        });
+    }
+    if lower.contains("glfw error")
+        || lower.contains("pixel format not accelerated")
+        || lower.contains("exception_access_violation")
+    {
+        findings.push(CrashDiagnosis {
+            title: "Graphics / OpenGL Driver Fault".to_owned(),
+            suggestion: "Update your GPU drivers or disable incompatible shader/rendering mods."
+                .to_owned(),
+        });
+    }
+    findings
+}
+
+pub struct ConsoleState {
+    search: String,
+    show_info: bool,
+    show_warn: bool,
+    show_error: bool,
+    show_debug: bool,
+    auto_scroll: bool,
+    pub last_crash: Option<(String, Vec<CrashDiagnosis>)>,
+}
+
+impl Default for ConsoleState {
+    fn default() -> Self {
+        Self {
+            search: String::new(),
+            show_info: true,
+            show_warn: true,
+            show_error: true,
+            show_debug: true,
+            auto_scroll: true,
+            last_crash: None,
+        }
+    }
+}
+
+impl ConsoleState {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        buffer: &LogBuffer,
+        is_running: bool,
+        latest_log: Option<&Path>,
+    ) {
+        let p = theme::palette(ui.ctx());
+        let all_lines = buffer.snapshot();
+
+        let mut dismiss_crash = false;
+        if let Some((code_text, diagnoses)) = &self.last_crash {
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        theme::bold(format!("Last game exit: {code_text}"))
+                            .size(16.0)
+                            .color(p.error),
+                    );
+                    if ui.button("Dismiss").clicked() {
+                        dismiss_crash = true;
+                    }
+                });
+                if diagnoses.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "Inspect the filtered ERROR lines below or open latest.log for details.",
+                        )
+                        .color(p.muted),
+                    );
+                } else {
+                    for d in diagnoses {
+                        ui.add_space(4.0);
+                        ui.label(theme::semibold(&d.title).color(p.warn));
+                        ui.label(RichText::new(&d.suggestion).color(p.muted));
+                    }
+                }
+            });
+            ui.add_space(8.0);
+        }
+        if dismiss_crash {
+            self.last_crash = None;
+        }
+
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::heading("Live Game Console", 18.0));
+                if is_running {
+                    theme::badge_pill(ui, "LIVE", p.online);
+                } else {
+                    theme::badge_pill(ui, "IDLE", p.muted);
+                }
+                ui.add_space(8.0);
+                ui.add(
+                    TextEdit::singleline(&mut self.search)
+                        .hint_text("Filter logs…")
+                        .desired_width(210.0),
+                );
+                ui.toggle_value(&mut self.show_info, "Info");
+                ui.toggle_value(&mut self.show_warn, "Warn");
+                ui.toggle_value(&mut self.show_error, "Error");
+                ui.toggle_value(&mut self.show_debug, "Debug");
+                ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(Button::new("Copy redacted log")).clicked() {
+                    ui.ctx().copy_text(buffer.full_text());
+                }
+                if ui.add(Button::new("Clear")).clicked() {
+                    buffer.clear();
+                    self.last_crash = None;
+                }
+                if let Some(log) = latest_log
+                    && ui.add(Button::new("Open latest.log")).clicked()
+                {
+                    let _ = std::process::Command::new(if cfg!(target_os = "windows") {
+                        "notepad"
+                    } else {
+                        "xdg-open"
+                    })
+                    .arg(log)
+                    .spawn();
+                }
+            });
+
+            ui.add_space(8.0);
+            let needle = self.search.trim().to_ascii_lowercase();
+            let filtered: Vec<&LogLine> = all_lines
+                .iter()
+                .filter(|line| {
+                    let level_ok = match line.level {
+                        LogLevel::Info => self.show_info,
+                        LogLevel::Warn => self.show_warn,
+                        LogLevel::Error => self.show_error,
+                        LogLevel::Debug => self.show_debug,
+                    };
+                    level_ok
+                        && (needle.is_empty() || line.text.to_ascii_lowercase().contains(&needle))
+                })
+                .collect();
+
+            let row_height = 18.0;
+            egui::Frame::new()
+                .fill(p.sidebar)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(10)
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let height = (ui.available_height() - 20.0).max(280.0);
+                    if filtered.is_empty() {
+                        ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
+                            ui.label(
+                                RichText::new("No console output yet. Launch Minecraft to stream live logs (tokens automatically masked).")
+                                    .color(p.muted),
+                            );
+                        });
+                    } else {
+                        ScrollArea::vertical()
+                            .max_height(height)
+                            .stick_to_bottom(self.auto_scroll)
+                            .show_rows(ui, row_height, filtered.len(), |ui, row_range| {
+                                for idx in row_range {
+                                    let line = filtered[idx];
+                                    let color = match line.level {
+                                        LogLevel::Error => p.error,
+                                        LogLevel::Warn => p.warn,
+                                        LogLevel::Debug => p.muted,
+                                        LogLevel::Info => p.text,
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&line.text)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(color),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                }
+                            });
+                    }
+                });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_sensitive_tokens() {
+        let line = "Args: --username Steve --accessToken super_secret_jwt_123 --userType msa";
+        let masked = mask_sensitive(line);
+        assert!(!masked.contains("super_secret_jwt_123"));
+        assert!(masked.contains("--accessToken <redacted>"));
+    }
+
+    #[test]
+    fn analyzes_common_crashes() {
+        let lines = vec![LogLine {
+            text: "java.lang.OutOfMemoryError: Java heap space".to_owned(),
+            level: LogLevel::Error,
+        }];
+        let diagnoses = analyze_crash(&lines);
+        assert!(diagnoses.iter().any(|d| d.title.contains("Out of Memory")));
+    }
+}

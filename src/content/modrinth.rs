@@ -1,26 +1,32 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet},
     fs,
+    io::Cursor,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::Client;
+use futures_util::{StreamExt, stream};
+use image::{ImageReader, Limits, RgbaImage};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::watch;
 
 use crate::{
     offline::VANILLA_ID,
-    setup::{COMPANION_NAME, Progress, installation_lock},
+    setup::{COMPANION_NAME, Progress, installation_lock, loaders::LoaderKind},
 };
 
-use super::{API, Hashes, client, download, open_archive, portable_name};
+use super::{API, CDN, Hashes, allowed_download, client, download, open_archive, portable_name};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum Kind {
     #[default]
     Mod,
     Pack,
+    ResourcePack,
+    Shader,
 }
 
 impl Kind {
@@ -28,13 +34,26 @@ impl Kind {
         match self {
             Self::Mod => "mod",
             Self::Pack => "modpack",
+            Self::ResourcePack => "resourcepack",
+            Self::Shader => "shader",
         }
     }
 
-    fn loaders(self) -> &'static str {
+    pub fn folder(self) -> &'static str {
         match self {
-            Self::Mod => r#"["fabric"]"#,
-            Self::Pack => r#"["fabric","vanilla"]"#,
+            Self::Mod => "mods",
+            Self::Pack => "packs",
+            Self::ResourcePack => "resourcepacks",
+            Self::Shader => "shaderpacks",
+        }
+    }
+
+    fn loaders(self, loader: LoaderKind) -> String {
+        match self {
+            Self::Mod => format!(r#"["{}"]"#, loader.modrinth_slug()),
+            Self::Pack => r#"["fabric","quilt","forge","neoforge","vanilla"]"#.to_owned(),
+            Self::ResourcePack => r#"["minecraft"]"#.to_owned(),
+            Self::Shader => r#"["iris","optifine","vanilla","minecraft"]"#.to_owned(),
         }
     }
 
@@ -42,6 +61,22 @@ impl Kind {
         match self {
             Self::Mod => ".jar",
             Self::Pack => ".mrpack",
+            Self::ResourcePack | Self::Shader => ".zip",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub mc_version: String,
+    pub loader: LoaderKind,
+}
+
+impl Default for Target {
+    fn default() -> Self {
+        Self {
+            mc_version: VANILLA_ID.to_owned(),
+            loader: LoaderKind::Fabric,
         }
     }
 }
@@ -53,6 +88,20 @@ pub struct Project {
     pub description: String,
     pub author: String,
     pub slug: Option<String>,
+    pub icon_url: Option<String>,
+    pub color: Option<u32>,
+    featured_gallery: Option<String>,
+    gallery: Option<Vec<String>>,
+}
+
+impl Project {
+    pub fn preview_url(&self) -> Option<&str> {
+        self.featured_gallery
+            .as_deref()
+            .into_iter()
+            .chain(self.gallery.iter().flatten().map(String::as_str))
+            .find(|url| !url.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
@@ -63,38 +112,106 @@ pub struct SearchResults {
 
 pub const PAGE_SIZE: usize = 12;
 
-pub async fn search(kind: Kind, query: String, offset: usize) -> Result<SearchResults> {
-    let categories = match kind {
-        Kind::Mod => vec!["categories:fabric"],
-        Kind::Pack => vec!["categories:fabric", "categories:vanilla"],
-    };
-    let facets = serde_json::to_string(&[
-        vec![if kind == Kind::Mod {
-            "project_type:mod"
-        } else {
-            "project_type:modpack"
-        }],
-        vec!["versions:1.21.1"],
-        categories,
-        vec![
-            "client_side:required",
-            "client_side:optional",
-            "client_side:unknown",
-        ],
-    ])?;
+pub async fn search_for(
+    kind: Kind,
+    target: &Target,
+    query: String,
+    offset: usize,
+    limit: usize,
+) -> Result<SearchResults> {
+    let project_type = format!("project_type:{}", kind.name());
+    let version_facet = format!("versions:{}", target.mc_version);
+    let mut facet_groups = vec![vec![project_type], vec![version_facet]];
+    match kind {
+        Kind::Mod => {
+            let cat = if target.loader == LoaderKind::Vanilla {
+                "categories:fabric".to_owned()
+            } else {
+                format!("categories:{}", target.loader.modrinth_slug())
+            };
+            facet_groups.push(vec![cat]);
+        }
+        Kind::Pack => {
+            facet_groups.push(vec![
+                "categories:fabric".to_owned(),
+                "categories:quilt".to_owned(),
+                "categories:forge".to_owned(),
+                "categories:neoforge".to_owned(),
+                "categories:vanilla".to_owned(),
+            ]);
+        }
+        Kind::ResourcePack | Kind::Shader => {}
+    }
+    facet_groups.push(vec![
+        "client_side:required".to_owned(),
+        "client_side:optional".to_owned(),
+        "client_side:unknown".to_owned(),
+    ]);
+    let facets = serde_json::to_string(&facet_groups)?;
     let request = client()?.get(format!("{API}search")).query(&[
         ("query", query),
         ("facets", facets),
-        ("limit", PAGE_SIZE.to_string()),
+        ("limit", limit.to_string()),
         ("offset", offset.to_string()),
     ]);
     read_json(request).await.context("Modrinth search failed.")
 }
 
+pub async fn load_project_artwork(
+    urls: Vec<String>,
+    mut ready: impl FnMut(String, RgbaImage),
+) -> Result<()> {
+    let client = client()?;
+    let mut images = stream::iter(urls)
+        .map(|url| {
+            let client = &client;
+            async move {
+                let image = project_image(client, &url).await;
+                (url, image)
+            }
+        })
+        .buffer_unordered(4);
+    while let Some((url, image)) = images.next().await {
+        if let Ok(image) = image {
+            ready(url, image);
+        }
+    }
+    Ok(())
+}
+
+async fn project_image(client: &Client, url: &str) -> Result<RgbaImage> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    let url = Url::parse(url)?;
+    ensure!(allowed_download(&url) && url.host_str() == Some(CDN));
+    let mut response = client
+        .get(url)
+        .timeout(Duration::from_secs(12))
+        .send()
+        .await?
+        .error_for_status()?;
+    ensure!(response.url().host_str() == Some(CDN));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(bytes.len() + chunk.len() <= MAX_BYTES);
+        bytes.extend_from_slice(&chunk);
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(24 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?;
+    if image.width() > 420 || image.height() > 256 {
+        return Ok(image.thumbnail(420, 256).into_rgba8());
+    }
+    Ok(image.into_rgba8())
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Release {
-    id: String,
-    project_id: String,
+    pub(super) id: String,
+    pub(super) project_id: String,
     pub version_number: String,
     version_type: String,
     game_versions: Vec<String>,
@@ -116,7 +233,7 @@ struct Dependency {
 pub struct ReleaseFile {
     pub filename: String,
     url: String,
-    hashes: Hashes,
+    pub(super) hashes: Hashes,
     primary: bool,
     size: u64,
 }
@@ -149,15 +266,25 @@ impl Release {
         })
     }
 
-    fn compatible(&self, kind: Kind) -> bool {
-        self.game_versions
+    fn compatible_for(&self, kind: Kind, target: &Target) -> bool {
+        let mc_ok = self
+            .game_versions
             .iter()
-            .any(|version| version == VANILLA_ID)
-            && self
+            .any(|version| version == &target.mc_version);
+        let loader_ok = match kind {
+            Kind::Mod => self
                 .loaders
                 .iter()
-                .any(|loader| loader == "fabric" || (kind == Kind::Pack && loader == "vanilla"))
-            && self.file(kind).is_ok()
+                .any(|l| l == target.loader.modrinth_slug()),
+            Kind::Pack => self.loaders.iter().any(|l| {
+                matches!(
+                    l.as_str(),
+                    "fabric" | "quilt" | "forge" | "neoforge" | "vanilla"
+                )
+            }),
+            Kind::ResourcePack | Kind::Shader => true,
+        };
+        mc_ok && loader_ok && self.file(kind).is_ok()
     }
 }
 
@@ -182,20 +309,102 @@ fn project_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
+#[derive(Clone, Deserialize)]
+pub struct GalleryItem {
+    #[serde(default)]
+    pub url: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ProjectDependency {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub dependency_type: String,
+    #[serde(default)]
+    pub file_name: Option<String>,
+}
+
+/// In-app Modrinth project details with screenshots, compatible versions and
+/// dependencies. Fetched on demand; never bundled.
+#[derive(Clone, Deserialize)]
+pub struct ProjectDetails {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub game_versions: Vec<String>,
+    #[serde(default)]
+    pub loaders: Vec<String>,
+    #[serde(default)]
+    pub gallery: Vec<GalleryItem>,
+    #[serde(default)]
+    pub dependencies: Vec<ProjectDependency>,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub updated: Option<String>,
+}
+
+pub async fn project_details(id: String) -> Result<ProjectDetails> {
+    let client = client()?;
+    let id = project_id(&id)?;
+    read_json(client.get(format!("{API}project/{id}"))).await
+}
+
+/// Compatible versions for a project (newest first).
+pub async fn compatible_versions_for(
+    id: String,
+    kind: Kind,
+    target: Target,
+) -> Result<Vec<String>> {
+    let client = client()?;
+    let id = project_id(&id)?;
+    let game_versions = serde_json::to_string(&[&target.mc_version])?;
+    let mut req = client
+        .get(format!("{API}project/{id}/version"))
+        .query(&[("game_versions", game_versions.as_str())]);
+    if matches!(kind, Kind::Mod | Kind::Pack) {
+        let loaders = kind.loaders(target.loader);
+        req = req.query(&[("loaders", loaders.as_str())]);
+    }
+    let releases: Vec<Release> = read_json(req).await?;
+    Ok(releases
+        .into_iter()
+        .filter(|release| release.compatible_for(kind, &target))
+        .map(|release| release.version_number)
+        .collect())
+}
+
 pub async fn best_release(client: &Client, id: &str, kind: Kind) -> Result<Release> {
+    best_release_for(client, id, kind, &Target::default()).await
+}
+
+pub async fn best_release_for(
+    client: &Client,
+    id: &str,
+    kind: Kind,
+    target: &Target,
+) -> Result<Release> {
     let id = project_id(id)?;
-    let request = client.get(format!("{API}project/{id}/version")).query(&[
-        ("loaders", kind.loaders()),
-        ("game_versions", r#"["1.21.1"]"#),
-    ]);
-    let releases: Vec<Release> = read_json(request).await?;
+    let game_versions = serde_json::to_string(&[&target.mc_version])?;
+    let mut req = client
+        .get(format!("{API}project/{id}/version"))
+        .query(&[("game_versions", game_versions.as_str())]);
+    if matches!(kind, Kind::Mod | Kind::Pack) {
+        let loaders = kind.loaders(target.loader);
+        req = req.query(&[("loaders", loaders.as_str())]);
+    }
+    let releases: Vec<Release> = read_json(req).await?;
     let mut compatible = releases
         .into_iter()
-        .filter(|release| release.compatible(kind));
+        .filter(|release| release.compatible_for(kind, target));
     let first = compatible.next().with_context(|| {
         format!(
-            "This {} has no compatible Minecraft {VANILLA_ID} version.",
-            kind.name()
+            "This {} has no compatible Minecraft {} version.",
+            kind.name(),
+            target.mc_version
         )
     })?;
     Ok(if first.version_type == "release" {
@@ -207,19 +416,23 @@ pub async fn best_release(client: &Client, id: &str, kind: Kind) -> Result<Relea
     })
 }
 
-async fn get_release(client: &Client, id: &str) -> Result<Release> {
+pub(super) async fn get_release(client: &Client, id: &str) -> Result<Release> {
     let id = project_id(id)?;
-    read_json(client.get(format!("{API}version/{id}"))).await
+    let release: Release = read_json(client.get(format!("{API}version/{id}"))).await?;
+    ensure!(release.id == id, "Modrinth returned a different version.");
+    Ok(release)
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-struct InstalledMod {
-    version: String,
-    filename: String,
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct InstalledMod {
+    pub(super) version: String,
+    pub(super) filename: String,
 }
 
-fn installed_index(game: &Path) -> Result<BTreeMap<String, InstalledMod>> {
-    match fs::read(game.join(".nebula-mods.json")) {
+pub(super) const MOD_INDEX: &str = ".nebula-mods.json";
+
+pub(super) fn installed_index(game: &Path) -> Result<BTreeMap<String, InstalledMod>> {
+    match fs::read(game.join(MOD_INDEX)) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)
             .context("Could not read Nebula's installed mod list.")?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -242,35 +455,141 @@ pub fn installed_mods(game: &Path) -> Vec<String> {
     names
 }
 
-pub async fn install_mod(
+pub async fn install_content_for(
     project: Project,
+    kind: Kind,
+    target: Target,
     game: PathBuf,
     progress: watch::Sender<Progress>,
 ) -> Result<String> {
-    let directory = game.join("mods");
-    fs::create_dir_all(&directory)?;
-    let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
-    let mut index = installed_index(&game)?;
-    index.retain(|_, entry| {
-        portable_name(&entry.filename) && directory.join(&entry.filename).is_file()
-    });
     let client = client()?;
+    if kind != Kind::Mod {
+        progress.send_replace(Progress::phase("Finding compatible version"));
+        let release = best_release_for(&client, &project.project_id, kind, &target).await?;
+        let file = release.file(kind)?;
+        let dir = game.join(kind.folder());
+        fs::create_dir_all(&dir)?;
+        let dest = dir.join(&file.filename);
+        if !dest.exists() {
+            progress.send_replace(Progress {
+                label: "Downloading content",
+                done: 0,
+                total: 1,
+            });
+            file.download(&client, &dest).await?;
+        }
+        return Ok(format!("Installed {} ({}).", project.title, file.filename));
+    }
     progress.send_replace(Progress::phase("Checking required mods"));
-    let chosen = best_release(&client, &project.project_id, Kind::Mod).await?;
-    let mut todo = vec![chosen];
-    let mut releases = HashMap::<String, Release>::new();
-    while let Some(release) = todo.pop() {
+    let chosen = best_release_for(&client, &project.project_id, Kind::Mod, &target).await?;
+    install_chosen(client, project.title, chosen, target, game, progress).await
+}
+
+/// Resolve exact requirements before choosing versions for unpinned dependencies.
+pub(super) async fn resolve_mods(
+    client: &Client,
+    exact: Vec<Release>,
+    unpinned: BTreeSet<String>,
+    preferred: &BTreeMap<String, InstalledMod>,
+) -> Result<BTreeMap<String, Release>> {
+    resolve_mods_for(client, exact, unpinned, preferred, &Target::default()).await
+}
+
+pub(super) async fn resolve_mods_for(
+    client: &Client,
+    mut exact: Vec<Release>,
+    mut unpinned: BTreeSet<String>,
+    preferred: &BTreeMap<String, InstalledMod>,
+    target: &Target,
+) -> Result<BTreeMap<String, Release>> {
+    let mut releases = BTreeMap::<String, Release>::new();
+    loop {
+        let release = match exact.pop() {
+            Some(release) => release,
+            None => {
+                let Some(id) = unpinned.pop_first() else {
+                    break;
+                };
+                if releases.contains_key(&id) {
+                    continue;
+                }
+                if let Some(installed) = preferred.get(&id) {
+                    get_release(client, &installed.version).await?
+                } else {
+                    best_release_for(client, &id, Kind::Mod, target).await?
+                }
+            }
+        };
         if let Some(existing) = releases.get(&release.project_id) {
             ensure!(
                 existing.id == release.id,
-                "Two required mods need different versions of the same project."
+                "Two required mods need different versions of the same project ({}).",
+                release.project_id
             );
             continue;
         }
         ensure!(
-            releases.len() < 80,
-            "This mod has too many required dependencies."
+            releases.len() < 256,
+            "This setup has too many required mods."
         );
+        ensure!(
+            release.compatible_for(Kind::Mod, target),
+            "Version {} is incompatible with {} for Minecraft {}.",
+            release.id,
+            target.loader.label(),
+            target.mc_version
+        );
+        for dependency in release
+            .dependencies
+            .iter()
+            .filter(|dependency| dependency.dependency_type == "required")
+        {
+            if let Some(id) = &dependency.version_id {
+                let version = get_release(client, id).await?;
+                ensure!(
+                    dependency
+                        .project_id
+                        .as_ref()
+                        .is_none_or(|id| id == &version.project_id),
+                    "A required Modrinth version belongs to a different project."
+                );
+                exact.push(version);
+            } else if let Some(id) = &dependency.project_id {
+                unpinned.insert(id.clone());
+            } else {
+                bail!(
+                    "This mod requires a manual download: {}.",
+                    dependency.file_name.as_deref().unwrap_or("unknown file")
+                );
+            }
+        }
+        releases.insert(release.project_id.clone(), release);
+    }
+    Ok(releases)
+}
+
+async fn install_chosen(
+    client: Client,
+    title: String,
+    chosen: Release,
+    target: Target,
+    game: PathBuf,
+    progress: watch::Sender<Progress>,
+) -> Result<String> {
+    let directory = game.join("mods");
+    let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+    fs::create_dir_all(&directory)?;
+    let mut index = installed_index(&game)?;
+    index.retain(|_, entry| {
+        portable_name(&entry.filename) && directory.join(&entry.filename).is_file()
+    });
+    let releases =
+        resolve_mods_for(&client, vec![chosen], BTreeSet::new(), &index, &target).await?;
+    ensure!(
+        releases.len() <= 80,
+        "This mod has too many required dependencies."
+    );
+    for release in releases.values() {
         if let Some(installed) = index.get(&release.project_id) {
             ensure!(
                 installed.version == release.id,
@@ -279,34 +598,6 @@ pub async fn install_mod(
                 installed.filename
             );
         }
-        for dependency in release
-            .dependencies
-            .iter()
-            .filter(|dependency| dependency.dependency_type == "required")
-        {
-            let version = if let Some(id) = &dependency.version_id {
-                get_release(&client, id).await?
-            } else if let Some(id) = &dependency.project_id {
-                if let Some(existing) = releases.get(id) {
-                    existing.clone()
-                } else if let Some(installed) = index.get(id) {
-                    get_release(&client, &installed.version).await?
-                } else {
-                    best_release(&client, id, Kind::Mod).await?
-                }
-            } else {
-                bail!(
-                    "This mod requires a manual download: {}.",
-                    dependency.file_name.as_deref().unwrap_or("unknown file")
-                );
-            };
-            ensure!(
-                version.compatible(Kind::Mod),
-                "A required dependency is incompatible with Fabric {VANILLA_ID}."
-            );
-            todo.push(version);
-        }
-        releases.insert(release.project_id.clone(), release);
     }
 
     let staging = tempfile::tempdir_in(&game)?;
@@ -359,7 +650,7 @@ pub async fn install_mod(
                 .with_context(|| format!("Could not add {name} to the mods folder."))?;
             committed.push(destination);
         }
-        crate::setup::write_atomic(&game.join(".nebula-mods.json"), &json)?;
+        crate::setup::write_atomic(&game.join(MOD_INDEX), &json)?;
         Ok(())
     })();
     if result.is_err() {
@@ -369,19 +660,15 @@ pub async fn install_mod(
     }
     result?;
     Ok(if total > 1 {
-        format!(
-            "Installed {} and {} required mod(s).",
-            project.title,
-            total - 1
-        )
+        format!("Installed {} and {} required mod(s).", title, total - 1)
     } else if total == 1 {
-        format!("Installed {}.", project.title)
+        format!("Installed {}.", title)
     } else {
-        format!("{} is already installed.", project.title)
+        format!("{} is already installed.", title)
     })
 }
 
-fn file_matches(path: &Path, hashes: &Hashes) -> Result<bool> {
+pub(super) fn file_matches(path: &Path, hashes: &Hashes) -> Result<bool> {
     use sha2::Sha512;
 
     let mut file = fs::File::open(path)?;
@@ -406,8 +693,8 @@ pub async fn import_mod(source: PathBuf, game: PathBuf) -> Result<String> {
             .filter(|name| portable_name(name) && name.ends_with(".jar") && *name != COMPANION_NAME)
             .context("Choose a valid .jar filename.")?;
         let directory = game.join("mods");
-        fs::create_dir_all(&directory)?;
         let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+        fs::create_dir_all(&directory)?;
         let mut temp = tempfile::NamedTempFile::new_in(&directory)?;
         std::io::copy(&mut fs::File::open(&source)?, &mut temp)?;
         temp.persist_noclobber(directory.join(filename))
@@ -425,7 +712,14 @@ mod real_verify {
     #[tokio::test]
     #[ignore]
     async fn real_modrinth_mod_with_dependency() -> anyhow::Result<()> {
-        let results = super::search(super::Kind::Mod, "fabric-api".to_owned(), 0).await?;
+        let results = super::search_for(
+            super::Kind::Mod,
+            &super::Target::default(),
+            "fabric-api".to_owned(),
+            0,
+            super::PAGE_SIZE,
+        )
+        .await?;
         let project = results
             .hits
             .into_iter()
@@ -433,7 +727,14 @@ mod real_verify {
             .ok_or_else(|| anyhow::anyhow!("no hits"))?;
         let game = tempfile::tempdir()?;
         let (report, _p) = tokio::sync::watch::channel(crate::setup::Progress::phase("test"));
-        let msg = super::install_mod(project, game.path().to_owned(), report).await?;
+        let msg = super::install_content_for(
+            project,
+            super::Kind::Mod,
+            super::Target::default(),
+            game.path().to_owned(),
+            report,
+        )
+        .await?;
         let mods = game.path().join("mods");
         let jars = std::fs::read_dir(&mods)?
             .flatten()

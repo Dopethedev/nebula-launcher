@@ -138,35 +138,111 @@ pub async fn ensure_java(
     install_java(client, root, component, progress).await
 }
 
-/// Look for a usable `java`: `JAVA_HOME`, then `PATH`. Require `major >= min_major`.
-async fn detect_suitable_java(min_major: u32) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("JAVA_HOME") {
-        let bin = PathBuf::from(home)
-            .join("bin")
-            .join(if cfg!(target_os = "windows") {
-                "java.exe"
-            } else {
-                "java"
-            });
-        candidates.push(bin);
+/// Check whether a configured Java path or command actually resolves to an executable file.
+pub fn resolve_java_executable(configured: &str) -> Option<PathBuf> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    candidates.push(PathBuf::from(if cfg!(target_os = "windows") {
-        "java.exe"
-    } else {
-        "java"
-    }));
-    for candidate in candidates {
-        if let Some(major) = java_major(&candidate).await
-            && major >= min_major
-        {
-            return Some(candidate);
+    let path = Path::new(trimmed);
+    if path.components().count() > 1 || path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    find_in_path(trimmed)
+}
+
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
         }
     }
     None
 }
 
-async fn java_major(java: &Path) -> Option<u32> {
+/// Look for a usable `java`: `JAVA_HOME`, `PATH`, and standard OS JVM locations.
+/// For legacy Java 8 targets (`min_major <= 8`), prefer Java 8; otherwise require `major >= min_major`.
+pub async fn detect_suitable_java(min_major: u32) -> Option<PathBuf> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "java.exe"
+    } else {
+        "java"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("JAVA_HOME") {
+        let bin = PathBuf::from(home).join("bin").join(bin_name);
+        if bin.is_file() {
+            candidates.push(bin);
+        }
+    }
+    if let Some(in_path) = find_in_path(bin_name) {
+        candidates.push(in_path);
+    }
+    // Check common system JVM installation directories so users don't have to configure PATH.
+    let mut roots: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        roots.push(PathBuf::from("/usr/lib/jvm"));
+        roots.push(PathBuf::from("/usr/lib64/jvm"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                let base = PathBuf::from(base);
+                roots.push(base.join("Java"));
+                roots.push(base.join("Eclipse Adoptium"));
+                roots.push(base.join("Microsoft"));
+                roots.push(base.join("Zulu"));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        roots.push(PathBuf::from("/Library/Java/JavaVirtualMachines"));
+    }
+    for root in roots {
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let direct = path.join("bin").join(bin_name);
+                if direct.is_file() {
+                    candidates.push(direct);
+                }
+                let mac_home = path.join("Contents/Home/bin").join(bin_name);
+                if mac_home.is_file() {
+                    candidates.push(mac_home);
+                }
+            }
+        }
+    }
+
+    let min_req = min_major.max(8);
+    for candidate in candidates {
+        let path_for_probe = candidate.clone();
+        let major = tokio::task::spawn_blocking(move || java_major_sync(&path_for_probe))
+            .await
+            .ok()
+            .flatten();
+        if let Some(major) = major {
+            let matches = if min_req <= 8 {
+                major == 8
+            } else if min_req <= 17 {
+                (min_req..=21).contains(&major)
+            } else {
+                major >= min_req
+            };
+            if matches {
+                return Some(candidate.canonicalize().unwrap_or(candidate));
+            }
+        }
+    }
+    None
+}
+
+fn java_major_sync(java: &Path) -> Option<u32> {
     let output = std::process::Command::new(java)
         .arg("-version")
         .output()

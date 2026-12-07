@@ -5,6 +5,22 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-07
+
+### Added (invite-first + visual library + setup sharing; no new gameplay features)
+- **Quick world actions on Play + Friends**: **Share World** / **Join Invite**, paste a `nebula1:` code, join from a Friends world invite; shows **world name**, **invited username**, **connection status** (`Direct`/`Relayed`/`Disconnected`); clear recovery hints for **username mismatch**, **revoked invite**, **host stopped sharing**; reuses existing Iroh private-world flow. `WorldPage::share` / `share_invite` / `begin_join` / `show_quick`, `QuickAction`, `recovery_hint`. Real world name passed in friend invites (no longer hard-coded `"world"`).
+- **Installed library** (`src/library.rs`): visual card per setup (base + modpacks) with artwork, Minecraft version, loader, **Play**, **favorite**, **per-setup RAM** (GB shown, MB stored, 0.5 GB step, min 2, ~75% max, recommended 4 GB, applied at launch incl. packs), **Saves** / **Logs**; `Profile::setups: BTreeMap<String, SetupPrefs>`; isolation unchanged.
+- **Modrinth project details** in-app: `content::ProjectDetails`, `project_details`, `compatible_versions`; screenshots + compatible versions + required dependencies; **Details** button; **always-applied required deps** unchanged.
+- **Setup sharing.** Share a `*.nebula-setup` manifest from the selected offline Fabric setup for Minecraft 1.21.1. The import preview names the destination and lists exact Modrinth versions, required dependencies, and missing local JARs. Manifests carry mod metadata only. Existing unlisted mods stay installed.
+
+### Fixed
+- Installing Modrinth or local `.mrpack` modpacks now supports system-installed Java 21 paths outside Nebula's data directory instead of failing with `prefix not found`.
+- Applying a shared setup prepares and checks every required download before changing the live mods or index. Previewing or canceling an import leaves the previous backup in place. After a successful apply, **Restore previous setup** restores the mods and index together. Launch, content operations, and restore are disabled during apply.
+- Release versions sort after their own prereleases when Nebula checks for updates.
+
+### Candidate verification
+- The Linux suite passed 34 tests and all three live Modrinth checks passed. The two-profile check verified exact versions, checksum-failure rollback, and restore. The Linux AppImage passed its isolated X11 smoke test in extract-and-run mode. Windows CI produced the x64 NSIS installer and its checksum. Remaining platform checks are in the [QA checklist](QA_CHECKLIST.md). The prior v0.1.3 release covered live two-instance movement, chat, invite revocation, and host stop on one network. Candidate verification does not cover the new quick-action flows or cross-network relay.
+
 ## [0.1.3] - 2026-12-04
 
 ### Fixed

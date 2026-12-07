@@ -21,12 +21,15 @@ mod auth {
     }
 }
 mod background;
+mod console;
 mod content;
 mod dashboard;
 mod first_run;
 mod friends;
 mod i18n;
+mod instances;
 mod launcher;
+mod library;
 mod logging;
 mod mods_page;
 mod offline;
@@ -34,6 +37,7 @@ mod paths;
 mod regression_tests;
 mod setup;
 mod setup_page;
+mod skin;
 mod theme;
 mod update;
 mod world_page;
@@ -47,16 +51,12 @@ use eframe::egui::{
 };
 use launcher::{LaunchMode, Profile, valid_address};
 use setup_page::{Event as SetupEvent, SetupPage};
-use tokio::runtime::Runtime;
-use world_page::{Event as WorldEvent, WorldPage};
+use tokio::{runtime::Runtime, sync::oneshot};
+use world_page::{Event as WorldEvent, QuickAction, WorldPage};
 
-const BACKGROUND: Color32 = theme::BACKGROUND;
-const PANEL: Color32 = theme::PANEL_BASE;
-const BORDER: Color32 = theme::GLASS_BORDER;
 const TEXT: Color32 = theme::TEXT;
 const MUTED: Color32 = theme::MUTED;
-const ACCENT: Color32 = theme::ACCENT;
-const PRIMARY: Color32 = theme::ACCENT_VIOLET;
+const PRIMARY: Color32 = theme::ACCENT;
 const ERROR: Color32 = theme::ERROR;
 
 /// Install the rustls crypto provider before any HTTP clients are created.
@@ -172,6 +172,7 @@ enum Page {
     Mods,
     Worlds,
     Friends,
+    Console,
     Settings,
 }
 
@@ -182,6 +183,7 @@ impl Page {
             Self::Mods => "Mods & Modpacks",
             Self::Worlds => "Worlds",
             Self::Friends => "Friends",
+            Self::Console => "Console",
             Self::Settings => "Settings",
         }
     }
@@ -189,11 +191,12 @@ impl Page {
     /// Header search placeholder, matching the page.
     fn search_hint(self) -> &'static str {
         match self {
-            Self::Play => "Find a world",
-            Self::Mods => "Search mods & modpacks",
+            Self::Play => "Find a world or setup",
+            Self::Mods => "Filter mods & modpacks",
             Self::Worlds => "Find a world",
             Self::Friends => "Search friends",
-            Self::Settings => "Search settings",
+            Self::Console => "Use console filter below",
+            Self::Settings => "Filter settings",
         }
     }
 }
@@ -209,6 +212,12 @@ struct Nebula {
     worlds: WorldPage,
     setup: SetupPage,
     mods: mods_page::ModsPage,
+    instances: instances::InstanceManager,
+    console_buf: console::LogBuffer,
+    console_state: console::ConsoleState,
+    skin_preview: skin::SkinPreview,
+    skin_picker: Option<tokio::task::JoinHandle<Option<std::path::PathBuf>>>,
+    egui_ctx: Option<Context>,
     runtime: Runtime,
     /// Persistent Iroh identity for Friends (no accounts).
     identity: Option<friends::identity::Identity>,
@@ -226,61 +235,20 @@ struct Nebula {
     world_shelf: dashboard::WorldShelf,
     world_search: String,
     first_run: first_run::FirstRun,
+    library: library::Library,
     /// Friendly error dialog (Copy details + Open logs).
     error_dialog: Option<logging::FriendlyError>,
     /// Phase 7: update available banner.
     update_available: Option<update::UpdateInfo>,
+    update_check: Option<oneshot::Receiver<anyhow::Result<Option<update::UpdateInfo>>>>,
+    update_download: Option<tokio::task::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
     update_checked: bool,
+    #[cfg(feature = "microsoft_login")]
+    ms_signin: Option<tokio::task::JoinHandle<anyhow::Result<auth::MicrosoftAccount>>>,
 }
 
 impl Nebula {
     fn new(creation: &eframe::CreationContext<'_>) -> std::io::Result<Self> {
-        let mut visuals = egui::Visuals::dark();
-        visuals.override_text_color = Some(TEXT);
-        visuals.extreme_bg_color = BACKGROUND;
-        visuals.selection.bg_fill = PRIMARY;
-        visuals.widgets.inactive.bg_fill = PANEL;
-        visuals.widgets.inactive.weak_bg_fill = PANEL;
-        visuals.widgets.hovered.bg_fill = BORDER;
-        visuals.widgets.hovered.weak_bg_fill = BORDER;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme::GLASS_BORDER_GLOW);
-        visuals.widgets.active.bg_fill = theme::GLASS_ELEVATED;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, theme::ACCENT_ICON);
-        visuals.widgets.open.bg_fill = BORDER;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
-        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
-        visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
-        visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        visuals.hyperlink_color = theme::ACCENT_ICON;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, theme::ACCENT_ICON);
-        visuals.window_fill = theme::PANEL_BASE;
-        visuals.panel_fill = BACKGROUND;
-        visuals.faint_bg_color = theme::PANEL_BASE;
-        visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-        visuals.extreme_bg_color = theme::SIDEBAR;
-        creation.egui_ctx.set_visuals(visuals);
-        theme::install_fonts(&creation.egui_ctx);
-        creation.egui_ctx.global_style_mut(|style| {
-            style.spacing.item_spacing = Vec2::splat(theme::SPACING);
-            style.spacing.button_padding = Vec2::new(12.0, 7.0);
-            style.spacing.window_margin = Margin::same(theme::SPACING as i8);
-            style.spacing.menu_margin = Margin::same(theme::SPACING as i8);
-            style.text_styles.insert(
-                egui::TextStyle::Body,
-                egui::FontId::new(15.0 * theme::TEXT_SCALE, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Button,
-                egui::FontId::new(14.0 * theme::TEXT_SCALE, egui::FontFamily::Proportional),
-            );
-            style.text_styles.insert(
-                egui::TextStyle::Small,
-                egui::FontId::new(13.0 * theme::TEXT_SCALE, egui::FontFamily::Proportional),
-            );
-        });
-
         let mut profile: Profile = creation
             .storage
             .and_then(|storage| eframe::get_value(storage, eframe::APP_KEY))
@@ -288,10 +256,21 @@ impl Nebula {
                 mode: LaunchMode::Offline,
                 ..Default::default()
             });
+        theme::install_fonts(&creation.egui_ctx);
+        theme::apply_visuals(
+            &creation.egui_ctx,
+            profile.theme_preset,
+            profile.accent_preset,
+            profile.reduce_motion,
+        );
         let setup = SetupPage::new(&profile.offline);
         let mods = mods_page::ModsPage::new(Some(paths::minecraft_dir()));
+        let instances = instances::InstanceManager::new(instances::default_root());
         if mods.pack(profile.active_pack.as_deref()).is_none() {
             profile.active_pack = None;
+        }
+        if instances.find(profile.active_instance.as_deref()).is_none() {
+            profile.active_instance = None;
         }
         // persistent Iroh friend identity (no server, no accounts)
         let friends_dir = paths::friends_dir();
@@ -322,6 +301,7 @@ impl Nebula {
             Some("worlds") => Page::Worlds,
             Some("friends") => Page::Friends,
             Some("mods") => Page::Mods,
+            Some("console") => Page::Console,
             Some("settings") => Page::Settings,
             _ => Page::Play,
         };
@@ -336,6 +316,12 @@ impl Nebula {
             worlds: WorldPage::default(),
             setup,
             mods,
+            instances,
+            console_buf: console::LogBuffer::default(),
+            console_state: console::ConsoleState::default(),
+            skin_preview: skin::SkinPreview::default(),
+            skin_picker: None,
+            egui_ctx: Some(creation.egui_ctx.clone()),
             identity,
             friends_service,
             friend_events,
@@ -351,9 +337,14 @@ impl Nebula {
             world_shelf: dashboard::WorldShelf::default(),
             world_search: String::new(),
             first_run: first_run::FirstRun::new(),
+            library: library::Library,
             error_dialog: None,
             update_available: None,
+            update_check: None,
+            update_download: None,
             update_checked: false,
+            #[cfg(feature = "microsoft_login")]
+            ms_signin: None,
             runtime,
         })
     }
@@ -518,14 +509,48 @@ impl Nebula {
         let Some(Ok(code)) = self.worlds.make_world_invite(&mc_name) else {
             return;
         };
+        let world = self
+            .world_shelf
+            .latest_name()
+            .unwrap_or_else(|| "your world".to_owned());
         self.runtime.spawn(async move {
             let _ = service
-                .send_world_invite(&id, &code, &my_name, "world")
+                .send_world_invite(&id, &code, &my_name, &world)
                 .await;
         });
     }
 
     fn friends_page(&mut self, ui: &mut Ui) {
+        // Quick world actions are reachable from Friends too.
+        let pack = self.pack_profile().ok().flatten();
+        let detected_port = if self.profile.mode == LaunchMode::Offline {
+            pack.as_ref()
+                .or(Some(&self.profile.offline))
+                .and_then(|profile| profile.shared_port())
+        } else {
+            None
+        };
+        let can_launch = self.can_launch();
+        let busy = self.setup.is_busy() || self.mods.is_busy();
+        if let Some(action) = self.worlds.show_quick(
+            ui,
+            &self.runtime,
+            &self.profile,
+            detected_port,
+            can_launch,
+            busy,
+        ) {
+            match action {
+                QuickAction::Share(port) => {
+                    self.worlds
+                        .share(&self.runtime, port, self.world_shelf.latest_name());
+                    self.set_message("Starting private sharing…".to_owned(), false);
+                }
+                QuickAction::FocusJoin => self.navigate(Page::Worlds),
+            }
+        }
+        ui.add_space(8.0);
+
         let Some(service) = self.friends_service.clone() else {
             theme::glass_card(ui, |ui| {
                 ui.label(RichText::new("Friends unavailable.").color(MUTED));
@@ -684,9 +709,7 @@ impl Nebula {
                 ui.label(RichText::new("Friends").size(18.0).strong());
                 let unread = service.total_unread();
                 if unread > 0 {
-                    ui.label(
-                        RichText::new(format!("{unread} unread")).color(theme::ACCENT_MAGENTA),
-                    );
+                    ui.label(RichText::new(format!("{unread} unread")).color(theme::ACCENT_ICON));
                 }
             });
             let friends = {
@@ -694,6 +717,15 @@ impl Nebula {
                 data.online_first();
                 data.friends
             };
+            let filter = self.world_search.trim().to_ascii_lowercase();
+            let friends: Vec<_> = friends
+                .into_iter()
+                .filter(|f| {
+                    filter.is_empty()
+                        || f.name.to_ascii_lowercase().contains(&filter)
+                        || f.mc_username.to_ascii_lowercase().contains(&filter)
+                })
+                .collect();
             if friends.is_empty() {
                 ui.label(RichText::new("No friends yet. Add one above.").color(MUTED));
             }
@@ -717,7 +749,7 @@ impl Nebula {
                     });
                     let unread = service.unread(&friend.id);
                     if unread > 0 {
-                        ui.label(RichText::new(format!("{unread}")).color(theme::ACCENT_MAGENTA));
+                        ui.label(RichText::new(format!("{unread}")).color(theme::ACCENT_ICON));
                     }
                     let svc = service.clone();
                     let id = friend.id.clone();
@@ -748,9 +780,13 @@ impl Nebula {
                     {
                         match result {
                             Ok(code) => {
+                                let world = self
+                                    .world_shelf
+                                    .latest_name()
+                                    .unwrap_or_else(|| "your world".to_owned());
                                 self.runtime.spawn(async move {
                                     let _ =
-                                        svc.send_world_invite(&id, &code, &my_name, "world").await;
+                                        svc.send_world_invite(&id, &code, &my_name, &world).await;
                                 });
                                 self.set_message(format!("World invite sent to {name}."), false);
                             }
@@ -871,153 +907,292 @@ impl Nebula {
     }
 
     fn settings_page(&mut self, ui: &mut Ui) {
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Minecraft profile").size(22.0).strong());
-            let can_change = self.child.is_none()
-                && !self.worlds.is_busy()
-                && !self.worlds.is_sharing()
-                && !self.setup.is_busy()
-                && !self.mods.is_busy();
-            ui.add_enabled_ui(can_change, |ui| {
+        let p = theme::palette(ui.ctx());
+        let search = self.world_search.trim().to_ascii_lowercase();
+        let show_section = |keywords: &str| search.is_empty() || keywords.contains(&search);
+        let can_change = self.child.is_none()
+            && !self.worlds.is_busy()
+            && !self.worlds.is_sharing()
+            && !self.setup.is_busy()
+            && !self.mods.is_busy()
+            && !self.instances.is_busy();
+
+        if show_section("theme appearance colors accent oled light midnight motion animation font")
+        {
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(theme::heading("Appearance & Theme", 20.0));
+                ui.add_space(4.0);
+                ui.label(theme::semibold("Theme preset"));
                 ui.horizontal_wrapped(|ui| {
-                    let modes = vec![
-                        (LaunchMode::Prism, "Prism Launcher"),
-                        (LaunchMode::Offline, "Offline profile"),
-                    ];
-                    // Keep Microsoft UI hidden unless `microsoft_login` feature is enabled.
-                    #[cfg(feature = "microsoft_login")]
-                    let modes = {
-                        let mut modes = modes;
-                        modes.push((LaunchMode::Microsoft, "Microsoft account"));
-                        modes
-                    };
-                    for (mode, label) in modes {
-                        let selected = self.profile.mode == mode;
-                        let pill = Button::new(RichText::new(label).color(if selected {
+                    for preset in theme::ThemePreset::ALL {
+                        let selected = self.profile.theme_preset == preset;
+                        let btn = Button::new(RichText::new(preset.label()).color(if selected {
                             Color32::WHITE
                         } else {
-                            MUTED
+                            p.text
                         }))
-                        .fill(if selected { ACCENT } else { theme::GLASS_ELEVATED })
-                        .stroke(Stroke::new(1.0_f32, theme::GLASS_BORDER))
+                        .fill(if selected { p.accent } else { p.elevated })
+                        .stroke(Stroke::new(1.0_f32, p.border))
                         .corner_radius(255);
-                        if ui.add(pill).clicked() {
-                            self.profile.mode = mode;
+                        if ui.add(btn).clicked() {
+                            self.profile.theme_preset = preset;
                         }
                     }
                 });
-                ui.add_space(theme::SPACING);
+                ui.add_space(6.0);
+                ui.label(theme::semibold("Accent color"));
+                ui.horizontal_wrapped(|ui| {
+                    for preset in theme::AccentPreset::PRESETS {
+                        let selected = self.profile.accent_preset == preset;
+                        let [r, g, b] = preset.rgb();
+                        let swatch = Color32::from_rgb(r, g, b);
+                        let btn = Button::new(RichText::new(preset.label()).color(Color32::WHITE))
+                            .fill(swatch)
+                            .stroke(Stroke::new(
+                                if selected { 2.5_f32 } else { 1.0_f32 },
+                                if selected { p.text } else { p.border },
+                            ))
+                            .corner_radius(255);
+                        if ui.add(btn).clicked() {
+                            self.profile.accent_preset = preset;
+                        }
+                    }
+                    let mut custom_rgb = self.profile.accent_preset.rgb();
+                    if ui.color_edit_button_srgb(&mut custom_rgb).changed() {
+                        self.profile.accent_preset = theme::AccentPreset::Custom(custom_rgb);
+                    }
+                });
+                ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.profile.reduce_motion,
                     i18n::tr(&self.profile.language, "settings.reduce_motion"),
                 );
+            });
+            ui.add_space(10.0);
+        }
 
-                // Language-ready string key; `en` default. Full translations later.
+        if show_section("skin avatar offline png steve alex") {
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(theme::heading("Offline Skin & Avatar", 20.0));
+                ui.label(
+                    RichText::new(
+                        "Choose a 64x64 or 64x32 Minecraft skin PNG for your local avatar preview.",
+                    )
+                    .color(p.muted),
+                );
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(i18n::tr(&self.profile.language, "settings.language"));
-                    ui.add(egui::TextEdit::singleline(&mut self.profile.language).desired_width(80.0));
-                });
-                // RAM (Minecraft `-Xmx`) shown in GB; stored in MB internally.
-                // 0.5 GB steps, min 2 GB, max ~75% of system RAM. Recommended 4 GB.
-                ui.label(i18n::tr(&self.profile.language, "settings.ram"));
-                crate::first_run::render_ram_slider(ui, &mut self.profile.offline.ram_mb);
-                // Java path override (empty = auto-detect / managed).
-                field(
-                    ui,
-                    i18n::tr(&self.profile.language, "settings.java_path"),
-                    &mut self.profile.offline.java,
-                    "auto-detect Java 21",
-                );
-                // Game directory (separate from Minecraft install; real saves untouched).
-                field(
-                    ui,
-                    i18n::tr(&self.profile.language, "settings.game_dir"),
-                    &mut self.profile.offline.game_directory,
-                    "default",
-                );
-                // Phase 7: check for updates on start + from Settings.
-                ui.checkbox(
-                    &mut self.profile.check_for_updates,
-                    i18n::tr(&self.profile.language, "settings.check_updates"),
-                );
-                if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.check_updates"))).clicked() {
-                    self.check_for_updates();
-                }
-                ui.horizontal(|ui| {
-                    if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.open_logs"))).clicked() {
-                        open_folder(&crate::paths::logs_dir());
+                    if let Some(body) = &self.skin_preview.body {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(48.0, 96.0), egui::Sense::hover());
+                        ui.painter().rect_filled(rect.expand(4.0), 8, p.sidebar);
+                        egui::Image::from_texture(body).paint_at(ui, rect);
                     }
-                    if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.reset"))).clicked() {
-                        self.reset_launcher();
-                    }
-                });
-
-                // Friends transparency + opt-out.
-                ui.add_space(theme::SPACING);
-                ui.label(RichText::new(i18n::tr(&self.profile.language, "friends.note")).color(MUTED).size(13.0));
-                ui.checkbox(
-                    &mut self.profile.friends_enabled,
-                    i18n::tr(&self.profile.language, "friends.disable"),
-                );
-                match self.profile.mode {
-                    LaunchMode::Prism => {
-                        ui.label(RichText::new("Use a Minecraft account and instance already set up in Prism.").color(MUTED));
-                        field(ui, "Executable path", &mut self.profile.prism_path, "prismlauncher");
-                        #[cfg(target_os = "linux")]
-                        ui.label(RichText::new("Enter flatpak for a Flatpak installation.").color(MUTED));
-                        field(ui, "Instance ID", &mut self.profile.instance, "Instance folder name");
-                        ui.hyperlink_to(
-                            "Find your Prism instance ID",
-                            "https://prismlauncher.org/wiki/getting-started/command-line-interface/",
-                        );
-                    }
-                    LaunchMode::Microsoft => {
-                        // Microsoft sign-in UI is hidden unless `microsoft_login` is enabled.
-                        #[cfg(feature = "microsoft_login")]
+                    ui.vertical(|ui| {
+                        let picking = self.skin_picker.is_some();
+                        if ui
+                            .add_enabled(!picking, primary_button("Choose skin PNG…"))
+                            .clicked()
                         {
-                            ui.label(RichText::new("Sign in with Microsoft to play on online servers. Tokens are stored in your OS keychain; offline mode still works.").color(MUTED));
-                            ui.label(RichText::new(if self.profile.microsoft_username.is_empty() {
-                                "Not signed in".to_owned()
+                            self.skin_picker = Some(self.runtime.spawn(async {
+                                rfd::AsyncFileDialog::new()
+                                    .add_filter("Minecraft Skin PNG", &["png"])
+                                    .pick_file()
+                                    .await
+                                    .map(|f| f.path().to_owned())
+                            }));
+                        }
+                        if !self.profile.offline.skin_path.is_empty()
+                            && ui.button("Clear custom skin").clicked()
+                        {
+                            self.profile.offline.skin_path.clear();
+                        }
+                        if let Some(err) = &self.skin_preview.error {
+                            ui.label(RichText::new(err).color(p.error).size(12.0));
+                        } else if !self.profile.offline.skin_path.is_empty() {
+                            ui.label(
+                                RichText::new(&self.profile.offline.skin_path)
+                                    .color(p.muted)
+                                    .size(12.0),
+                            );
+                        }
+                    });
+                });
+            });
+            ui.add_space(10.0);
+        }
+
+        if show_section(
+            "profile account ram java directory language updates logs reset friends prism microsoft",
+        ) {
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(theme::heading("Minecraft profile & general", 20.0));
+                ui.add_enabled_ui(can_change, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let modes = vec![
+                            (LaunchMode::Prism, "Prism Launcher"),
+                            (LaunchMode::Offline, "Offline profile"),
+                        ];
+                        // Keep Microsoft UI hidden unless `microsoft_login` feature is enabled.
+                        #[cfg(feature = "microsoft_login")]
+                        let modes = {
+                            let mut modes = modes;
+                            modes.push((LaunchMode::Microsoft, "Microsoft account"));
+                            modes
+                        };
+                        for (mode, label) in modes {
+                            let selected = self.profile.mode == mode;
+                            let pill = Button::new(RichText::new(label).color(if selected {
+                                Color32::WHITE
                             } else {
-                                format!("Signed in as {}", self.profile.microsoft_username)
-                            }).color(MUTED));
-                            ui.horizontal(|ui| {
-                                if ui.add(primary_button("Sign in with Microsoft")).clicked() {
-                                    self.sign_in_microsoft();
+                                p.muted
+                            }))
+                            .fill(if selected { p.accent } else { p.elevated })
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(255);
+                            if ui.add(pill).clicked() {
+                                self.profile.mode = mode;
+                            }
+                        }
+                    });
+                    ui.add_space(theme::SPACING);
+
+                    // Language-ready string key; `en` default. Full translations later.
+                    ui.horizontal(|ui| {
+                        ui.label(i18n::tr(&self.profile.language, "settings.language"));
+                        ui.add(egui::TextEdit::singleline(&mut self.profile.language).desired_width(80.0));
+                    });
+                    // RAM (Minecraft `-Xmx`) shown in GB; stored in MB internally.
+                    ui.label(i18n::tr(&self.profile.language, "settings.ram"));
+                    crate::first_run::render_ram_slider(ui, &mut self.profile.offline.ram_mb);
+                    // Java path override (empty = auto-detect / managed).
+                    field(
+                        ui,
+                        i18n::tr(&self.profile.language, "settings.java_path"),
+                        &mut self.profile.offline.java,
+                        "auto-detect Java",
+                    );
+                    // Game directory (separate from Minecraft install; real saves untouched).
+                    field(
+                        ui,
+                        i18n::tr(&self.profile.language, "settings.game_dir"),
+                        &mut self.profile.offline.game_directory,
+                        "default",
+                    );
+                    // Phase 7: check for updates on start + from Settings.
+                    ui.checkbox(
+                        &mut self.profile.check_for_updates,
+                        i18n::tr(&self.profile.language, "settings.check_updates"),
+                    );
+                    let checking = self.update_check.is_some();
+                    let label = if checking { "settings.checking_updates" } else { "settings.check_updates" };
+                    if ui.add_enabled(!checking, Button::new(i18n::tr(&self.profile.language, label))).clicked() {
+                        self.start_update_check(ui.ctx());
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.add(Button::new(i18n::tr(&self.profile.language, "settings.open_logs"))).clicked() {
+                            open_folder(&crate::paths::logs_dir());
+                        }
+                        if ui.add_enabled(!self.mods.is_busy(), Button::new(i18n::tr(&self.profile.language, "settings.reset"))).clicked() {
+                            self.reset_launcher();
+                        }
+                    });
+
+                    // Friends transparency + opt-out.
+                    ui.add_space(theme::SPACING);
+                    ui.label(RichText::new(i18n::tr(&self.profile.language, "friends.note")).color(p.muted).size(13.0));
+                    if ui
+                        .checkbox(
+                            &mut self.profile.friends_enabled,
+                            i18n::tr(&self.profile.language, "friends.disable"),
+                        )
+                        .changed()
+                    {
+                        if self.profile.friends_enabled {
+                            if self.friends_service.is_none()
+                                && let Some(identity) = &self.identity
+                            {
+                                let secret = identity.secret_key();
+                                let dir = self.friends_dir.clone();
+                                let own_name = self.profile.offline.username.trim().to_owned();
+                                if let Ok((service, receiver)) = self.runtime.block_on(
+                                    friends::protocol::FriendsService::start(secret, dir, own_name),
+                                ) {
+                                    self.friends_service = Some(std::sync::Arc::new(service));
+                                    self.friend_events = receiver;
                                 }
-                                if ui.add(Button::new("Sign out")).clicked() {
-                                    let _ = auth::logout();
-                                    self.profile.microsoft_username.clear();
-                                    self.profile.microsoft_uuid.clear();
-                                }
-                            });
-                            ui.label(RichText::new("Requires a registered Azure app id (NEBULA_MS_CLIENT_ID) and an owned Minecraft license.").color(MUTED).size(13.0));
-                            let offline = &mut self.profile.offline;
-                            field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
+                            }
+                        } else {
+                            self.friends_service = None;
+                            self.chat_open = None;
                         }
                     }
-                    LaunchMode::Offline => {
-                        ui.label(RichText::new("Manage your Minecraft 1.21.1 installation from Play.").color(MUTED));
-                        let offline = &mut self.profile.offline;
-                        field(ui, "Minecraft username", &mut offline.username, "Your offline username");
-                        egui::CollapsingHeader::new("Advanced paths").show(ui, |ui| {
-                            let mut changed = field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
-                            changed |= field(ui, "Version folder name", &mut offline.version, "1.21.1");
-                            changed |= field(ui, "Java 21 executable", &mut offline.java, "java");
-                            changed |= field(ui, "Game directory (optional)", &mut offline.game_directory, "Uses the installation directory by default");
-                            if changed {
-                                offline.managed_edition = None;
+                    match self.profile.mode {
+                        LaunchMode::Prism => {
+                            ui.label(RichText::new("Use a Minecraft account and instance already set up in Prism.").color(p.muted));
+                            field(ui, "Executable path", &mut self.profile.prism_path, "prismlauncher");
+                            #[cfg(target_os = "linux")]
+                            ui.label(RichText::new("Enter flatpak for a Flatpak installation.").color(p.muted));
+                            field(ui, "Instance ID", &mut self.profile.instance, "Instance folder name");
+                            ui.hyperlink_to(
+                                "Find your Prism instance ID",
+                                "https://prismlauncher.org/wiki/getting-started/command-line-interface/",
+                            );
+                        }
+                        LaunchMode::Microsoft => {
+                            // Microsoft sign-in UI is hidden unless `microsoft_login` is enabled.
+                            #[cfg(feature = "microsoft_login")]
+                            {
+                                ui.label(RichText::new("Sign in with Microsoft to play on online servers. Tokens are stored in your OS keychain; offline mode still works.").color(p.muted));
+                                ui.label(RichText::new(if self.profile.microsoft_username.is_empty() {
+                                    "Not signed in".to_owned()
+                                } else {
+                                    format!("Signed in as {}", self.profile.microsoft_username)
+                                }).color(p.muted));
+                                ui.horizontal(|ui| {
+                                    if ui.add(primary_button("Sign in with Microsoft")).clicked() {
+                                        self.sign_in_microsoft();
+                                    }
+                                    if ui.add(Button::new("Sign out")).clicked() {
+                                        let _ = auth::logout();
+                                        self.profile.microsoft_username.clear();
+                                        self.profile.microsoft_uuid.clear();
+                                    }
+                                });
+                                ui.label(RichText::new("Requires a registered Azure app id (NEBULA_MS_CLIENT_ID) and an owned Minecraft license.").color(p.muted).size(13.0));
+                                let offline = &mut self.profile.offline;
+                                field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
                             }
-                        });
+                        }
+                        LaunchMode::Offline => {
+                            ui.label(RichText::new("Manage installations from Play or create custom instances.").color(p.muted));
+                            let offline = &mut self.profile.offline;
+                            field(ui, "Minecraft username", &mut offline.username, "Your offline username");
+                            egui::CollapsingHeader::new("Advanced paths & JVM args").show(ui, |ui| {
+                                let mut changed = field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
+                                changed |= field(ui, "Version folder name", &mut offline.version, "1.21.1");
+                                changed |= field(ui, "Java executable", &mut offline.java, "java");
+                                changed |= field(ui, "Game directory (optional)", &mut offline.game_directory, "Uses the installation directory by default");
+                                let _ = field(ui, "Extra JVM arguments", &mut offline.jvm_args, "-XX:+UseG1GC");
+                                if changed {
+                                    offline.managed_edition = None;
+                                }
+                            });
+                        }
                     }
-                }
+                });
             });
-        });
+        }
     }
 
     #[cfg(feature = "microsoft_login")]
     fn sign_in_microsoft(&mut self) {
+        if self.ms_signin.is_some() {
+            return;
+        }
         let client = match reqwest::Client::builder().https_only(true).build() {
             Ok(c) => c,
             Err(e) => {
@@ -1040,17 +1215,10 @@ impl Nebula {
             false,
         );
         let _ = webbrowser_open(&device.verification_uri);
-        match self
-            .runtime
-            .block_on(auth::complete_device(&client, &device))
-        {
-            Ok(account) => {
-                self.profile.microsoft_username = account.username;
-                self.profile.microsoft_uuid = account.uuid;
-                self.set_message("Signed in with Microsoft.", false);
-            }
-            Err(error) => self.set_message(format!("Microsoft sign-in failed: {error:#}"), true),
-        }
+        self.ms_signin = Some(
+            self.runtime
+                .spawn(async move { auth::complete_device(&client, &device).await }),
+        );
     }
 
     fn show_error_dialog(&mut self, ctx: &egui::Context) {
@@ -1105,24 +1273,29 @@ impl Nebula {
         }
     }
 
-    /// Check GitHub Releases for a newer version (non-fatal). Show banner; never silent.
-    pub fn check_for_updates(&mut self) {
-        let client = match reqwest::Client::builder()
-            .https_only(true)
-            .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
-            .build()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                self.set_message(format!("Update check failed: {e}"), true);
-                return;
-            }
+    fn start_update_check(&mut self, ctx: &Context) {
+        let (sender, receiver) = oneshot::channel();
+        self.update_check = Some(receiver);
+        ctx.request_repaint();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let result = update::check_for_updates().await;
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_update_check(&mut self) {
+        let Some(receiver) = &mut self.update_check else {
+            return;
         };
-        match self.runtime.block_on(update::check_for_updates(&client)) {
-            Ok(Some(info)) => self.update_available = Some(info),
-            Ok(None) => self.update_available = None,
-            Err(_) => { /* offline/timeout: non-fatal */ }
+        match receiver.try_recv() {
+            Ok(Ok(info)) => self.update_available = info,
+            Ok(Err(error)) => tracing::debug!(%error, "Update check failed"),
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Closed) => {}
         }
+        self.update_check = None;
     }
 
     fn show_update_banner(&mut self, ui: &mut Ui) {
@@ -1131,7 +1304,7 @@ impl Nebula {
         };
         egui::Panel::top("nebula_update_banner").show_inside(ui, |ui| {
             egui::Frame::new()
-                .fill(crate::theme::ACCENT_VIOLET)
+                .fill(PRIMARY)
                 .corner_radius(8)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
@@ -1169,6 +1342,9 @@ impl Nebula {
 
     /// One-click download + verify SHA-256; never install silently.
     fn download_update(&mut self, info: update::UpdateInfo) {
+        if self.update_download.is_some() {
+            return;
+        }
         let client = match reqwest::Client::builder()
             .https_only(true)
             .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
@@ -1180,11 +1356,24 @@ impl Nebula {
                 return;
             }
         };
-        match self
-            .runtime
-            .block_on(update::download_and_verify(&client, &info))
-        {
-            Ok(path) => {
+        self.set_message(format!("Downloading {}…", info.asset_name), false);
+        self.update_download = Some(
+            self.runtime
+                .spawn(async move { update::download_and_verify(&client, &info).await }),
+        );
+    }
+
+    fn poll_update_download(&mut self, ctx: &Context) {
+        let Some(task) = &self.update_download else {
+            return;
+        };
+        if !task.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return;
+        }
+        let task = self.update_download.take().expect("active update download");
+        match self.runtime.block_on(task) {
+            Ok(Ok(path)) => {
                 let folder = path.parent().map(|p| p.to_path_buf());
                 self.set_message(
                     format!(
@@ -1197,14 +1386,18 @@ impl Nebula {
                     open_folder(&folder);
                 }
             }
-            Err(error) => self.set_message(format!("Update not installed: {error:#}"), true),
+            Ok(Err(error)) => self.set_message(format!("Update not installed: {error:#}"), true),
+            Err(error) => self.set_message(format!("Update download stopped: {error}"), true),
         }
     }
 
     fn reset_launcher(&mut self) {
         #[cfg(feature = "microsoft_login")]
         let _ = auth::logout();
-        self.profile = launcher::Profile::default();
+        self.profile = launcher::Profile {
+            mode: LaunchMode::Offline,
+            ..Default::default()
+        };
         self.profile.first_run_complete = false;
         self.page = Page::Play;
         self.child = None;
@@ -1216,7 +1409,11 @@ impl Nebula {
         self.child.is_none()
             && !self.setup.is_busy()
             && !self.mods.is_busy()
-            && if self.active_pack().is_some() {
+            && !self.instances.is_busy()
+            && if let Some(inst) = self.active_instance() {
+                launcher::valid_username(self.profile.offline.username.trim())
+                    && !inst.needs_install(&self.instances.root)
+            } else if self.active_pack().is_some() {
                 launcher::valid_username(self.profile.offline.username.trim())
             } else {
                 self.profile.is_configured()
@@ -1225,17 +1422,108 @@ impl Nebula {
             }
     }
 
-    fn active_pack(&self) -> Option<&content::Pack> {
+    fn active_instance(&self) -> Option<&instances::InstanceConfig> {
         if self.profile.mode == LaunchMode::Offline {
+            self.instances.find(self.profile.active_instance.as_deref())
+        } else {
+            None
+        }
+    }
+
+    fn active_pack(&self) -> Option<&content::Pack> {
+        if self.profile.mode == LaunchMode::Offline && self.active_instance().is_none() {
             self.mods.pack(self.profile.active_pack.as_deref())
         } else {
             None
         }
     }
 
+    fn active_mc_version_label(&self) -> String {
+        if let Some(inst) = self.active_instance() {
+            format!("{} · {}", inst.mc_version, inst.loader.label())
+        } else if let Some(pack) = self.active_pack() {
+            format!("{} · {}", offline::VANILLA_ID, pack.loader_name())
+        } else {
+            format!("Java {}", self.profile.offline.base_mc_version())
+        }
+    }
+
+    fn active_game_dir(&self) -> Option<std::path::PathBuf> {
+        if let Some(inst) = self.active_instance() {
+            Some(inst.game_dir(&self.instances.root))
+        } else if let Some(pack) = self.active_pack() {
+            Some(pack.game_dir())
+        } else {
+            self.profile.offline.game_dir().map(Path::to_path_buf)
+        }
+    }
+
+    fn active_modrinth_target(
+        &self,
+    ) -> (content::ModrinthTarget, String, Option<std::path::PathBuf>) {
+        if let Some(inst) = self.active_instance() {
+            (
+                content::ModrinthTarget {
+                    mc_version: inst.mc_version.clone(),
+                    loader: inst.loader,
+                },
+                inst.name.clone(),
+                Some(inst.game_dir(&self.instances.root)),
+            )
+        } else if let Some(pack) = self.active_pack() {
+            let loader = if pack.loader.is_some() {
+                setup::loaders::LoaderKind::Fabric
+            } else {
+                setup::loaders::LoaderKind::Vanilla
+            };
+            (
+                content::ModrinthTarget {
+                    mc_version: offline::VANILLA_ID.to_owned(),
+                    loader,
+                },
+                pack.name.clone(),
+                Some(pack.game_dir()),
+            )
+        } else {
+            let loader = match self.profile.offline.managed_edition {
+                Some(setup::Edition::Fabric) => setup::loaders::LoaderKind::Fabric,
+                Some(setup::Edition::Vanilla) => setup::loaders::LoaderKind::Vanilla,
+                None if self.profile.offline.version.starts_with("fabric") => {
+                    setup::loaders::LoaderKind::Fabric
+                }
+                None => self.profile.offline.loader,
+            };
+            (
+                content::ModrinthTarget {
+                    mc_version: self.profile.offline.base_mc_version().into_owned(),
+                    loader,
+                },
+                "Main installation".to_owned(),
+                self.profile.offline.game_dir().map(Path::to_path_buf),
+            )
+        }
+    }
+
     fn pack_profile(&self) -> anyhow::Result<Option<offline::OfflineProfile>> {
+        if let Some(inst) = self.active_instance() {
+            return Ok(Some(
+                inst.to_offline_profile(&self.instances.root, &self.profile.offline),
+            ));
+        }
         self.active_pack()
-            .map(|pack| pack.profile(&self.profile.offline.username))
+            .map(|pack| {
+                let mut profile = pack.profile(&self.profile.offline.username)?;
+                // Per-setup RAM override from the Installed library.
+                if let Some(ram) = self
+                    .profile
+                    .setups
+                    .get(&pack.id)
+                    .and_then(|prefs| prefs.ram_mb)
+                {
+                    profile.ram_mb = ram;
+                }
+                Ok(profile)
+            })
             .transpose()
     }
 
@@ -1246,29 +1534,75 @@ impl Nebula {
             .filter(|directory| profile.version.starts_with("fabric-loader-") && directory.is_dir())
     }
 
-    fn mods_page(&mut self, ui: &mut Ui) {
-        let can_change = self.child.is_none()
+    fn sharing_destination(&self) -> Option<content::setup_share::Destination> {
+        if self.profile.mode != LaunchMode::Offline {
+            return None;
+        }
+        let (name, game) = if let Some(inst) = self.active_instance() {
+            if inst.loader != setup::loaders::LoaderKind::Fabric
+                || inst.mc_version != offline::VANILLA_ID
+            {
+                return None;
+            }
+            (inst.name.clone(), inst.game_dir(&self.instances.root))
+        } else if let Some(pack) = self.active_pack() {
+            pack.loader.as_ref()?;
+            (pack.name.clone(), pack.game_dir())
+        } else {
+            let suffix = format!("-{}", offline::VANILLA_ID);
+            let version = self
+                .profile
+                .offline
+                .version
+                .strip_prefix("fabric-loader-")?;
+            version
+                .strip_suffix(&suffix)
+                .filter(|loader| !loader.is_empty())?;
+            (
+                "Main installation".to_owned(),
+                self.fabric_game()?.to_owned(),
+            )
+        };
+        Some(content::setup_share::Destination {
+            name,
+            game: game.canonicalize().ok().filter(|path| path.is_dir())?,
+        })
+    }
+
+    fn can_change_content(&self) -> bool {
+        self.child.is_none()
             && !self.worlds.is_busy()
             && !self.worlds.is_sharing()
-            && !self.setup.is_busy();
-        let game = self.fabric_game().map(Path::to_owned);
+            && !self.setup.is_busy()
+            && !self.instances.is_busy()
+    }
+
+    fn mods_page(&mut self, ui: &mut Ui) {
+        let can_change = self.can_change_content();
+        let (target, target_label, game) = self.active_modrinth_target();
         let active = self.active_pack().map(|pack| pack.id.clone());
+        let destination = self.sharing_destination();
         match self.mods.show(
             ui,
             &self.runtime,
             game.as_deref(),
+            &target,
+            &target_label,
             active.as_deref(),
+            destination.as_ref(),
             can_change,
         ) {
             Some(mods_page::Action::SetupFabric) => {
                 self.profile.mode = LaunchMode::Offline;
                 self.profile.active_pack = None;
+                self.profile.active_instance = None;
                 if let Some(event) = self.setup.start_fabric(&self.runtime) {
                     self.setup_event(event);
                 }
             }
             Some(mods_page::Action::SelectPack(id)) => {
                 self.profile.mode = LaunchMode::Offline;
+                self.profile.active_instance = None;
                 self.profile.active_pack = id;
                 self.navigate(Page::Play);
             }
@@ -1338,6 +1672,7 @@ impl Nebula {
             WorldInvite {
                 name, world, code, ..
             } => {
+                self.worlds.set_world_name(world.clone());
                 self.toast(format!("{name} invited you to {world}"));
                 self.join_world_invite(code);
             }
@@ -1401,6 +1736,13 @@ impl Nebula {
     }
 
     fn launch(&mut self, address: Option<&str>) -> bool {
+        if self.mods.is_busy() {
+            self.set_message(
+                "Wait for the current content operation to finish.".to_owned(),
+                true,
+            );
+            return false;
+        }
         // Refresh Microsoft token before launching online (keychain; no plaintext).
         if self.profile.mode == LaunchMode::Microsoft
             && let Ok(client) = reqwest::Client::builder().https_only(true).build()
@@ -1415,7 +1757,11 @@ impl Nebula {
             .map_err(|error| format!("{error:#}"))
             .and_then(|pack| self.profile.launch(address, pack.as_ref()));
         match result {
-            Ok(child) => {
+            Ok(mut child) => {
+                self.console_buf.clear();
+                self.console_state.last_crash = None;
+                self.console_buf.push_launcher("Launching Minecraft…");
+                console::attach_child_logs(&mut child, &self.console_buf, self.egui_ctx.clone());
                 self.child = Some(child);
                 self.set_message("Minecraft launch started.", false);
                 true
@@ -1423,6 +1769,7 @@ impl Nebula {
             Err(error) => {
                 if self.profile.mode == LaunchMode::Offline
                     && self.active_pack().is_none()
+                    && self.active_instance().is_none()
                     && self.profile.offline.managed_edition.is_some()
                 {
                     self.setup.mark_for_repair();
@@ -1443,7 +1790,12 @@ impl Nebula {
                 .world_command(world)
         });
         match command.and_then(|mut command| Ok(command.spawn()?)) {
-            Ok(child) => {
+            Ok(mut child) => {
+                self.console_buf.clear();
+                self.console_state.last_crash = None;
+                self.console_buf
+                    .push_launcher(&format!("Opening world {world}…"));
+                console::attach_child_logs(&mut child, &self.console_buf, self.egui_ctx.clone());
                 self.child = Some(child);
                 self.set_message(format!("Opening {world}…"), false);
             }
@@ -1452,9 +1804,7 @@ impl Nebula {
     }
 
     fn game_log_path(&self) -> Option<std::path::PathBuf> {
-        self.profile
-            .offline
-            .game_dir()
+        self.active_game_dir()
             .map(|g| g.join("logs").join("latest.log"))
             .filter(|p| p.is_file())
     }
@@ -1472,14 +1822,28 @@ impl Nebula {
                     self.worlds.disconnect();
                 }
                 if !status.success() {
+                    let exit_str = console::format_exit_code(status);
+                    let snapshot = self.console_buf.snapshot();
+                    let diagnoses = console::analyze_crash(&snapshot);
+                    self.console_buf
+                        .push_launcher(&format!("Minecraft exited with {exit_str}"));
+                    self.console_state.last_crash = Some((exit_str.clone(), diagnoses.clone()));
+                    let hint = diagnoses
+                        .first()
+                        .map(|d| format!("\n\n{} — {}", d.title, d.suggestion))
+                        .unwrap_or_default();
                     self.set_message(
-                        format!("Minecraft crashed or exited with {status}. Check the game log."),
+                        format!(
+                            "Minecraft crashed or exited with {exit_str}. Check the Console or game log.{hint}"
+                        ),
                         true,
                     );
                     let game_log = self.game_log_path();
                     if let Some(err) = &mut self.error_dialog {
                         err.game_log = game_log;
                     }
+                } else {
+                    self.console_buf.push_launcher("Minecraft exited normally.");
                 }
             }
             Err(error) => {
@@ -1493,13 +1857,64 @@ impl Nebula {
 impl eframe::App for Nebula {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let reduce_motion = self.profile.reduce_motion;
+        self.egui_ctx = Some(ui.ctx().clone());
+        theme::apply_visuals(
+            ui.ctx(),
+            self.profile.theme_preset,
+            self.profile.accent_preset,
+            reduce_motion,
+        );
+        let p = theme::palette(ui.ctx());
+        self.skin_preview.ensure(
+            ui.ctx(),
+            &self.profile.offline.skin_path,
+            &self.profile.offline.username,
+        );
+        if let Some(picker) = &self.skin_picker {
+            if picker.is_finished() {
+                if let Ok(Some(path)) = self.runtime.block_on(self.skin_picker.take().unwrap()) {
+                    self.profile.offline.skin_path = path.display().to_string();
+                }
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+        }
         self.show_error_dialog(ui.ctx());
 
-        // Phase 7: on start, check GitHub Releases (non-blocking-ish; never silent).
+        // Start the optional release check without waiting for the network.
         if !self.update_checked {
             self.update_checked = true;
             if self.profile.check_for_updates {
-                self.check_for_updates();
+                self.start_update_check(ui.ctx());
+            }
+        }
+        self.poll_update_check();
+        self.poll_update_download(ui.ctx());
+        #[cfg(feature = "microsoft_login")]
+        if let Some(task) = &self.ms_signin {
+            if task.is_finished() {
+                let task = self.ms_signin.take().expect("active ms signin");
+                match self.runtime.block_on(task) {
+                    Ok(Ok(account)) => {
+                        self.profile.microsoft_username = account.username;
+                        self.profile.microsoft_uuid = account.uuid;
+                        self.set_message("Signed in with Microsoft.", false);
+                    }
+                    Ok(Err(error)) => {
+                        self.set_message(format!("Microsoft sign-in failed: {error:#}"), true);
+                    }
+                    Err(error) => {
+                        self.set_message(format!("Microsoft sign-in stopped: {error}"), true);
+                    }
+                }
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            }
+        }
+        if let Some(service) = &self.friends_service {
+            let name = self.profile.offline.username.trim();
+            if !name.is_empty() {
+                service.set_own_name(name);
             }
         }
         self.show_update_banner(ui);
@@ -1513,43 +1928,47 @@ impl eframe::App for Nebula {
             {
                 self.setup_event(event);
             }
+            let margin = if ui.ctx().content_rect().height() < 530.0 {
+                14
+            } else {
+                24
+            };
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
-                        .fill(theme::BACKGROUND)
-                        .inner_margin(Margin::same(24)),
+                        .fill(p.background)
+                        .inner_margin(Margin::same(margin)),
                 )
                 .show_inside(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        let h = ui.available_height();
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width().min(620.0), h),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                if let Some(event) = self.first_run.show(
-                                    ui,
-                                    &mut self.profile,
-                                    &mut self.setup,
-                                    &self.runtime,
-                                ) {
-                                    self.setup_event(event);
-                                }
-                            },
-                        );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(ui.available_width().min(710.0), 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    if let Some(event) = self.first_run.show(
+                                        ui,
+                                        &mut self.profile,
+                                        &mut self.setup,
+                                        &self.runtime,
+                                        self.artwork.as_ref(),
+                                    ) {
+                                        self.setup_event(event);
+                                    }
+                                },
+                            );
+                        });
                     });
                 });
             return;
         }
-        ui.ctx().global_style_mut(|style| {
-            style.animation_time = if reduce_motion { 0.0 } else { 0.16 };
-        });
         egui::Panel::left("nebula_navigation")
-            .exact_size(155.0)
+            .exact_size(194.0)
             .resizable(false)
             .show_separator_line(true)
             .frame(
                 Frame::new()
-                    .fill(theme::SIDEBAR)
+                    .fill(p.sidebar)
                     .inner_margin(Margin::symmetric(12, 16)),
             )
             .show_inside(ui, |ui| self.navigation(ui));
@@ -1559,7 +1978,7 @@ impl eframe::App for Nebula {
             .show_separator_line(true)
             .frame(
                 Frame::new()
-                    .fill(theme::SIDEBAR)
+                    .fill(p.sidebar)
                     .inner_margin(Margin::symmetric(14, 5)),
             )
             .show_inside(ui, |ui| self.status_bar(ui));
@@ -1568,10 +1987,14 @@ impl eframe::App for Nebula {
             .frame(
                 Frame::new()
                     .inner_margin(Margin::symmetric(24, 18))
-                    .fill(theme::BACKGROUND),
+                    .fill(p.background),
             )
             .show_inside(ui, |ui| {
-                let width = ui.available_width().min(1280.0);
+                let width = if self.page == Page::Play {
+                    ui.available_width()
+                } else {
+                    ui.available_width().min(1280.0)
+                };
                 let height = ui.available_height();
                 ui.vertical_centered(|ui| {
                     ui.allocate_ui_with_layout(
@@ -1601,12 +2024,29 @@ impl eframe::App for Nebula {
                                         }
                                     }
                                     Page::Friends => self.friends_page(ui),
+                                    Page::Console => {
+                                        let log = self.game_log_path();
+                                        self.console_state.show(
+                                            ui,
+                                            &self.console_buf,
+                                            self.child.is_some(),
+                                            log.as_deref(),
+                                        );
+                                    }
                                     Page::Settings => self.settings_page(ui),
                                 });
                         },
                     );
                 });
             });
+        self.instances
+            .show_modals(ui.ctx(), &self.runtime, &mut self.profile.active_instance);
+        if let Some(event) = self.instances.poll(ui.ctx(), &self.runtime) {
+            match event {
+                instances::InstanceEvent::Ready(msg) => self.set_message(msg, false),
+                instances::InstanceEvent::Error(err) => self.set_message(err, true),
+            }
+        }
         self.poll_launcher(ui.ctx());
         if let Some(event) = self
             .setup
@@ -1619,8 +2059,14 @@ impl eframe::App for Nebula {
             self.world_event(event);
             ui.ctx().request_repaint();
         }
-        let fabric = self.fabric_game().map(Path::to_owned);
-        if let Some(result) = self.mods.poll(ui.ctx(), &self.runtime, fabric.as_deref()) {
+        let (_, _, content_game) = self.active_modrinth_target();
+        let destination = self.sharing_destination();
+        if let Some(result) = self.mods.poll(
+            ui.ctx(),
+            &self.runtime,
+            content_game.as_deref(),
+            destination.as_ref(),
+        ) {
             match result {
                 Ok(message) => self.set_message(message, false),
                 Err(error) => self.set_message(format!("{error:#}"), true),
@@ -1647,9 +2093,9 @@ fn field(ui: &mut Ui, label: &str, text: &mut String, hint: &str) -> bool {
 }
 
 fn primary_button(label: &str) -> Button<'_> {
-    Button::new(RichText::new(label).strong().color(Color32::WHITE))
-        .fill(PRIMARY)
-        .stroke(Stroke::new(1.0_f32, theme::GLASS_BORDER_GLOW))
+    Button::new(theme::semibold(label).color(Color32::WHITE))
+        .fill(theme::live_accent())
+        .stroke(Stroke::new(1.0_f32, theme::live_border_glow()))
         .corner_radius(theme::CARD_RADIUS.saturating_sub(4))
         .min_size(Vec2::new(0.0, 34.0))
 }

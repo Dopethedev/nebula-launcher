@@ -1,4 +1,4 @@
-//! Black-hole artwork and the subtle motion confined to the Play banner.
+//! Solar-flare artwork and the subtle star motion confined to the Play banner.
 
 use eframe::egui::{
     self, Color32, ColorImage, Context, Rect, Shape, TextureHandle, TextureOptions, Ui,
@@ -6,13 +6,16 @@ use eframe::egui::{
     pos2, vec2,
 };
 
-const ART: &[u8] = include_bytes!("../assets/hero-blackhole.jpg");
+use crate::theme;
+
+const ART: &[u8] = include_bytes!("../assets/hero-solar-flare.jpg");
+const ART_START: f32 = 0.18;
 
 pub fn load(ctx: &Context) -> Option<TextureHandle> {
     let image = image::load_from_memory(ART).ok()?.into_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     Some(ctx.load_texture(
-        "black-hole-nebula",
+        "solar-flare-nebula",
         ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
         TextureOptions::LINEAR,
     ))
@@ -27,7 +30,7 @@ pub fn paint(
 ) {
     let rect = rect.shrink(1.0);
     let image_rect = Rect::from_min_max(
-        pos2(rect.left() + rect.width() * 0.18, rect.top()),
+        pos2(rect.left() + rect.width() * ART_START, rect.top()),
         rect.max,
     );
     let mut shapes = Vec::new();
@@ -41,24 +44,22 @@ pub fn paint(
             } else {
                 vec2(1.0, ratio / crop)
             };
-            // right-aligned crop
+            // Favor the flare and moon on the upper-right of the image.
             let uv_x = (1.0 - uv_size.x).clamp(0.0, 1.0);
-            let uv = Rect::from_min_max(
-                pos2(uv_x, (1.0 - uv_size.y) * 0.5),
-                pos2(uv_x + uv_size.x, (1.0 + uv_size.y) * 0.5),
-            );
+            let uv_y = (1.0 - uv_size.y) * 0.27;
+            let uv = Rect::from_min_max(pos2(uv_x, uv_y), pos2(uv_x + uv_size.x, uv_y + uv_size.y));
             shapes.push(Shape::Rect(
-                RectShape::filled(image_rect, 13, Color32::from_gray(232))
+                RectShape::filled(image_rect, 13, Color32::from_gray(238))
                     .with_texture(art.id(), uv),
             ));
         }
         None => {
-            // procedural black hole fallback: black disc, tilted glowing accretion ring, violet gradient
             shapes.extend(procedural_black_hole(image_rect));
         }
     }
-    shapes.push(text_scrim(rect));
+    shapes.push(text_scrim(ui.ctx(), rect));
 
+    let palette = theme::palette(ui.ctx());
     let t = if animate && ui.ctx().input(|input| input.focused) {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(75));
@@ -66,35 +67,44 @@ pub fn paint(
     } else {
         0.0
     };
-    for (x, y, phase) in [
-        (0.54, 0.15, 2.2),
-        (0.65, 0.82, 0.6),
-        (0.80, 0.12, 1.1),
-        (0.94, 0.76, 2.8),
+    for (x, y, phase, radius) in [
+        (0.43, 0.14, 2.2, 1.1),
+        (0.59, 0.78, 0.6, 1.0),
+        (0.81, 0.10, 1.1, 1.3),
+        (0.94, 0.32, 2.8, 1.1),
+        (0.72, 0.45, 1.9, 1.2),
     ] {
-        let alpha = (37.0 + 21.0 * (t * 0.8 + phase).sin()) as u8;
+        let intensity = 0.24 + 0.18 * (t * 0.9 + phase).sin();
         shapes.push(Shape::circle_filled(
             rect.min + vec2(rect.width() * x, rect.height() * y),
-            1.3,
-            Color32::from_white_alpha(alpha),
+            radius,
+            palette.accent_icon.gamma_multiply(intensity),
         ));
     }
     ui.painter().set(index, Shape::Vec(shapes));
 }
 
-fn text_scrim(rect: Rect) -> Shape {
+fn text_scrim(ctx: &Context, rect: Rect) -> Shape {
     let mut mesh = Mesh::default();
-    let rect = rect.shrink(1.0);
+    let p = theme::palette(ctx);
+    let [r, g, b, _] = p.panel.to_array();
+    let right_alpha = if p.is_light { 130 } else { 0 };
     for (x, alpha) in [
-        (0.0, 0_u8),
-        (0.0, 248),
-        (0.22, 235),
-        (0.45, 180),
-        (0.62, 40),
-        (1.0, 0),
+        (ART_START, 255),
+        (
+            if p.is_light { 0.42 } else { 0.35 },
+            if p.is_light { 255 } else { 245 },
+        ),
+        (
+            if p.is_light { 0.58 } else { 0.54 },
+            if p.is_light { 238 } else { 185 },
+        ),
+        (0.68, if p.is_light { 185 } else { 67 }),
+        (0.83, right_alpha),
+        (1.0, right_alpha),
     ] {
         let x = rect.left() + rect.width() * x;
-        let color = Color32::from_rgba_unmultiplied(22, 15, 33, alpha);
+        let color = Color32::from_rgba_unmultiplied(r, g, b, alpha);
         for y in [rect.top(), rect.bottom()] {
             mesh.vertices.push(Vertex {
                 pos: pos2(x, y),
@@ -110,7 +120,7 @@ fn text_scrim(rect: Rect) -> Shape {
     Shape::mesh(mesh)
 }
 
-/// Procedural black hole fallback when `assets/hero-blackhole.jpg` is missing.
+/// Keep a space motif if the embedded artwork cannot be decoded.
 fn procedural_black_hole(rect: Rect) -> Vec<Shape> {
     let span = rect.width().max(rect.height());
     let center = rect.left_top() + vec2(rect.width() * 0.66, rect.height() * 0.5);
@@ -118,10 +128,9 @@ fn procedural_black_hole(rect: Rect) -> Vec<Shape> {
     let ring_rx = horizon * 1.5;
     let ring_ry = horizon * 0.42; // tilted accretion ring
     let mut shapes = Vec::new();
-    // violet gradient background
     let mut mesh = Mesh::default();
-    let base = Color32::from_rgb(21, 15, 34);
-    let glow = Color32::from_rgb(60, 30, 110);
+    let base = theme::PANEL_BASE;
+    let glow = theme::GLASS_ELEVATED;
     mesh.vertices.push(Vertex {
         pos: rect.left_top(),
         uv: WHITE_UV,
@@ -144,42 +153,35 @@ fn procedural_black_hole(rect: Rect) -> Vec<Shape> {
     });
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     shapes.push(Shape::mesh(mesh));
-    // soft violet glow
-    for (scale, alpha) in [(1.7_f32, 14_u8), (1.4, 22), (1.15, 34)] {
+    for (scale, opacity) in [(1.7_f32, 0.06), (1.4, 0.09), (1.15, 0.14)] {
         shapes.push(Shape::circle_filled(
             center,
             ring_rx * scale,
-            Color32::from_rgba_premultiplied(150, 90, 255, alpha),
+            theme::ACCENT_ICON.gamma_multiply(opacity),
         ));
     }
     // tilted glowing accretion ring (ellipse)
     shapes.push(Shape::ellipse_stroke(
         center,
         vec2(ring_rx, ring_ry),
-        eframe::egui::Stroke::new(7.0_f32, Color32::from_rgba_premultiplied(200, 120, 255, 70)),
+        eframe::egui::Stroke::new(7.0_f32, theme::ACCENT_ICON.gamma_multiply(0.3)),
     ));
     shapes.push(Shape::ellipse_stroke(
         center,
         vec2(ring_rx, ring_ry),
-        eframe::egui::Stroke::new(
-            3.0_f32,
-            Color32::from_rgba_premultiplied(235, 190, 255, 150),
-        ),
+        eframe::egui::Stroke::new(3.0_f32, theme::ACCENT_ICON.gamma_multiply(0.6)),
     ));
     shapes.push(Shape::ellipse_stroke(
         center,
         vec2(ring_rx, ring_ry),
-        eframe::egui::Stroke::new(1.4_f32, crate::theme::ACCENT_MAGENTA),
+        eframe::egui::Stroke::new(1.4_f32, theme::ACCENT_ICON),
     ));
     // event horizon: black disc + bright rim
     shapes.push(Shape::circle_filled(center, horizon, Color32::BLACK));
     shapes.push(Shape::circle_stroke(
         center,
         horizon,
-        eframe::egui::Stroke::new(
-            2.0_f32,
-            Color32::from_rgba_premultiplied(210, 170, 255, 130),
-        ),
+        eframe::egui::Stroke::new(2.0_f32, theme::ACCENT_ICON.gamma_multiply(0.55)),
     ));
     shapes
 }

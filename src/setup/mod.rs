@@ -1,6 +1,7 @@
 mod download;
+pub mod loaders;
 pub mod preflight;
-mod runtime;
+pub mod runtime;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -229,6 +230,44 @@ pub async fn install_pack_game(
     Ok((files, java))
 }
 
+/// Install any Minecraft version + optional mod loader (`Vanilla`, `Fabric`, `Quilt`, `Forge`, `NeoForge`)
+/// into `root/game-files`, returning `(version_id, java_executable)`.
+pub async fn install_versioned(
+    root: &Path,
+    game_dir: &Path,
+    mc_version: &str,
+    loader: loaders::LoaderKind,
+    loader_version: Option<&str>,
+    progress: &watch::Sender<Progress>,
+) -> Result<(String, PathBuf)> {
+    fs::create_dir_all(root).await?;
+    let root = fs::canonicalize(root).await?;
+    let _lock = installation_lock(&root.join(".setup.lock"))?;
+    let files = root.join("game-files");
+    let client = client()?;
+
+    progress.send_modify(|p| p.label = "Checking internet and disk space");
+    preflight::check_internet(&client, preflight::MOJANG_PROBE, 15).await?;
+    preflight::check_disk_space(&root, preflight::MIN_FREE_BYTES)?;
+
+    let (version_id, java) = install_game_files_for(
+        &client,
+        &files,
+        &root,
+        mc_version,
+        loader,
+        loader_version,
+        None,
+        progress,
+    )
+    .await?;
+    fs::create_dir_all(game_dir).await?;
+    if loader == loaders::LoaderKind::Fabric && mc_version == VANILLA_ID {
+        install_companion(game_dir)?;
+    }
+    Ok((version_id, java))
+}
+
 async fn install_game_files(
     client: &Client,
     files: &Path,
@@ -237,32 +276,63 @@ async fn install_game_files(
     import: Option<&Path>,
     progress: &watch::Sender<Progress>,
 ) -> Result<PathBuf> {
+    let (kind, ver) = match loader {
+        Some(v) => (loaders::LoaderKind::Fabric, Some(v)),
+        None => (loaders::LoaderKind::Vanilla, None),
+    };
+    let (_, java) =
+        install_game_files_for(client, files, root, VANILLA_ID, kind, ver, import, progress)
+            .await?;
+    Ok(java)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_game_files_for(
+    client: &Client,
+    files: &Path,
+    root: &Path,
+    mc_version: &str,
+    loader: loaders::LoaderKind,
+    loader_version: Option<&str>,
+    import: Option<&Path>,
+    progress: &watch::Sender<Progress>,
+) -> Result<(String, PathBuf)> {
+    ensure!(safe_segment(mc_version), "Invalid Minecraft version.");
     progress.send_replace(Progress::phase("Reading Minecraft version information"));
     let catalog: VersionCatalog = serde_json::from_slice(&get_metadata(client, VERSIONS).await?)?;
     let version = catalog
         .versions
         .into_iter()
-        .find(|version| version.id == VANILLA_ID)
-        .context("Minecraft 1.21.1 is missing from Mojang's version catalog.")?;
+        .find(|version| version.id == mc_version)
+        .with_context(|| {
+            format!("Minecraft {mc_version} is missing from Mojang's version catalog.")
+        })?;
     let vanilla_json = get_verified_metadata(client, &version.source).await?;
     let vanilla: Version = serde_json::from_slice(&vanilla_json)?;
-    ensure!(vanilla.id == VANILLA_ID, "Unexpected Minecraft version.");
+    ensure!(vanilla.id == mc_version, "Unexpected Minecraft version.");
 
-    let fabric = if let Some(loader) = loader {
-        ensure!(safe_segment(loader), "Invalid Fabric loader version.");
-        let url = format!(
-            "https://meta.fabricmc.net/v2/versions/loader/{VANILLA_ID}/{loader}/profile/json"
-        );
-        let data = get_metadata(client, &url).await?;
-        let profile: Version = serde_json::from_slice(&data)?;
-        ensure!(
-            profile.id == game_version(Some(loader))
-                && profile.inherits_from.as_deref() == Some(VANILLA_ID),
-            "Fabric returned an incompatible profile."
-        );
-        Some((profile, data))
-    } else {
-        None
+    let meta_loader = match (loader, loader_version) {
+        (loaders::LoaderKind::Fabric | loaders::LoaderKind::Quilt, Some(lv)) => {
+            Some(loaders::fetch_meta_loader_profile(client, mc_version, loader, lv).await?)
+        }
+        (loaders::LoaderKind::Fabric | loaders::LoaderKind::Quilt, None) => {
+            let list = loaders::fetch_loader_versions(client, loader, mc_version).await?;
+            let chosen = list
+                .iter()
+                .find(|v| v.stable)
+                .or_else(|| list.first())
+                .with_context(|| {
+                    format!(
+                        "No {} loader version found for Minecraft {mc_version}.",
+                        loader.label()
+                    )
+                })?;
+            Some(
+                loaders::fetch_meta_loader_profile(client, mc_version, loader, &chosen.version)
+                    .await?,
+            )
+        }
+        _ => None,
     };
 
     let mut jobs = BTreeMap::new();
@@ -271,52 +341,65 @@ async fn install_game_files(
         .context("Minecraft client download is missing.")?
         .client;
     let path = PathBuf::from("versions")
-        .join(VANILLA_ID)
-        .join(format!("{VANILLA_ID}.jar"));
+        .join(mc_version)
+        .join(format!("{mc_version}.jar"));
     jobs.insert(path, client_file);
-    for library in vanilla
-        .libraries
-        .iter()
-        .chain(fabric.iter().flat_map(|(profile, _)| &profile.libraries))
-    {
+
+    for library in vanilla.libraries.iter().chain(
+        meta_loader
+            .iter()
+            .flat_map(|(profile, _)| &profile.libraries),
+    ) {
         if !library.applies() {
             continue;
         }
-        let relative = library.path(Path::new(""))?;
-        let artifact = library
+        let has_artifact = library
             .downloads
             .as_ref()
-            .and_then(|download| download.artifact.as_ref());
-        let source = match artifact.and_then(|artifact| artifact.source.clone()) {
-            Some(source) => source,
-            None => {
-                let repository = library
-                    .url
-                    .as_deref()
-                    .context("Library download URL is missing.")?;
-                let maven_path = relative.strip_prefix("libraries")?;
-                let url = format!(
-                    "{}/{}",
-                    repository.trim_end_matches('/'),
-                    maven_path.display().to_string().replace('\\', "/")
-                );
-                let checksum = get_metadata(client, &format!("{url}.sha1")).await?;
-                let sha1 = std::str::from_utf8(&checksum)?
-                    .split_whitespace()
-                    .next()
-                    .context("Fabric library checksum is missing.")?;
-                ensure!(
-                    sha1.len() == 40 && sha1.bytes().all(|c| c.is_ascii_hexdigit()),
-                    "Invalid Fabric library checksum."
-                );
-                RemoteFile {
-                    url,
-                    sha1: sha1.to_owned(),
-                    size: None,
+            .is_none_or(|d| d.artifact.is_some() || d.classifiers.is_none());
+        if has_artifact {
+            let relative = library.path(Path::new(""))?;
+            let artifact = library
+                .downloads
+                .as_ref()
+                .and_then(|download| download.artifact.as_ref());
+            let source = match artifact.and_then(|artifact| artifact.source.clone()) {
+                Some(source) => source,
+                None => {
+                    let repository = library
+                        .url
+                        .as_deref()
+                        .context("Library download URL is missing.")?;
+                    let maven_path = relative.strip_prefix("libraries")?;
+                    let url = format!(
+                        "{}/{}",
+                        repository.trim_end_matches('/'),
+                        maven_path.display().to_string().replace('\\', "/")
+                    );
+                    let checksum = get_metadata(client, &format!("{url}.sha1")).await?;
+                    let sha1 = std::str::from_utf8(&checksum)?
+                        .split_whitespace()
+                        .next()
+                        .context("Loader library checksum is missing.")?;
+                    ensure!(
+                        sha1.len() == 40 && sha1.bytes().all(|c| c.is_ascii_hexdigit()),
+                        "Invalid loader library checksum."
+                    );
+                    RemoteFile {
+                        url,
+                        sha1: sha1.to_owned(),
+                        size: None,
+                    }
                 }
-            }
-        };
-        jobs.insert(relative, source);
+            };
+            jobs.insert(relative, source);
+        }
+        if let Some(native_art) = library.native_artifact()
+            && let Some(source) = native_art.source.clone()
+        {
+            let native_rel = PathBuf::from("libraries").join(&native_art.path);
+            jobs.insert(native_rel, source);
+        }
     }
 
     if let Some(logging) = vanilla.logging
@@ -378,17 +461,11 @@ async fn install_game_files(
     )
     .await?;
 
-    let java_version = vanilla
-        .java_version
-        .context("Minecraft's Java requirement is missing.")?;
-    let java = runtime::ensure_java(
-        client,
-        root,
-        &java_version.component,
-        java_version.major,
-        progress,
-    )
-    .await?;
+    let (java_component, java_major) = match vanilla.java_version {
+        Some(jv) => (jv.component, jv.major.max(8)),
+        None => infer_java_for_mc(mc_version),
+    };
+    let java = runtime::ensure_java(client, root, &java_component, java_major, progress).await?;
 
     write_atomic(
         &files
@@ -396,11 +473,51 @@ async fn install_game_files(
             .join(format!("{}.json", assets.id)),
         &asset_json,
     )?;
-    write_version(files, VANILLA_ID, &vanilla_json)?;
-    if let Some((profile, data)) = fabric {
+    write_version(files, mc_version, &vanilla_json)?;
+
+    let active_version_id = if let Some((profile, data)) = meta_loader {
         write_version(files, &profile.id, &data)?;
+        profile.id
+    } else if matches!(
+        loader,
+        loaders::LoaderKind::Forge | loaders::LoaderKind::NeoForge
+    ) {
+        let lv = match loader_version {
+            Some(v) => v.to_owned(),
+            None => {
+                let list = loaders::fetch_loader_versions(client, loader, mc_version).await?;
+                list.iter()
+                    .find(|v| v.stable)
+                    .or_else(|| list.first())
+                    .with_context(|| {
+                        format!(
+                            "No {} build found for Minecraft {mc_version}.",
+                            loader.label()
+                        )
+                    })?
+                    .version
+                    .clone()
+            }
+        };
+        loaders::install_installer_loader(client, files, &java, mc_version, loader, &lv, progress)
+            .await?
+    } else {
+        mc_version.to_owned()
+    };
+
+    Ok((active_version_id, java))
+}
+
+fn infer_java_for_mc(mc_version: &str) -> (String, u32) {
+    let parts: Vec<u32> = mc_version
+        .split('.')
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    match parts.as_slice() {
+        [1, minor, ..] if *minor <= 16 => ("jre-legacy".to_owned(), 8),
+        [1, minor, ..] if *minor <= 20 => ("java-runtime-gamma".to_owned(), 17),
+        _ => ("java-runtime-delta".to_owned(), 21),
     }
-    Ok(java)
 }
 
 fn write_version(files: &Path, id: &str, json: &[u8]) -> Result<()> {
