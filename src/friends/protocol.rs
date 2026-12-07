@@ -51,6 +51,8 @@ pub enum FriendMsg {
         name: String,
         world: String,
     },
+    /// Host stopped sharing or revoked this friend's world invite.
+    WorldInviteRevoked,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,9 +83,14 @@ pub enum FriendEvent {
     },
     PresenceChanged,
     WorldInvite {
+        peer: String,
         name: String,
         world: String,
         code: String,
+        unix: u64,
+    },
+    WorldInviteRevoked {
+        peer: String,
     },
 }
 
@@ -438,6 +445,20 @@ impl FriendsService {
         .await?;
         Ok(())
     }
+
+    /// Notify a friend that their world invite was revoked or sharing stopped.
+    pub async fn send_world_invite_revoked(&self, id: &str) -> Result<()> {
+        let parsed = id
+            .parse::<iroh::EndpointId>()
+            .context("Invalid friend id.")?;
+        send_to(
+            &self.endpoint,
+            EndpointAddr::new(parsed),
+            FriendMsg::WorldInviteRevoked,
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 impl Drop for FriendsService {
@@ -575,9 +596,24 @@ async fn handle_stream(
             Some(FriendMsg::ChatAck { unix })
         }
         FriendMsg::WorldInvite { code, name, world } => {
+            if let Ok(mut data) = state.data.write()
+                && let Some(friend) = data.friends.iter_mut().find(|f| f.id == peer_id)
+            {
+                friend.presence = Presence::InGame;
+            }
+            let _ = state.events.send(FriendEvent::WorldInvite {
+                peer: peer_id,
+                name,
+                world,
+                code,
+                unix: unix_now(),
+            });
+            None
+        }
+        FriendMsg::WorldInviteRevoked => {
             let _ = state
                 .events
-                .send(FriendEvent::WorldInvite { name, world, code });
+                .send(FriendEvent::WorldInviteRevoked { peer: peer_id });
             None
         }
         // responses arriving on a spawned stream are ignored here
@@ -862,12 +898,22 @@ mod e2e_tests {
         })
         .await;
         match event {
-            FriendEvent::WorldInvite { code, .. } => {
+            FriendEvent::WorldInvite { peer, code, .. } => {
+                assert_eq!(peer, alice_id);
                 assert_eq!(code, world_code);
                 // existing private-world flow can parse it
                 let invite = crate::worlds::Invite::parse(&code)?;
                 assert_eq!(invite.name(), "Bob");
             }
+            _ => unreachable!(),
+        }
+        alice.send_world_invite_revoked(&bob_id).await?;
+        let revoked = next_event(&mut bob_rx, |e| {
+            matches!(e, FriendEvent::WorldInviteRevoked { .. })
+        })
+        .await;
+        match revoked {
+            FriendEvent::WorldInviteRevoked { peer } => assert_eq!(peer, alice_id),
             _ => unreachable!(),
         }
         backend_task.abort();

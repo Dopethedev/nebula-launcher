@@ -28,6 +28,7 @@ mod first_run;
 mod friends;
 mod i18n;
 mod instances;
+mod invites_page;
 mod launcher;
 mod library;
 mod logging;
@@ -171,6 +172,7 @@ enum Page {
     Play,
     Mods,
     Worlds,
+    Invites,
     Friends,
     Console,
     Settings,
@@ -182,6 +184,7 @@ impl Page {
             Self::Play => "Play",
             Self::Mods => "Mods & Modpacks",
             Self::Worlds => "Worlds",
+            Self::Invites => "Invites",
             Self::Friends => "Friends",
             Self::Console => "Console",
             Self::Settings => "Settings",
@@ -194,6 +197,7 @@ impl Page {
             Self::Play => "Find a world or setup",
             Self::Mods => "Filter mods & modpacks",
             Self::Worlds => "Find a world",
+            Self::Invites => "Filter live invites",
             Self::Friends => "Search friends",
             Self::Console => "Use console filter below",
             Self::Settings => "Filter settings",
@@ -230,6 +234,12 @@ struct Nebula {
     chat_input: String,
     typing: std::collections::HashMap<String, std::time::Instant>,
     toasts: std::collections::VecDeque<Toast>,
+    live_invites: Vec<invites_page::LiveInvite>,
+    joining_invite_peer: Option<String>,
+    invited_peers: std::collections::HashMap<String, String>,
+    was_sharing: bool,
+    invite_send_tx: tokio::sync::mpsc::UnboundedSender<(String, Result<(), String>)>,
+    invite_send_rx: tokio::sync::mpsc::UnboundedReceiver<(String, Result<(), String>)>,
     friends_dir: std::path::PathBuf,
     artwork: Option<egui::TextureHandle>,
     world_shelf: dashboard::WorldShelf,
@@ -297,8 +307,10 @@ impl Nebula {
             (None, tokio::sync::mpsc::unbounded_channel().1)
         };
 
+        let (invite_send_tx, invite_send_rx) = tokio::sync::mpsc::unbounded_channel();
         let start_page = match std::env::var("NEBULA_PAGE").ok().as_deref() {
             Some("worlds") => Page::Worlds,
+            Some("invites") => Page::Invites,
             Some("friends") => Page::Friends,
             Some("mods") => Page::Mods,
             Some("console") => Page::Console,
@@ -332,6 +344,12 @@ impl Nebula {
             chat_input: String::new(),
             typing: std::collections::HashMap::new(),
             toasts: std::collections::VecDeque::new(),
+            live_invites: Vec::new(),
+            joining_invite_peer: None,
+            invited_peers: std::collections::HashMap::new(),
+            was_sharing: false,
+            invite_send_tx,
+            invite_send_rx,
             friends_dir,
             artwork: background::load(&creation.egui_ctx),
             world_shelf: dashboard::WorldShelf::default(),
@@ -353,6 +371,11 @@ impl Nebula {
         if self.page != page {
             self.page = page;
             self.message = None;
+        }
+        if page == Page::Invites {
+            for invite in &mut self.live_invites {
+                invite.unread = false;
+            }
         }
     }
 
@@ -482,41 +505,90 @@ impl Nebula {
     /// Send a world invite to a friend, reusing the private-world flow.
     pub fn invite_friend_to_world(&mut self, id: &str) {
         let Some(service) = self.friends_service.clone() else {
+            self.set_message("Friends network is unavailable.".to_owned(), true);
             return;
         };
         if !self.worlds.is_sharing() {
+            self.set_message(
+                "Open a world to LAN and start sharing before inviting a friend.".to_owned(),
+                false,
+            );
             return;
         }
         let id = id.to_owned();
-        let mc_name = service
-            .data
-            .read()
-            .ok()
-            .and_then(|d| {
-                d.friends.iter().find(|f| f.id == id).map(|f| {
-                    if f.mc_username.trim().is_empty() {
-                        f.name.clone()
-                    } else {
-                        f.mc_username.clone()
-                    }
-                })
+        let Some((friend_name, mc_name)) = service.data.read().ok().and_then(|d| {
+            d.friends.iter().find(|f| f.id == id).map(|f| {
+                let mc = if f.mc_username.trim().is_empty() {
+                    f.name.trim().to_owned()
+                } else {
+                    f.mc_username.trim().to_owned()
+                };
+                (f.name.clone(), mc)
             })
-            .unwrap_or_default();
-        if !launcher::valid_username(&mc_name) {
-            return;
-        }
-        let my_name = self.profile.offline.username.trim().to_owned();
-        let Some(Ok(code)) = self.worlds.make_world_invite(&mc_name) else {
+        }) else {
             return;
         };
+        if !launcher::valid_username(&mc_name) {
+            self.set_message(
+                format!("Set a valid Minecraft username for {friend_name} before inviting."),
+                true,
+            );
+            return;
+        }
+        if self.profile.mode == LaunchMode::Offline
+            && mc_name.eq_ignore_ascii_case(self.profile.offline.username.trim())
+        {
+            self.set_message(
+                "The host and guest need different Minecraft usernames.".to_owned(),
+                true,
+            );
+            return;
+        }
+        let my_name = match self.profile.mode {
+            LaunchMode::Microsoft if !self.profile.microsoft_username.trim().is_empty() => {
+                self.profile.microsoft_username.trim().to_owned()
+            }
+            _ => {
+                let offline = self.profile.offline.username.trim();
+                if !offline.is_empty() {
+                    offline.to_owned()
+                } else if !self.friend_name.trim().is_empty() {
+                    self.friend_name.trim().to_owned()
+                } else {
+                    "Friend".to_owned()
+                }
+            }
+        };
+        let Some(result) = self.worlds.make_world_invite(&mc_name) else {
+            return;
+        };
+        let code = match result {
+            Ok(code) => code,
+            Err(error) => {
+                self.set_message(error.to_string(), true);
+                return;
+            }
+        };
+        self.worlds.set_invited(mc_name.clone());
+        self.invited_peers.insert(id.clone(), mc_name);
         let world = self
-            .world_shelf
-            .latest_name()
+            .worlds
+            .world_name()
+            .map(str::to_owned)
+            .or_else(|| self.world_shelf.latest_name())
             .unwrap_or_else(|| "your world".to_owned());
+        self.message = Some((format!("Sending invite to {friend_name}…"), false));
+        let tx = self.invite_send_tx.clone();
+        let ctx = self.egui_ctx.clone();
         self.runtime.spawn(async move {
-            let _ = service
+            let res = service
                 .send_world_invite(&id, &code, &my_name, &world)
-                .await;
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send((friend_name, res));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -758,40 +830,29 @@ impl Nebula {
                         self.chat_open = Some(id);
                         self.chat_input.clear();
                     }
-                    // Invite to my world: send a Nebula world invite card.
+                    // Invite to my world: send a Nebula world invite to their invite box.
                     let can_invite = self.worlds.is_sharing();
-                    let svc = service.clone();
                     let id = friend.id.clone();
-                    let name = friend.name.clone();
                     let mc_name = if friend.mc_username.trim().is_empty() {
                         friend.name.clone()
                     } else {
                         friend.mc_username.clone()
                     };
-                    let my_name = self.profile.offline.username.trim().to_owned();
                     let invite_ready = can_invite && launcher::valid_username(&mc_name);
+                    let already_invited = can_invite && self.invited_peers.contains_key(&friend.id);
+                    let invite_label = if already_invited {
+                        "Invite again"
+                    } else {
+                        "Invite to my world"
+                    };
                     if ui
-                        .add_enabled(invite_ready, Button::new("Invite to my world"))
+                        .add_enabled(invite_ready, Button::new(invite_label))
                         .on_disabled_hover_text(
                             "Start hosting and check your friend's Minecraft username.",
                         )
                         .clicked()
-                        && let Some(result) = self.worlds.make_world_invite(&mc_name)
                     {
-                        match result {
-                            Ok(code) => {
-                                let world = self
-                                    .world_shelf
-                                    .latest_name()
-                                    .unwrap_or_else(|| "your world".to_owned());
-                                self.runtime.spawn(async move {
-                                    let _ =
-                                        svc.send_world_invite(&id, &code, &my_name, &world).await;
-                                });
-                                self.set_message(format!("World invite sent to {name}."), false);
-                            }
-                            Err(error) => self.set_message(error.to_string(), true),
-                        }
+                        self.invite_friend_to_world(&id);
                     }
                     let svc = service.clone();
                     let id = friend.id.clone();
@@ -1623,16 +1684,65 @@ impl Nebula {
 
     fn world_event(&mut self, event: WorldEvent) {
         match event {
-            WorldEvent::Message(message, error) => self.set_message(message, error),
+            WorldEvent::Message(message, error) => {
+                if error
+                    && !self.worlds.is_joining()
+                    && let Some(peer) = self.joining_invite_peer.take()
+                {
+                    let lower = message.to_ascii_lowercase();
+                    if lower.contains("no longer valid")
+                        || lower.contains("world is closed")
+                        || lower.contains("did not respond")
+                        || lower.contains("did not verify")
+                    {
+                        self.live_invites.retain(|invite| invite.peer != peer);
+                    }
+                }
+                self.set_message(message, error);
+            }
             WorldEvent::Connected(address) => {
+                let accepted_peer = self.joining_invite_peer.take();
                 if !self.can_launch() {
                     self.worlds.disconnect();
                     self.set_message("Close the running game before joining an invite.", true);
                 } else if !self.launch(Some(&address)) {
                     self.worlds.disconnect();
+                } else if let Some(peer) = accepted_peer {
+                    self.live_invites.retain(|invite| invite.peer != peer);
                 }
             }
+            WorldEvent::Revoked(mc_name) => {
+                self.revoke_invited_peers_for(&mc_name);
+                self.set_message(format!("Invite revoked for {mc_name}."), false);
+            }
         }
+    }
+
+    fn revoke_invited_peers_for(&mut self, mc_name: &str) {
+        let targets: Vec<String> = self
+            .invited_peers
+            .iter()
+            .filter(|(_, name)| name.eq_ignore_ascii_case(mc_name))
+            .map(|(peer, _)| peer.clone())
+            .collect();
+        for peer in &targets {
+            self.invited_peers.remove(peer);
+        }
+        self.notify_invites_revoked(targets);
+    }
+
+    fn notify_invites_revoked(&mut self, peers: Vec<String>) {
+        if peers.is_empty() {
+            return;
+        }
+        let Some(service) = self.friends_service.clone() else {
+            return;
+        };
+        self.runtime.spawn(async move {
+            for peer in peers {
+                let _ = service.send_world_invite_revoked(&peer).await;
+            }
+        });
     }
 
     fn poll_friend_events(&mut self, ctx: &Context) {
@@ -1649,6 +1759,22 @@ impl Nebula {
             repaint = true;
             self.friend_event(event);
         }
+        while let Ok((friend_name, result)) = self.invite_send_rx.try_recv() {
+            repaint = true;
+            match result {
+                Ok(()) => {
+                    self.message = Some((format!("Invite sent to {friend_name}."), false));
+                    self.toast(format!("Invite sent to {friend_name}"));
+                }
+                Err(error) => {
+                    self.message = Some((
+                        format!("Could not deliver invite to {friend_name}: {error}"),
+                        true,
+                    ));
+                    self.toast(format!("Could not reach {friend_name}"));
+                }
+            }
+        }
         if repaint {
             ctx.request_repaint();
         }
@@ -1659,7 +1785,8 @@ impl Nebula {
         match event {
             RequestAdded { name } => self.toast(format!("{name} wants to be friends")),
             RequestAccepted { name } => self.toast(format!("{name} accepted your request")),
-            RequestDeclined | PresenceChanged => {}
+            RequestDeclined => {}
+            PresenceChanged => self.prune_offline_invites(),
             Typing { peer } => {
                 self.typing.insert(peer, std::time::Instant::now());
             }
@@ -1670,11 +1797,101 @@ impl Nebula {
                 }
             }
             WorldInvite {
-                name, world, code, ..
+                peer,
+                name,
+                world,
+                code,
+                unix,
             } => {
-                self.worlds.set_world_name(world.clone());
-                self.toast(format!("{name} invited you to {world}"));
-                self.join_world_invite(code);
+                let Ok(parsed) = worlds::Invite::parse(&code) else {
+                    tracing::warn!(peer = %peer, "Ignored invalid world invite");
+                    return;
+                };
+                let friend_info = self.friends_service.as_ref().and_then(|service| {
+                    service.data.read().ok().and_then(|data| {
+                        data.friends
+                            .iter()
+                            .find(|f| f.id == peer)
+                            .map(|f| (f.name.clone(), f.presence))
+                    })
+                });
+                let from_name = if !name.trim().is_empty() {
+                    name.trim().to_owned()
+                } else if let Some((saved_name, _)) = &friend_info {
+                    saved_name.clone()
+                } else {
+                    truncate_id(&peer)
+                };
+                let world_name = if world.trim().is_empty() {
+                    "Friend's world".to_owned()
+                } else {
+                    world.trim().to_owned()
+                };
+                let seen_in_game = friend_info
+                    .map(|(_, presence)| presence == friends::model::Presence::InGame)
+                    .unwrap_or(false);
+
+                self.live_invites.retain(|invite| invite.peer != peer);
+                self.live_invites.insert(
+                    0,
+                    invites_page::LiveInvite {
+                        peer: peer.clone(),
+                        from_name: from_name.clone(),
+                        world: world_name.clone(),
+                        code,
+                        invited_username: parsed.name().to_owned(),
+                        received_unix: unix,
+                        received_at: std::time::Instant::now(),
+                        unread: self.page != Page::Invites,
+                        seen_in_game,
+                    },
+                );
+                self.invite_toast(peer, from_name, world_name);
+                if let Some(ctx) = &self.egui_ctx {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                        egui::UserAttentionType::Informational,
+                    ));
+                }
+            }
+            WorldInviteRevoked { peer } => {
+                self.live_invites.retain(|invite| invite.peer != peer);
+                self.toasts.retain(|toast| {
+                    !matches!(&toast.action, Some(ToastAction::JoinInvite(p)) if p == &peer)
+                });
+                if self.joining_invite_peer.as_deref() == Some(peer.as_str())
+                    && self.worlds.cancel_pending()
+                {
+                    self.joining_invite_peer = None;
+                    self.set_message("The host closed or revoked that invite.", false);
+                }
+            }
+        }
+    }
+
+    fn prune_offline_invites(&mut self) {
+        let Some(service) = &self.friends_service else {
+            return;
+        };
+        let Ok(data) = service.data.read() else {
+            return;
+        };
+        self.live_invites.retain(|invite| {
+            let Some(friend) = data.friends.iter().find(|f| f.id == invite.peer) else {
+                return true;
+            };
+            match friend.presence {
+                friends::model::Presence::InGame => true,
+                friends::model::Presence::Online => {
+                    !(invite.seen_in_game && invite.received_at.elapsed().as_secs() > 5)
+                }
+                friends::model::Presence::Offline => invite.received_at.elapsed().as_secs() <= 3,
+            }
+        });
+        for invite in &mut self.live_invites {
+            if let Some(friend) = data.friends.iter().find(|f| f.id == invite.peer)
+                && friend.presence == friends::model::Presence::InGame
+            {
+                invite.seen_in_game = true;
             }
         }
     }
@@ -1682,41 +1899,131 @@ impl Nebula {
     fn toast(&mut self, text: String) {
         self.toasts.push_back(Toast {
             text,
+            detail: None,
             created: std::time::Instant::now(),
+            ttl_secs: 5,
+            action: None,
         });
         while self.toasts.len() > 4 {
             self.toasts.pop_front();
         }
     }
 
-    fn join_world_invite(&mut self, code: String) {
+    fn invite_toast(&mut self, peer: String, from_name: String, world: String) {
+        self.toasts.retain(
+            |toast| !matches!(&toast.action, Some(ToastAction::JoinInvite(p)) if p == &peer),
+        );
+        self.toasts.push_back(Toast {
+            text: format!("{from_name} invited you to {world}"),
+            detail: Some("Live in your Invite Box — click Join to enter.".to_owned()),
+            created: std::time::Instant::now(),
+            ttl_secs: 12,
+            action: Some(ToastAction::JoinInvite(peer)),
+        });
+        while self.toasts.len() > 4 {
+            self.toasts.pop_front();
+        }
+    }
+
+    pub fn join_live_invite(&mut self, peer: &str) {
+        if !self.can_launch() {
+            self.set_message("Close the running game before joining an invite.", true);
+            return;
+        }
+        if self.worlds.is_busy() || self.worlds.is_guest_connected() {
+            self.set_message(
+                "Finish or disconnect the current world connection first.",
+                false,
+            );
+            return;
+        }
+        let Some(invite) = self.live_invites.iter_mut().find(|i| i.peer == peer) else {
+            return;
+        };
+        invite.unread = false;
+        let code = invite.code.clone();
+        let world = invite.world.clone();
+        self.worlds.set_world_name(world.clone());
         match self.worlds.join_code(&self.runtime, &code, &self.profile) {
             Ok(()) => {
-                self.page = Page::Worlds;
-                self.set_message("Joining world from a friend…".to_owned(), false);
+                self.joining_invite_peer = Some(peer.to_owned());
+                self.set_message(format!("Connecting to {world}…"), false);
             }
-            Err(error) => self.set_message(error, true),
+            Err(error) => {
+                self.worlds.set_recovery(&error);
+                self.set_message(error, true);
+            }
         }
     }
 
     fn render_toasts(&mut self, ctx: &Context) {
         let now = std::time::Instant::now();
         self.toasts
-            .retain(|toast| now.duration_since(toast.created).as_secs() < 5);
+            .retain(|toast| now.duration_since(toast.created).as_secs() < toast.ttl_secs);
         if self.toasts.is_empty() {
             return;
         }
+        let p = theme::palette(ctx);
+        let can_join_now =
+            self.can_launch() && !self.worlds.is_busy() && !self.worlds.is_guest_connected();
+        let toasts: Vec<Toast> = self.toasts.iter().cloned().collect();
+        let mut join_peer = None;
+        let mut open_invites = false;
+        let mut dismiss_idx = None;
+
         egui::Area::new(egui::Id::new("toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -50.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                for toast in &self.toasts {
+                for (idx, toast) in toasts.iter().enumerate() {
                     theme::glass_card(ui, |ui| {
-                        ui.label(RichText::new(&toast.text).color(TEXT));
+                        ui.set_max_width(340.0);
+                        ui.horizontal(|ui| {
+                            if toast.action.is_some() {
+                                theme::badge_pill(ui, "INVITE", p.online);
+                            }
+                            ui.label(theme::semibold(&toast.text).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    dismiss_idx = Some(idx);
+                                }
+                            });
+                        });
+                        if let Some(detail) = &toast.detail {
+                            ui.label(RichText::new(detail).color(p.muted).size(12.0));
+                        }
+                        if let Some(ToastAction::JoinInvite(peer)) = &toast.action {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(can_join_now, primary_button("Join"))
+                                    .clicked()
+                                {
+                                    join_peer = Some(peer.clone());
+                                    dismiss_idx = Some(idx);
+                                }
+                                if ui.button("Open Invites").clicked() {
+                                    open_invites = true;
+                                    dismiss_idx = Some(idx);
+                                }
+                            });
+                        }
                     });
                     ui.add_space(4.0);
                 }
             });
+
+        if let Some(idx) = dismiss_idx
+            && idx < self.toasts.len()
+        {
+            self.toasts.remove(idx);
+        }
+        if open_invites {
+            self.navigate(Page::Invites);
+        }
+        if let Some(peer) = join_peer {
+            self.join_live_invite(&peer);
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
@@ -2023,6 +2330,60 @@ impl eframe::App for Nebula {
                                             self.world_event(event);
                                         }
                                     }
+                                    Page::Invites => {
+                                        let can_launch = self.can_launch();
+                                        let busy = self.setup.is_busy()
+                                            || self.mods.is_busy()
+                                            || self.worlds.is_busy();
+                                        let is_joining = self.worlds.is_joining();
+                                        let guest_status = self.worlds.guest_status();
+                                        if let Some(action) = invites_page::show(
+                                            ui,
+                                            invites_page::InvitesView {
+                                                invites: &self.live_invites,
+                                                profile: &self.profile,
+                                                search: &self.world_search,
+                                                can_launch,
+                                                busy,
+                                                is_joining,
+                                                joining_peer: self.joining_invite_peer.as_deref(),
+                                                joining_world: self.worlds.world_name(),
+                                                guest_status: guest_status.as_deref(),
+                                            },
+                                        ) {
+                                            match action {
+                                                invites_page::InviteAction::Join(peer) => {
+                                                    self.join_live_invite(&peer);
+                                                }
+                                                invites_page::InviteAction::Dismiss(peer) => {
+                                                    self.live_invites
+                                                        .retain(|invite| invite.peer != peer);
+                                                }
+                                                invites_page::InviteAction::CancelJoin => {
+                                                    if self.worlds.cancel_pending() {
+                                                        self.joining_invite_peer = None;
+                                                        self.set_message(
+                                                            "Connection cancelled.".to_owned(),
+                                                            false,
+                                                        );
+                                                    }
+                                                }
+                                                invites_page::InviteAction::DisconnectGuest => {
+                                                    self.worlds.disconnect();
+                                                    self.set_message(
+                                                        "Disconnected from your friend.".to_owned(),
+                                                        false,
+                                                    );
+                                                }
+                                                invites_page::InviteAction::OpenFriends => {
+                                                    self.navigate(Page::Friends);
+                                                }
+                                                invites_page::InviteAction::OpenWorlds => {
+                                                    self.navigate(Page::Worlds);
+                                                }
+                                            }
+                                        }
+                                    }
                                     Page::Friends => self.friends_page(ui),
                                     Page::Console => {
                                         let log = self.game_log_path();
@@ -2059,6 +2420,12 @@ impl eframe::App for Nebula {
             self.world_event(event);
             ui.ctx().request_repaint();
         }
+        let is_sharing_now = self.worlds.is_sharing();
+        if self.was_sharing && !is_sharing_now {
+            let peers: Vec<String> = self.invited_peers.drain().map(|(peer, _)| peer).collect();
+            self.notify_invites_revoked(peers);
+        }
+        self.was_sharing = is_sharing_now;
         let (_, _, content_game) = self.active_modrinth_target();
         let destination = self.sharing_destination();
         if let Some(result) = self.mods.poll(
@@ -2111,9 +2478,18 @@ fn truncate_id(id: &str) -> String {
     }
 }
 
+#[derive(Clone)]
+enum ToastAction {
+    JoinInvite(String),
+}
+
+#[derive(Clone)]
 struct Toast {
     text: String,
+    detail: Option<String>,
     created: std::time::Instant,
+    ttl_secs: u64,
+    action: Option<ToastAction>,
 }
 
 /// Best-effort open a URL in the default browser. Cross-platform; no extra crate.

@@ -5,6 +5,17 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.6] - 2026-12-07
+
+### Added
+- Dedicated **Invites** tab (`src/invites_page.rs`) and sidebar live-invite badge for live world invitations only, where players can click an invite or **Join World** to join immediately.
+- Compact **Invite box** card on the Play rail when live invites are present, plus clickable 12-second invite toast notifications (**Join** / **Open Invites**) and OS window attention alerts.
+
+### Changed
+- Incoming friend world invites go into the Invite Box instead of auto-joining immediately.
+- Unified world invite sending with clear disabled tooltips when not hosting and async delivery feedback.
+- Added `FriendMsg::WorldInviteRevoked` and presence-based pruning so revoked, closed, or offline host invites clear automatically from the Invite Box.
+
 ## [0.1.5] - 2026-12-07
 
 ### Fixed

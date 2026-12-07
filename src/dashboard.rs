@@ -29,6 +29,7 @@ impl Nebula {
             (Page::Play, theme::Icon::Play),
             (Page::Mods, theme::Icon::Mods),
             (Page::Worlds, theme::Icon::Worlds),
+            (Page::Invites, theme::Icon::Invites),
             (Page::Friends, theme::Icon::Friends),
             (Page::Console, theme::Icon::Console),
             (Page::Settings, theme::Icon::Settings),
@@ -76,6 +77,19 @@ impl Nebula {
                 font_id,
                 if selected { p.text } else { p.muted },
             );
+            if page == Page::Invites && !self.live_invites.is_empty() {
+                let count = self.live_invites.len().to_string();
+                let pill_center = egui::pos2(rect.right() - 18.0, rect.center().y);
+                let pill_rect = egui::Rect::from_center_size(pill_center, vec2(22.0, 17.0));
+                painter.rect_filled(pill_rect, 8.5, p.online);
+                painter.text(
+                    pill_center,
+                    egui::Align2::CENTER_CENTER,
+                    count,
+                    egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())),
+                    Color32::from_rgb(12, 18, 28),
+                );
+            }
             if response.clicked() {
                 self.navigate(page);
             }
@@ -713,6 +727,86 @@ impl Nebula {
             }
         }
         ui.add_space(8.0);
+        if !self.live_invites.is_empty() {
+            let p = theme::palette(ui.ctx());
+            let mut join_peer = None;
+            let mut open_invites = false;
+            let join_ready =
+                can_launch && !busy && !self.worlds.is_busy() && !self.worlds.is_guest_connected();
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(theme::semibold("Invite box").size(16.0));
+                    theme::badge_pill(ui, &format!("{} live", self.live_invites.len()), p.online);
+                });
+                for invite in self.live_invites.iter().take(3) {
+                    ui.horizontal(|ui| {
+                        let cursor = if join_ready {
+                            egui::CursorIcon::PointingHand
+                        } else {
+                            egui::CursorIcon::Default
+                        };
+                        let info_resp = ui
+                            .scope_builder(
+                                egui::UiBuilder::new().sense(egui::Sense::click()),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Label::new(theme::semibold(&invite.world))
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(cursor)
+                                        .clicked()
+                                        && join_ready
+                                    {
+                                        join_peer = Some(invite.peer.clone());
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(format!("from {}", invite.from_name))
+                                                    .color(p.muted)
+                                                    .size(11.5),
+                                            )
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(cursor)
+                                        .clicked()
+                                        && join_ready
+                                    {
+                                        join_peer = Some(invite.peer.clone());
+                                    }
+                                },
+                            )
+                            .response
+                            .on_hover_cursor(cursor);
+                        if info_resp.clicked() && join_ready {
+                            join_peer = Some(invite.peer.clone());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(join_ready, Button::new("Join").small())
+                                .clicked()
+                            {
+                                join_peer = Some(invite.peer.clone());
+                            }
+                        });
+                    });
+                }
+                if rail_button(ui, "Open invites \u{2192}").clicked() {
+                    open_invites = true;
+                }
+            });
+            if let Some(peer) = join_peer {
+                self.join_live_invite(&peer);
+            }
+            if open_invites {
+                self.navigate(Page::Invites);
+            }
+            ui.add_space(8.0);
+        }
         if self.profile.friends_enabled {
             let p = theme::palette(ui.ctx());
             let snapshot = self.friends_service.as_ref().and_then(|service| {
@@ -762,7 +856,21 @@ impl Nebula {
                                 ui.painter().circle_filled(dot.center(), 3.0, color);
                                 ui.add(egui::Label::new(&friend.name).truncate());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("Invite").clicked() {
+                                    let can_invite = self.worlds.is_sharing();
+                                    let invite_label = if can_invite
+                                        && self.invited_peers.contains_key(&friend.id)
+                                    {
+                                        "Resend"
+                                    } else {
+                                        "Invite"
+                                    };
+                                    if ui
+                                        .add_enabled(can_invite, Button::new(invite_label).small())
+                                        .on_disabled_hover_text(
+                                            "Open a world to LAN and click Share World first.",
+                                        )
+                                        .clicked()
+                                    {
                                         invite = Some(friend.id.clone());
                                     }
                                     if ui.small_button("Chat").clicked() {

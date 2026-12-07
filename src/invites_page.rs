@@ -1,0 +1,416 @@
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align, Button, Layout, RichText, Stroke, Ui};
+
+use crate::{
+    friends::protocol::format_time,
+    launcher::{LaunchMode, Profile},
+    primary_button, theme,
+};
+
+#[derive(Clone, Debug)]
+pub struct LiveInvite {
+    pub peer: String,
+    pub from_name: String,
+    pub world: String,
+    pub code: String,
+    pub invited_username: String,
+    pub received_unix: u64,
+    pub received_at: Instant,
+    pub unread: bool,
+    pub seen_in_game: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InviteAction {
+    Join(String),
+    Dismiss(String),
+    CancelJoin,
+    DisconnectGuest,
+    OpenFriends,
+    OpenWorlds,
+}
+
+pub struct InvitesView<'a> {
+    pub invites: &'a [LiveInvite],
+    pub profile: &'a Profile,
+    pub search: &'a str,
+    pub can_launch: bool,
+    pub busy: bool,
+    pub is_joining: bool,
+    pub joining_peer: Option<&'a str>,
+    pub joining_world: Option<&'a str>,
+    pub guest_status: Option<&'a str>,
+}
+
+pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
+    let InvitesView {
+        invites,
+        profile,
+        search,
+        can_launch,
+        busy,
+        is_joining,
+        joining_peer,
+        joining_world,
+        guest_status,
+    } = view;
+    let p = theme::palette(ui.ctx());
+    let mut action = None;
+
+    if let Some(status) = guest_status {
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::badge_pill(ui, "CONNECTED", p.online);
+                let world = joining_world.unwrap_or("Friend's world");
+                ui.label(theme::semibold(format!("{world} · {status}")));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Disconnect").clicked() {
+                        action = Some(InviteAction::DisconnectGuest);
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+    } else if is_joining {
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                theme::badge_pill(ui, "CONNECTING", p.accent_icon);
+                let world = joining_world.unwrap_or("friend's world");
+                ui.label(theme::semibold(format!("Joining {world}…")));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        action = Some(InviteAction::CancelJoin);
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+    }
+
+    theme::glass_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::heading("Invite Box", 20.0));
+            if !invites.is_empty() {
+                theme::badge_pill(ui, &format!("{} LIVE", invites.len()), p.online);
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Live world invites from your friends appear here automatically. Click an invite to join.",
+            )
+            .color(p.muted),
+        );
+    });
+    ui.add_space(10.0);
+
+    let filter = search.trim().to_ascii_lowercase();
+    let visible: Vec<&LiveInvite> = invites
+        .iter()
+        .filter(|invite| {
+            filter.is_empty()
+                || invite.from_name.to_ascii_lowercase().contains(&filter)
+                || invite.world.to_ascii_lowercase().contains(&filter)
+                || invite
+                    .invited_username
+                    .to_ascii_lowercase()
+                    .contains(&filter)
+        })
+        .collect();
+
+    if visible.is_empty() {
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let headline = if invites.is_empty() {
+                "No live invites right now"
+            } else {
+                "No invites match your search"
+            };
+            ui.label(theme::semibold(headline).size(16.0));
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Ask a friend to open a world and click Invite, or add friends to receive live world invites here.",
+                )
+                .color(p.muted),
+            );
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(primary_button("Open Friends")).clicked() {
+                    action = Some(InviteAction::OpenFriends);
+                }
+                if ui.button("Paste code in Worlds").clicked() {
+                    action = Some(InviteAction::OpenWorlds);
+                }
+            });
+        });
+        return action;
+    }
+
+    let join_ready = can_launch && !busy && guest_status.is_none();
+    for invite in visible {
+        let is_this_joining = is_joining && joining_peer == Some(invite.peer.as_str());
+        let mut info_clicked = false;
+        let mut join_clicked = false;
+        let mut dismiss_clicked = false;
+        theme::interactive_card(
+            ui,
+            ("live_invite_card", &invite.peer),
+            is_this_joining,
+            |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let info_resp = ui
+                        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(10.0, 10.0),
+                                    egui::Sense::hover(),
+                                );
+                                let pulse = if !profile.reduce_motion {
+                                    let t = ui.ctx().input(|i| i.time) as f32;
+                                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                                    0.55 + 0.45 * (t * 3.5).sin()
+                                } else {
+                                    1.0
+                                };
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    4.0,
+                                    p.online.gamma_multiply(pulse),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Label::new(theme::bold(&invite.world).size(17.0))
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_cursor(if join_ready {
+                                        egui::CursorIcon::PointingHand
+                                    } else {
+                                        egui::CursorIcon::Default
+                                    })
+                                    .clicked()
+                                {
+                                    info_clicked = true;
+                                }
+                                theme::badge_pill(ui, "LIVE", p.online);
+                            });
+                            let sent_time = format_time(invite.received_unix);
+                            let subtitle = if sent_time.is_empty() {
+                                format!("Invited by {}", invite.from_name)
+                            } else {
+                                format!("Invited by {} · {sent_time}", invite.from_name)
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(RichText::new(subtitle).color(p.muted))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_cursor(if join_ready {
+                                    egui::CursorIcon::PointingHand
+                                } else {
+                                    egui::CursorIcon::Default
+                                })
+                                .clicked()
+                            {
+                                info_clicked = true;
+                            }
+
+                            if profile.mode == LaunchMode::Offline
+                                && profile.offline.username.trim() != invite.invited_username
+                            {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Requires offline username \"{}\" in Settings",
+                                        invite.invited_username
+                                    ))
+                                    .color(p.error)
+                                    .size(12.0),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_cursor(if join_ready {
+                            egui::CursorIcon::PointingHand
+                        } else {
+                            egui::CursorIcon::Default
+                        });
+                    if info_resp.clicked() {
+                        info_clicked = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let dismiss_btn = Button::new(RichText::new("Dismiss").color(p.muted))
+                            .fill(p.elevated)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .corner_radius(8);
+                        if ui.add(dismiss_btn).clicked() {
+                            dismiss_clicked = true;
+                        }
+                        let join_label = if is_this_joining {
+                            "Joining…"
+                        } else {
+                            "Join World"
+                        };
+                        if ui
+                            .add_enabled(join_ready, primary_button(join_label))
+                            .on_disabled_hover_text(
+                                "Close any running game and finish setup before joining.",
+                            )
+                            .clicked()
+                        {
+                            join_clicked = true;
+                        }
+                    });
+                });
+            },
+        );
+
+        if dismiss_clicked {
+            action = Some(InviteAction::Dismiss(invite.peer.clone()));
+        } else if join_clicked || (info_clicked && join_ready) {
+            action = Some(InviteAction::Join(invite.peer.clone()));
+        }
+        ui.add_space(8.0);
+    }
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    fn sample_invite() -> LiveInvite {
+        LiveInvite {
+            peer: "peer-alice".to_owned(),
+            from_name: "Alice".to_owned(),
+            world: "Survival Valley".to_owned(),
+            code: "nebula1:test".to_owned(),
+            invited_username: "PlayerOne".to_owned(),
+            received_unix: 1_700_000_000,
+            received_at: Instant::now(),
+            unread: true,
+            seen_in_game: true,
+        }
+    }
+
+    #[test]
+    fn renders_empty_state_with_navigation_actions() {
+        let profile = Profile {
+            mode: LaunchMode::Offline,
+            offline: crate::offline::OfflineProfile {
+                username: "PlayerOne".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let action = Rc::new(RefCell::new(None));
+        let captured = action.clone();
+        let mut fonts_ready = false;
+        let mut harness = Harness::new_ui(move |ui| {
+            if !fonts_ready {
+                theme::install_fonts(ui.ctx());
+                fonts_ready = true;
+                ui.ctx().request_repaint();
+                return;
+            }
+            if let Some(a) = show(
+                ui,
+                InvitesView {
+                    invites: &[],
+                    profile: &profile,
+                    search: "",
+                    can_launch: true,
+                    busy: false,
+                    is_joining: false,
+                    joining_peer: None,
+                    joining_world: None,
+                    guest_status: None,
+                },
+            ) {
+                *captured.borrow_mut() = Some(a);
+            }
+        });
+        harness.run();
+        assert!(harness.query_by_label_contains("No live invites").is_some());
+        harness.get_by_label("Open Friends").click();
+        harness.run();
+        assert_eq!(*action.borrow(), Some(InviteAction::OpenFriends));
+    }
+
+    #[test]
+    fn clicking_join_and_dismiss_emit_invite_actions() {
+        let profile = Profile {
+            mode: LaunchMode::Offline,
+            offline: crate::offline::OfflineProfile {
+                username: "PlayerOne".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let invite = sample_invite();
+        let last_action = Rc::new(RefCell::new(None));
+        let captured = last_action.clone();
+        let mut fonts_ready = false;
+        let mut harness = Harness::new_ui(move |ui| {
+            if !fonts_ready {
+                theme::install_fonts(ui.ctx());
+                fonts_ready = true;
+                ui.ctx().request_repaint();
+                return;
+            }
+            if let Some(a) = show(
+                ui,
+                InvitesView {
+                    invites: std::slice::from_ref(&invite),
+                    profile: &profile,
+                    search: "",
+                    can_launch: true,
+                    busy: false,
+                    is_joining: false,
+                    joining_peer: None,
+                    joining_world: None,
+                    guest_status: None,
+                },
+            ) {
+                *captured.borrow_mut() = Some(a);
+            }
+        });
+        harness.run_steps(2);
+        assert!(harness.query_by_label_contains("Survival Valley").is_some());
+        assert!(
+            harness
+                .query_by_label_contains("Invited by Alice")
+                .is_some()
+        );
+
+        harness.get_by_label("Join World").click();
+        harness.run_steps(2);
+        assert_eq!(
+            *last_action.borrow(),
+            Some(InviteAction::Join("peer-alice".to_owned()))
+        );
+
+        *last_action.borrow_mut() = None;
+        harness.get_by_label("Survival Valley").click();
+        harness.run_steps(2);
+        assert_eq!(
+            *last_action.borrow(),
+            Some(InviteAction::Join("peer-alice".to_owned()))
+        );
+
+        harness.get_by_label("Dismiss").click();
+        harness.run_steps(2);
+        assert_eq!(
+            *last_action.borrow(),
+            Some(InviteAction::Dismiss("peer-alice".to_owned()))
+        );
+    }
+}

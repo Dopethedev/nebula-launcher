@@ -47,6 +47,7 @@ pub struct WorldPage {
 pub enum Event {
     Message(String, bool),
     Connected(String),
+    Revoked(String),
 }
 
 /// A quick action requested from the Play or Friends page.
@@ -91,8 +92,37 @@ impl WorldPage {
         self.pending.is_some()
     }
 
+    pub fn is_joining(&self) -> bool {
+        matches!(self.pending, Some(Work::Joining(_)))
+    }
+
     pub fn is_sharing(&self) -> bool {
         self.host.is_some()
+    }
+
+    pub fn is_guest_connected(&self) -> bool {
+        self.guest.is_some()
+    }
+
+    pub fn guest_status(&self) -> Option<String> {
+        self.guest.as_ref().map(Guest::connection_status)
+    }
+
+    pub fn world_name(&self) -> Option<&str> {
+        self.world_name.as_deref()
+    }
+
+    pub fn set_invited(&mut self, name: String) {
+        self.invited = Some(name);
+    }
+
+    pub fn cancel_pending(&mut self) -> bool {
+        if let Some(work) = self.pending.take() {
+            work.cancel();
+            true
+        } else {
+            false
+        }
     }
 
     /// Build a Nebula world invite (`nebula1:...`) for `name`, if sharing.
@@ -496,10 +526,7 @@ impl WorldPage {
                 && let Some(host) = &self.host
             {
                 host.revoke(&self.friend);
-                *event = Some(Event::Message(
-                    format!("Invite revoked for {}.", self.friend),
-                    false,
-                ));
+                *event = Some(Event::Revoked(self.friend.clone()));
             }
         });
     }

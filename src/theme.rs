@@ -371,6 +371,7 @@ pub enum Icon {
     Play,
     Mods,
     Worlds,
+    Invites,
     Friends,
     Settings,
     Search,
@@ -418,6 +419,15 @@ pub fn icon(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
             ]);
             line(&[(-6.5, -3.5), (0.0, 0.0), (6.5, -3.5)]);
             line(&[(0.0, 0.0), (0.0, 7.0)]);
+        }
+        Icon::Invites => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(14.0, 10.0)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            line(&[(-6.5, -4.0), (0.0, 1.0), (6.5, -4.0)]);
         }
         Icon::Friends => {
             painter.circle_stroke(point(-2.0, -3.5), 2.7, stroke);
