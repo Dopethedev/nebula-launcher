@@ -120,8 +120,10 @@ pub async fn search_for(
     limit: usize,
 ) -> Result<SearchResults> {
     let project_type = format!("project_type:{}", kind.name());
-    let version_facet = format!("versions:{}", target.mc_version);
-    let mut facet_groups = vec![vec![project_type], vec![version_facet]];
+    let mut facet_groups = vec![vec![project_type]];
+    if !target.mc_version.trim().is_empty() {
+        facet_groups.push(vec![format!("versions:{}", target.mc_version)]);
+    }
     match kind {
         Kind::Mod => {
             let cat = if target.loader == LoaderKind::Vanilla {
@@ -208,7 +210,7 @@ async fn project_image(client: &Client, url: &str) -> Result<RgbaImage> {
     Ok(image.into_rgba8())
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Release {
     pub(super) id: String,
     pub(super) project_id: String,
@@ -221,7 +223,7 @@ pub struct Release {
     dependencies: Vec<Dependency>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Dependency {
     dependency_type: String,
     project_id: Option<String>,
@@ -229,7 +231,7 @@ struct Dependency {
     file_name: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ReleaseFile {
     pub filename: String,
     url: String,
@@ -264,6 +266,15 @@ impl Release {
         } else {
             files.find(|file| file.primary).unwrap_or(first)
         })
+    }
+
+    fn compatible_pack(&self) -> bool {
+        self.loaders.iter().any(|l| {
+            matches!(
+                l.as_str(),
+                "fabric" | "quilt" | "forge" | "neoforge" | "vanilla"
+            )
+        }) && self.file(Kind::Pack).is_ok()
     }
 
     fn compatible_for(&self, kind: Kind, target: &Target) -> bool {
@@ -377,8 +388,42 @@ pub async fn compatible_versions_for(
         .collect())
 }
 
-pub async fn best_release(client: &Client, id: &str, kind: Kind) -> Result<Release> {
-    best_release_for(client, id, kind, &Target::default()).await
+pub async fn best_pack_release(
+    client: &Client,
+    id: &str,
+    preferred_mc: Option<&str>,
+) -> Result<Release> {
+    let id = project_id(id)?;
+    let loaders = Kind::Pack.loaders(LoaderKind::Fabric);
+    let req = client
+        .get(format!("{API}project/{id}/version"))
+        .query(&[("loaders", loaders.as_str())]);
+    let releases: Vec<Release> = read_json(req).await?;
+    let compatible: Vec<Release> = releases
+        .into_iter()
+        .filter(|release| release.compatible_pack())
+        .collect();
+    if let Some(mc) = preferred_mc.filter(|v| !v.trim().is_empty()) {
+        if let Some(release) = compatible
+            .iter()
+            .find(|r| r.version_type == "release" && r.game_versions.iter().any(|v| v == mc))
+        {
+            return Ok(release.clone());
+        }
+        if let Some(release) = compatible
+            .iter()
+            .find(|r| r.game_versions.iter().any(|v| v == mc))
+        {
+            return Ok(release.clone());
+        }
+    }
+    if let Some(release) = compatible.iter().find(|r| r.version_type == "release") {
+        return Ok(release.clone());
+    }
+    compatible
+        .into_iter()
+        .next()
+        .context("This modpack has no supported release.")
 }
 
 pub async fn best_release_for(
@@ -441,37 +486,276 @@ pub(super) fn installed_index(game: &Path) -> Result<BTreeMap<String, InstalledM
 }
 
 pub fn installed_mods(game: &Path) -> Vec<String> {
-    let mut names: Vec<_> = fs::read_dir(game.join("mods"))
+    installed_mod_entries(game)
+        .into_iter()
+        .filter(|entry| entry.enabled)
+        .map(|entry| entry.filename)
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledEntry {
+    pub filename: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModUpdate {
+    pub current_filename: String,
+    pub project_id: String,
+    pub new_version_number: String,
+    pub release: Release,
+}
+
+pub fn installed_mod_entries(game: &Path) -> Vec<InstalledEntry> {
+    let companion_disabled = format!("{COMPANION_NAME}.disabled");
+    let mut items: Vec<_> = fs::read_dir(game.join("mods"))
         .into_iter()
         .flatten()
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
-            (entry.file_type().ok()?.is_file() && name.ends_with(".jar") && name != COMPANION_NAME)
-                .then_some(name)
+            if !entry.file_type().ok()?.is_file()
+                || name == COMPANION_NAME
+                || name == companion_disabled
+            {
+                return None;
+            }
+            if name.ends_with(".jar") {
+                Some(InstalledEntry {
+                    filename: name,
+                    enabled: true,
+                })
+            } else if name.ends_with(".jar.disabled") {
+                Some(InstalledEntry {
+                    filename: name,
+                    enabled: false,
+                })
+            } else {
+                None
+            }
         })
         .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    names
+    items.sort_by_key(|entry| entry.filename.to_lowercase());
+    items
 }
 
-pub fn installed_files(kind: Kind, game: &Path) -> Vec<String> {
+pub fn installed_entries(kind: Kind, game: &Path) -> Vec<InstalledEntry> {
     if kind == Kind::Pack {
         return Vec::new();
     }
+    if kind == Kind::Mod {
+        return installed_mod_entries(game);
+    }
     let folder = kind.folder();
     let ext = kind.extension();
-    let mut names: Vec<_> = fs::read_dir(game.join(folder))
+    let disabled_ext = format!("{ext}.disabled");
+    let mut items: Vec<_> = fs::read_dir(game.join(folder))
         .into_iter()
         .flatten()
         .filter_map(|entry| {
             let entry = entry.ok()?;
             let name = entry.file_name().into_string().ok()?;
-            (entry.file_type().ok()?.is_file() && name.ends_with(ext)).then_some(name)
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            if name.ends_with(ext) {
+                Some(InstalledEntry {
+                    filename: name,
+                    enabled: true,
+                })
+            } else if name.ends_with(&disabled_ext) {
+                Some(InstalledEntry {
+                    filename: name,
+                    enabled: false,
+                })
+            } else {
+                None
+            }
         })
         .collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    names
+    items.sort_by_key(|entry| entry.filename.to_lowercase());
+    items
+}
+
+pub fn toggle_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<String> {
+    ensure!(kind != Kind::Pack, "Cannot toggle modpack archives.");
+    let companion_disabled = format!("{COMPANION_NAME}.disabled");
+    ensure!(
+        portable_name(filename) && filename != COMPANION_NAME && filename != companion_disabled,
+        "Invalid content filename."
+    );
+    let ext = kind.extension();
+    let new_name = if let Some(base) = filename.strip_suffix(".disabled") {
+        ensure!(base.ends_with(ext), "Unsupported content extension.");
+        base.to_owned()
+    } else {
+        ensure!(filename.ends_with(ext), "Unsupported content extension.");
+        format!("{filename}.disabled")
+    };
+    let dir = game.join(kind.folder());
+    let src = dir.join(filename);
+    let dest = dir.join(&new_name);
+    ensure!(src.is_file(), "File {filename} no longer exists.");
+    ensure!(
+        !dest.exists(),
+        "Cannot rename because {new_name} already exists."
+    );
+    fs::rename(&src, &dest)?;
+    Ok(new_name)
+}
+
+pub fn remove_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<()> {
+    ensure!(kind != Kind::Pack, "Cannot delete modpack here.");
+    let companion_disabled = format!("{COMPANION_NAME}.disabled");
+    ensure!(
+        portable_name(filename) && filename != COMPANION_NAME && filename != companion_disabled,
+        "Invalid content filename."
+    );
+    let dir = game.join(kind.folder());
+    let path = dir.join(filename);
+    ensure!(path.is_file(), "File {filename} no longer exists.");
+    if kind == Kind::Mod {
+        let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+        fs::remove_file(&path)?;
+        let mut index = installed_index(game)?;
+        let raw_name = filename.strip_suffix(".disabled").unwrap_or(filename);
+        index.retain(|_, entry| entry.filename != filename && entry.filename != raw_name);
+        crate::setup::write_atomic(&game.join(MOD_INDEX), &serde_json::to_vec_pretty(&index)?)?;
+    } else {
+        fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+pub async fn check_mod_updates(game: PathBuf, target: Target) -> Result<Vec<ModUpdate>> {
+    let mods_dir = game.join("mods");
+    if !mods_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let hashed = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for entry in installed_mod_entries(&game) {
+            if !entry.enabled {
+                continue;
+            }
+            let path = game.join("mods").join(&entry.filename);
+            let sha512 = super::hash_reader::<sha2::Sha512>(fs::File::open(&path)?)?;
+            out.push((entry.filename, sha512));
+        }
+        Ok(out)
+    })
+    .await??;
+    if hashed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    #[derive(Serialize)]
+    struct UpdateRequest<'a> {
+        hashes: &'a [String],
+        algorithm: &'static str,
+        loaders: [&'a str; 1],
+        game_versions: [&'a str; 1],
+    }
+
+    let hashes: Vec<String> = hashed.iter().map(|(_, h)| h.clone()).collect();
+    let loader_slug = if target.loader == LoaderKind::Vanilla {
+        "fabric"
+    } else {
+        target.loader.modrinth_slug()
+    };
+    let req = UpdateRequest {
+        hashes: &hashes,
+        algorithm: "sha512",
+        loaders: [loader_slug],
+        game_versions: [&target.mc_version],
+    };
+    let client = client()?;
+    let response: BTreeMap<String, Release> =
+        read_json(client.post(format!("{API}version_files/update")).json(&req))
+            .await
+            .context("Could not check Modrinth for mod updates.")?;
+
+    Ok(collect_updates(&hashed, response))
+}
+
+fn collect_updates(
+    hashed: &[(String, String)],
+    response: BTreeMap<String, Release>,
+) -> Vec<ModUpdate> {
+    let mut updates = Vec::new();
+    for (filename, current_sha512) in hashed {
+        let Some(release) = response.get(current_sha512) else {
+            continue;
+        };
+        let Ok(file) = release.file(Kind::Mod) else {
+            continue;
+        };
+        if !file.hashes.sha512.eq_ignore_ascii_case(current_sha512) {
+            updates.push(ModUpdate {
+                current_filename: filename.clone(),
+                project_id: release.project_id.clone(),
+                new_version_number: release.version_number.clone(),
+                release: release.clone(),
+            });
+        }
+    }
+    updates
+}
+
+pub async fn apply_mod_updates(
+    game: PathBuf,
+    updates: Vec<ModUpdate>,
+    progress: watch::Sender<Progress>,
+) -> Result<String> {
+    if updates.is_empty() {
+        return Ok("All mods are up to date.".to_owned());
+    }
+    let directory = game.join("mods");
+    let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+    fs::create_dir_all(&directory)?;
+    let mut index = installed_index(&game)?;
+    let client = client()?;
+    let total = updates.len();
+    let mut applied = 0usize;
+
+    for (done, update) in updates.into_iter().enumerate() {
+        progress.send_replace(Progress {
+            label: "Updating mods",
+            done,
+            total,
+        });
+        let file = update.release.file(Kind::Mod)?;
+        ensure!(
+            portable_name(&file.filename) && file.filename != COMPANION_NAME,
+            "Invalid updated mod filename."
+        );
+        let staging = tempfile::tempdir_in(&game)?;
+        let staged = staging.path().join(&file.filename);
+        file.download(&client, &staged).await?;
+
+        let old_path = directory.join(&update.current_filename);
+        let new_path = directory.join(&file.filename);
+        if old_path.is_file() {
+            fs::remove_file(&old_path)?;
+        }
+        fs::rename(&staged, &new_path)?;
+        index.insert(
+            update.project_id.clone(),
+            InstalledMod {
+                version: update.release.id.clone(),
+                filename: file.filename.clone(),
+            },
+        );
+        applied += 1;
+    }
+
+    crate::setup::write_atomic(&game.join(MOD_INDEX), &serde_json::to_vec_pretty(&index)?)?;
+    Ok(if applied == 1 {
+        "Updated 1 mod.".to_owned()
+    } else {
+        format!("Updated {applied} mods.")
+    })
 }
 
 pub async fn install_content_for(
@@ -502,16 +786,6 @@ pub async fn install_content_for(
     progress.send_replace(Progress::phase("Checking required mods"));
     let chosen = best_release_for(&client, &project.project_id, Kind::Mod, &target).await?;
     install_chosen(client, project.title, chosen, target, game, progress).await
-}
-
-/// Resolve exact requirements before choosing versions for unpinned dependencies.
-pub(super) async fn resolve_mods(
-    client: &Client,
-    exact: Vec<Release>,
-    unpinned: BTreeSet<String>,
-    preferred: &BTreeMap<String, InstalledMod>,
-) -> Result<BTreeMap<String, Release>> {
-    resolve_mods_for(client, exact, unpinned, preferred, &Target::default()).await
 }
 
 pub(super) async fn resolve_mods_for(
@@ -757,6 +1031,117 @@ pub async fn import_mod(source: PathBuf, game: PathBuf) -> Result<String> {
         Ok(format!("Added {filename}."))
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_and_remove_installed_mods() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let game = dir.path();
+        let mods = game.join("mods");
+        fs::create_dir_all(&mods)?;
+        fs::write(mods.join("sodium.jar"), b"jar")?;
+        fs::write(mods.join(COMPANION_NAME), b"companion")?;
+
+        let entries = installed_mod_entries(game);
+        assert_eq!(
+            entries,
+            vec![InstalledEntry {
+                filename: "sodium.jar".to_owned(),
+                enabled: true,
+            }]
+        );
+
+        let disabled = toggle_installed_file(game, Kind::Mod, "sodium.jar")?;
+        assert_eq!(disabled, "sodium.jar.disabled");
+        assert!(mods.join("sodium.jar.disabled").is_file());
+        assert_eq!(
+            installed_mod_entries(game),
+            vec![InstalledEntry {
+                filename: "sodium.jar.disabled".to_owned(),
+                enabled: false,
+            }]
+        );
+
+        let enabled = toggle_installed_file(game, Kind::Mod, "sodium.jar.disabled")?;
+        assert_eq!(enabled, "sodium.jar");
+        assert!(mods.join("sodium.jar").is_file());
+
+        let mut index = BTreeMap::new();
+        index.insert(
+            "AANobbMI".to_owned(),
+            InstalledMod {
+                version: "v1".to_owned(),
+                filename: "sodium.jar".to_owned(),
+            },
+        );
+        fs::write(game.join(MOD_INDEX), serde_json::to_vec(&index)?)?;
+
+        remove_installed_file(game, Kind::Mod, "sodium.jar")?;
+        assert!(!mods.join("sodium.jar").exists());
+        assert!(installed_index(game)?.is_empty());
+        assert!(toggle_installed_file(game, Kind::Mod, COMPANION_NAME).is_err());
+        assert!(remove_installed_file(game, Kind::Mod, COMPANION_NAME).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn collect_updates_skips_unchanged_and_collects_newer() {
+        let hashed = vec![
+            ("same.jar".to_owned(), "a".repeat(128)),
+            ("old.jar".to_owned(), "b".repeat(128)),
+        ];
+        let mut resp = BTreeMap::new();
+        resp.insert(
+            "a".repeat(128),
+            Release {
+                id: "v1".to_owned(),
+                project_id: "p1".to_owned(),
+                version_number: "1.0.0".to_owned(),
+                version_type: "release".to_owned(),
+                game_versions: vec!["1.21.1".to_owned()],
+                loaders: vec!["fabric".to_owned()],
+                files: vec![ReleaseFile {
+                    filename: "same.jar".to_owned(),
+                    url: "https://cdn.modrinth.com/same.jar".to_owned(),
+                    hashes: Hashes {
+                        sha512: "a".repeat(128),
+                    },
+                    primary: true,
+                    size: 10,
+                }],
+                dependencies: Vec::new(),
+            },
+        );
+        resp.insert(
+            "b".repeat(128),
+            Release {
+                id: "v2".to_owned(),
+                project_id: "p2".to_owned(),
+                version_number: "2.0.0".to_owned(),
+                version_type: "release".to_owned(),
+                game_versions: vec!["1.21.1".to_owned()],
+                loaders: vec!["fabric".to_owned()],
+                files: vec![ReleaseFile {
+                    filename: "new.jar".to_owned(),
+                    url: "https://cdn.modrinth.com/new.jar".to_owned(),
+                    hashes: Hashes {
+                        sha512: "c".repeat(128),
+                    },
+                    primary: true,
+                    size: 20,
+                }],
+                dependencies: Vec::new(),
+            },
+        );
+        let updates = collect_updates(&hashed, resp);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].current_filename, "old.jar");
+        assert_eq!(updates[0].new_version_number, "2.0.0");
+    }
 }
 
 #[cfg(test)]

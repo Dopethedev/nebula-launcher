@@ -5,6 +5,16 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.7] - 2026-12-07
+
+### Added
+- **In-game custom offline skins & P2P friend skin sync** (`skin-agent/`, `src/skin_server.rs`): local loopback Yggdrasil skin & session server (`SkinServer`) plus `nebula-skin-agent.jar` renders your 64×64 / 64×32 PNG skin (with Classic or Slim Alex arm model) inside Minecraft and syncs custom skins with friends over `FriendMsg::ProfileSkin`.
+- **All-version / all-loader `.mrpack` modpacks** (`src/content/pack.rs`, `src/content/modrinth.rs`): browse and install `.mrpack` modpacks across any Minecraft version and loader (Vanilla, Fabric, Quilt, Forge, NeoForge), with an **All Minecraft versions** toggle on the Modpacks tab.
+- **Mod Enable/Disable, Remove & Update Check** (`src/mods_page.rs`, `src/content/modrinth.rs`): toggle installed mods, resource packs, and shaders via `.disabled`, remove files cleanly, and check/apply updates from Modrinth hashes.
+- **Game-log LAN detection & Auto-host** (`src/console.rs`, `src/world_page.rs`, `src/main.rs`): detects `"Local game hosted on port ..."` from game logs on Vanilla, Forge, NeoForge, Quilt, and non-`1.21.1` versions, with an **Auto-host when Open to LAN is detected** setting (and local offline `/session/minecraft/hasJoined` session authorization for allowed friends).
+- **Smart World Invites & universal setup sync** (`src/friends/protocol.rs`, `src/invites_page.rs`, `src/content/setup_share.rs`): `WorldInviteMeta` attaches host Minecraft version, loader, pack name, mod count, and inline setup manifest; invite cards warn on mismatch and offer **Switch setup** or **Sync mods** across Fabric, Quilt, Forge, and NeoForge.
+- **Quilt `1.21.1` companion support**: installs `nebula-companion-0.1.0.jar` alongside Fabric `1.21.1`.
+
 ## [0.1.6] - 2026-12-07
 
 ### Added

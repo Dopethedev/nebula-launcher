@@ -55,6 +55,9 @@ pub struct Profile {
     /// Friends network: direct + optional public relay. User can turn off.
     #[serde(default = "default_true")]
     pub friends_enabled: bool,
+    /// Automatically start world sharing when an Open to LAN port is detected.
+    #[serde(default = "default_true")]
+    pub auto_host_lan: bool,
     /// Per-setup favorites / RAM, keyed by pack id or `main` for the base setup.
     #[serde(default)]
     pub setups: std::collections::BTreeMap<String, SetupPrefs>,
@@ -88,6 +91,7 @@ impl Default for Profile {
             language: default_language(),
             check_for_updates: true,
             friends_enabled: true,
+            auto_host_lan: true,
             setups: std::collections::BTreeMap::new(),
             theme_preset: crate::theme::ThemePreset::default(),
             accent_preset: crate::theme::AccentPreset::default(),
@@ -154,12 +158,13 @@ impl Profile {
         &self,
         address: Option<&str>,
         pack: Option<&OfflineProfile>,
+        skin_port: Option<u16>,
     ) -> Result<Child, String> {
         match self.mode {
             LaunchMode::Offline => {
                 return pack
                     .unwrap_or(&self.offline)
-                    .command(address)
+                    .command(address, skin_port)
                     .and_then(|mut command| {
                         command
                             .spawn()

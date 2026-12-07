@@ -16,17 +16,19 @@ use sha2::{Digest, Sha512};
 use tokio::io::AsyncWriteExt;
 
 pub use modrinth::{
-    Kind, PAGE_SIZE, Project, ProjectDetails, SearchResults, Target as ModrinthTarget,
-    compatible_versions_for, import_file_content_local, import_mod, install_content_for,
-    installed_files, installed_mods, load_project_artwork, project_details, search_for,
+    InstalledEntry, Kind, ModUpdate, PAGE_SIZE, Project, ProjectDetails, SearchResults,
+    Target as ModrinthTarget, apply_mod_updates, check_mod_updates, compatible_versions_for,
+    import_file_content_local, import_mod, install_content_for, installed_entries,
+    installed_mod_entries, installed_mods, load_project_artwork, project_details,
+    remove_installed_file, search_for, toggle_installed_file,
 };
-pub use pack::{Pack, PackSource, install_pack, installed_packs};
+pub use pack::{Pack, PackSource, install_pack_for, installed_packs};
 
 const FILE_LIMIT: u64 = 512 * 1024 * 1024;
 const API: &str = "https://api.modrinth.com/v2/";
 const CDN: &str = "cdn.modrinth.com";
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Hashes {
     sha512: String,
 }

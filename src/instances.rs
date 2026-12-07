@@ -111,6 +111,7 @@ impl InstanceConfig {
             managed_edition: None,
             ram_mb: self.ram_mb.unwrap_or(base.ram_mb),
             skin_path: base.skin_path.clone(),
+            skin_slim: base.skin_slim,
             jvm_args: if !self.jvm_args.trim().is_empty() {
                 self.jvm_args.clone()
             } else {

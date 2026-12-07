@@ -39,6 +39,7 @@ mod regression_tests;
 mod setup;
 mod setup_page;
 mod skin;
+mod skin_server;
 mod theme;
 mod update;
 mod world_page;
@@ -221,6 +222,7 @@ struct Nebula {
     console_state: console::ConsoleState,
     skin_preview: skin::SkinPreview,
     skin_picker: Option<tokio::task::JoinHandle<Option<std::path::PathBuf>>>,
+    skin_server: Option<skin_server::SkinServer>,
     egui_ctx: Option<Context>,
     runtime: Runtime,
     /// Persistent Iroh identity for Friends (no accounts).
@@ -237,7 +239,9 @@ struct Nebula {
     live_invites: Vec<invites_page::LiveInvite>,
     joining_invite_peer: Option<String>,
     invited_peers: std::collections::HashMap<String, String>,
+    pending_invite_meta: std::collections::HashMap<String, friends::protocol::InviteSetupInfo>,
     was_sharing: bool,
+    auto_hosted_port: Option<u16>,
     invite_send_tx: tokio::sync::mpsc::UnboundedSender<(String, Result<(), String>)>,
     invite_send_rx: tokio::sync::mpsc::UnboundedReceiver<(String, Result<(), String>)>,
     friends_dir: std::path::PathBuf,
@@ -307,6 +311,15 @@ impl Nebula {
             (None, tokio::sync::mpsc::unbounded_channel().1)
         };
 
+        let skin_server = skin_server::SkinServer::start(&runtime).ok();
+        if let Some(server) = &skin_server {
+            server.set_self_skin(
+                &profile.offline.username,
+                &profile.offline.skin_path,
+                profile.offline.skin_slim,
+            );
+        }
+
         let (invite_send_tx, invite_send_rx) = tokio::sync::mpsc::unbounded_channel();
         let start_page = match std::env::var("NEBULA_PAGE").ok().as_deref() {
             Some("worlds") => Page::Worlds,
@@ -333,6 +346,7 @@ impl Nebula {
             console_state: console::ConsoleState::default(),
             skin_preview: skin::SkinPreview::default(),
             skin_picker: None,
+            skin_server,
             egui_ctx: Some(creation.egui_ctx.clone()),
             identity,
             friends_service,
@@ -347,7 +361,9 @@ impl Nebula {
             live_invites: Vec::new(),
             joining_invite_peer: None,
             invited_peers: std::collections::HashMap::new(),
+            pending_invite_meta: std::collections::HashMap::new(),
             was_sharing: false,
+            auto_hosted_port: None,
             invite_send_tx,
             invite_send_rx,
             friends_dir,
@@ -578,11 +594,14 @@ impl Nebula {
             .or_else(|| self.world_shelf.latest_name())
             .unwrap_or_else(|| "your world".to_owned());
         self.message = Some((format!("Sending invite to {friend_name}…"), false));
+        let setup_info = self.invite_setup_info();
+        self.sync_skin_server();
+        self.broadcast_skin_to_peer(&id);
         let tx = self.invite_send_tx.clone();
         let ctx = self.egui_ctx.clone();
         self.runtime.spawn(async move {
             let res = service
-                .send_world_invite(&id, &code, &my_name, &world)
+                .send_world_invite_with_meta(&id, &code, &my_name, &world, Some(setup_info))
                 .await
                 .map_err(|error| error.to_string());
             let _ = tx.send((friend_name, res));
@@ -592,16 +611,271 @@ impl Nebula {
         });
     }
 
+    fn sync_skin_server(&self) {
+        let Some(server) = &self.skin_server else {
+            return;
+        };
+        server.set_self_skin(
+            &self.profile.offline.username,
+            &self.profile.offline.skin_path,
+            self.profile.offline.skin_slim,
+        );
+        let mut allowed = vec![self.profile.offline.username.clone()];
+        if let Some(service) = &self.friends_service
+            && let Ok(data) = service.data.read()
+        {
+            for friend in &data.friends {
+                let mc = if friend.mc_username.trim().is_empty() {
+                    friend.name.trim()
+                } else {
+                    friend.mc_username.trim()
+                };
+                if !mc.is_empty() {
+                    allowed.push(mc.to_owned());
+                }
+            }
+        }
+        allowed.extend(self.invited_peers.values().cloned());
+        allowed.extend(self.live_invites.iter().map(|i| i.invited_username.clone()));
+        server.set_allowed_sessions(allowed);
+    }
+
+    fn validated_own_skin(&self) -> Option<(String, bool, Vec<u8>)> {
+        if !self.profile.friends_enabled {
+            return None;
+        }
+        let skin_path = self.profile.offline.skin_path.trim();
+        let username = self.profile.offline.username.trim().to_owned();
+        if skin_path.is_empty() || !launcher::valid_username(&username) {
+            return None;
+        }
+        let png_bytes = skin::read_validated_skin_png(Path::new(skin_path)).ok()?;
+        if png_bytes.len() > skin::MAX_SHARED_SKIN_BYTES {
+            return None;
+        }
+        Some((username, self.profile.offline.skin_slim, png_bytes))
+    }
+
+    fn broadcast_skin_to_peer(&self, peer_id: &str) {
+        let Some(service) = self.friends_service.clone() else {
+            return;
+        };
+        let Some((username, slim, png_bytes)) = self.validated_own_skin() else {
+            return;
+        };
+        let target = peer_id.to_owned();
+        self.runtime.spawn(async move {
+            service
+                .send_profile_skin(&target, &username, slim, png_bytes)
+                .await;
+        });
+    }
+
+    fn broadcast_skin_to_friends(&self) {
+        let Some(service) = self.friends_service.clone() else {
+            return;
+        };
+        let Some((username, slim, png_bytes)) = self.validated_own_skin() else {
+            return;
+        };
+        let peer_ids: Vec<String> = service
+            .data
+            .read()
+            .ok()
+            .map(|data| {
+                data.friends
+                    .iter()
+                    .filter(|f| f.presence != friends::model::Presence::Offline)
+                    .map(|f| f.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if peer_ids.is_empty() {
+            return;
+        }
+        self.runtime.spawn(async move {
+            for peer_id in peer_ids {
+                service
+                    .send_profile_skin(&peer_id, &username, slim, png_bytes.clone())
+                    .await;
+            }
+        });
+    }
+
+    fn invite_setup_info(&self) -> friends::protocol::InviteSetupInfo {
+        let (target, _, game_dir) = self.active_modrinth_target();
+        let mod_count = game_dir
+            .as_deref()
+            .map(|g| content::installed_mods(g).len() as u32)
+            .unwrap_or(0);
+        let loader_version = if let Some(inst) = self.active_instance() {
+            inst.loader_version.clone()
+        } else if let Some(pack) = self.active_pack() {
+            pack.loader.clone()
+        } else {
+            self.profile.offline.loader_version.clone()
+        };
+        let pack_name = self
+            .active_pack()
+            .map(|p| p.name.clone())
+            .or_else(|| self.active_instance().map(|i| i.name.clone()));
+        let setup_json = self
+            .sharing_destination()
+            .and_then(|dest| content::setup_share::export_manifest_bytes(&dest).ok())
+            .and_then(|(_, bytes)| {
+                (bytes.len() <= 48 * 1024)
+                    .then(|| String::from_utf8(bytes).ok())
+                    .flatten()
+            });
+        friends::protocol::InviteSetupInfo {
+            mc_version: target.mc_version,
+            loader: target.loader.label().to_owned(),
+            loader_version,
+            pack_name,
+            mod_count,
+            setup_json,
+        }
+    }
+
+    fn available_setup_tags(&self) -> Vec<(String, String)> {
+        let mut tags = Vec::new();
+        let main_loader = match self.profile.offline.managed_edition {
+            Some(setup::Edition::Fabric) => setup::loaders::LoaderKind::Fabric,
+            Some(setup::Edition::Vanilla) => setup::loaders::LoaderKind::Vanilla,
+            None if self.profile.offline.version.starts_with("fabric") => {
+                setup::loaders::LoaderKind::Fabric
+            }
+            None => self.profile.offline.loader,
+        };
+        tags.push((
+            self.profile.offline.base_mc_version().into_owned(),
+            main_loader.label().to_owned(),
+        ));
+        for inst in &self.instances.instances {
+            tags.push((inst.mc_version.clone(), inst.loader.label().to_owned()));
+        }
+        for pack in self.mods.packs() {
+            tags.push((
+                pack.mc_version.clone(),
+                pack.effective_loader().label().to_owned(),
+            ));
+        }
+        tags
+    }
+
+    fn switch_to_invite_setup(&mut self, peer: &str) {
+        let Some(info) = self
+            .live_invites
+            .iter()
+            .find(|i| i.peer == peer)
+            .and_then(|i| i.setup.clone())
+        else {
+            return;
+        };
+        // Prefer an exact pack/instance name match, then any matching MC version + loader.
+        if let Some(inst) = self
+            .instances
+            .instances
+            .iter()
+            .filter(|i| {
+                i.mc_version.eq_ignore_ascii_case(&info.mc_version)
+                    && i.loader.label().eq_ignore_ascii_case(&info.loader)
+            })
+            .max_by_key(|i| {
+                info.pack_name
+                    .as_deref()
+                    .is_some_and(|name| i.name.eq_ignore_ascii_case(name)) as u8
+            })
+        {
+            self.profile.active_instance = Some(inst.id.clone());
+            self.profile.active_pack = None;
+            let msg = format!(
+                "Switched to {} ({} · {}).",
+                inst.name,
+                inst.mc_version,
+                inst.loader.label()
+            );
+            self.set_message(msg.clone(), false);
+            self.toast(msg);
+            return;
+        }
+        if let Some(pack) = self
+            .mods
+            .packs()
+            .iter()
+            .filter(|p| {
+                p.mc_version.eq_ignore_ascii_case(&info.mc_version)
+                    && p.effective_loader()
+                        .label()
+                        .eq_ignore_ascii_case(&info.loader)
+            })
+            .max_by_key(|p| {
+                info.pack_name
+                    .as_deref()
+                    .is_some_and(|name| p.name.eq_ignore_ascii_case(name)) as u8
+            })
+        {
+            self.profile.active_pack = Some(pack.id.clone());
+            self.profile.active_instance = None;
+            let msg = format!(
+                "Switched to {} ({} · {}).",
+                pack.name,
+                pack.mc_version,
+                pack.effective_loader().label()
+            );
+            self.set_message(msg.clone(), false);
+            self.toast(msg);
+            return;
+        }
+        self.profile.active_instance = None;
+        self.profile.active_pack = None;
+        let msg = format!(
+            "Switched to Main installation ({} · {}).",
+            info.mc_version, info.loader
+        );
+        self.set_message(msg.clone(), false);
+        self.toast(msg);
+    }
+
+    fn sync_invite_mods(&mut self, peer: &str) {
+        let Some((setup_json, host_mc, host_loader)) = self
+            .live_invites
+            .iter()
+            .find(|i| i.peer == peer)
+            .and_then(|i| i.setup.as_ref())
+            .and_then(|s| {
+                s.setup_json
+                    .clone()
+                    .map(|json| (json, s.mc_version.clone(), s.loader.clone()))
+            })
+        else {
+            self.set_message(
+                "This invite does not carry a shareable mod list.".to_owned(),
+                true,
+            );
+            return;
+        };
+        let Some(destination) = self.sharing_destination() else {
+            self.set_message(
+                format!(
+                    "Switch to a {host_mc} ({host_loader}) setup before syncing this friend's mod list."
+                ),
+                true,
+            );
+            return;
+        };
+        self.mods
+            .start_share_preview_bytes(&self.runtime, setup_json.into_bytes(), destination);
+        self.navigate(Page::Mods);
+        self.set_message(
+            "Review the friend's mod list and click Apply to sync.".to_owned(),
+            false,
+        );
+    }
+
     fn friends_page(&mut self, ui: &mut Ui) {
         // Quick world actions are reachable from Friends too.
-        let pack = self.pack_profile().ok().flatten();
-        let detected_port = if self.profile.mode == LaunchMode::Offline {
-            pack.as_ref()
-                .or(Some(&self.profile.offline))
-                .and_then(|profile| profile.shared_port())
-        } else {
-            None
-        };
+        let detected_port = self.detected_lan_port().map(|(port, _)| port);
         let can_launch = self.can_launch();
         let busy = self.setup.is_busy() || self.mods.is_busy();
         if let Some(action) = self.worlds.show_quick(
@@ -1039,7 +1313,7 @@ impl Nebula {
                 ui.label(theme::heading("Offline Skin & Avatar", 20.0));
                 ui.label(
                     RichText::new(
-                        "Choose a 64x64 or 64x32 Minecraft skin PNG for your local avatar preview.",
+                        "Choose a 64x64 or 64x32 Minecraft skin PNG. Rendered in-game and synced to friends in Nebula worlds.",
                     )
                     .color(p.muted),
                 );
@@ -1065,10 +1339,18 @@ impl Nebula {
                                     .map(|f| f.path().to_owned())
                             }));
                         }
+                        if ui
+                            .checkbox(&mut self.profile.offline.skin_slim, "Slim (Alex) arm model")
+                            .changed()
+                        {
+                            self.sync_skin_server();
+                            self.broadcast_skin_to_friends();
+                        }
                         if !self.profile.offline.skin_path.is_empty()
                             && ui.button("Clear custom skin").clicked()
                         {
                             self.profile.offline.skin_path.clear();
+                            self.sync_skin_server();
                         }
                         if let Some(err) = &self.skin_preview.error {
                             ui.label(RichText::new(err).color(p.error).size(12.0));
@@ -1503,7 +1785,7 @@ impl Nebula {
         if let Some(inst) = self.active_instance() {
             format!("{} · {}", inst.mc_version, inst.loader.label())
         } else if let Some(pack) = self.active_pack() {
-            format!("{} · {}", offline::VANILLA_ID, pack.loader_name())
+            format!("{} · {}", pack.mc_version, pack.loader_display())
         } else {
             format!("Java {}", self.profile.offline.base_mc_version())
         }
@@ -1532,15 +1814,10 @@ impl Nebula {
                 Some(inst.game_dir(&self.instances.root)),
             )
         } else if let Some(pack) = self.active_pack() {
-            let loader = if pack.loader.is_some() {
-                setup::loaders::LoaderKind::Fabric
-            } else {
-                setup::loaders::LoaderKind::Vanilla
-            };
             (
                 content::ModrinthTarget {
-                    mc_version: offline::VANILLA_ID.to_owned(),
-                    loader,
+                    mc_version: pack.mc_version.clone(),
+                    loader: pack.effective_loader(),
                 },
                 pack.name.clone(),
                 Some(pack.game_dir()),
@@ -1588,45 +1865,20 @@ impl Nebula {
             .transpose()
     }
 
-    fn fabric_game(&self) -> Option<&Path> {
-        let profile = &self.profile.offline;
-        profile
-            .game_dir()
-            .filter(|directory| profile.version.starts_with("fabric-loader-") && directory.is_dir())
-    }
-
     fn sharing_destination(&self) -> Option<content::setup_share::Destination> {
         if self.profile.mode != LaunchMode::Offline {
             return None;
         }
-        let (name, game) = if let Some(inst) = self.active_instance() {
-            if inst.loader != setup::loaders::LoaderKind::Fabric
-                || inst.mc_version != offline::VANILLA_ID
-            {
-                return None;
-            }
-            (inst.name.clone(), inst.game_dir(&self.instances.root))
-        } else if let Some(pack) = self.active_pack() {
-            pack.loader.as_ref()?;
-            (pack.name.clone(), pack.game_dir())
-        } else {
-            let suffix = format!("-{}", offline::VANILLA_ID);
-            let version = self
-                .profile
-                .offline
-                .version
-                .strip_prefix("fabric-loader-")?;
-            version
-                .strip_suffix(&suffix)
-                .filter(|loader| !loader.is_empty())?;
-            (
-                "Main installation".to_owned(),
-                self.fabric_game()?.to_owned(),
-            )
-        };
+        let (target, name, game) = self.active_modrinth_target();
+        if !target.loader.is_modded() {
+            return None;
+        }
+        let game = game?.canonicalize().ok().filter(|path| path.is_dir())?;
         Some(content::setup_share::Destination {
             name,
-            game: game.canonicalize().ok().filter(|path| path.is_dir())?,
+            game,
+            mc_version: target.mc_version,
+            loader: target.loader,
         })
     }
 
@@ -1714,6 +1966,10 @@ impl Nebula {
             WorldEvent::Revoked(mc_name) => {
                 self.revoke_invited_peers_for(&mc_name);
                 self.set_message(format!("Invite revoked for {mc_name}."), false);
+            }
+            WorldEvent::AutoHost(enabled) => {
+                self.profile.auto_host_lan = enabled;
+                self.auto_hosted_port = None;
             }
         }
     }
@@ -1832,6 +2088,7 @@ impl Nebula {
                     .unwrap_or(false);
 
                 self.live_invites.retain(|invite| invite.peer != peer);
+                let setup = self.pending_invite_meta.remove(&peer);
                 self.live_invites.insert(
                     0,
                     invites_page::LiveInvite {
@@ -1844,6 +2101,7 @@ impl Nebula {
                         received_at: std::time::Instant::now(),
                         unread: self.page != Page::Invites,
                         seen_in_game,
+                        setup,
                     },
                 );
                 self.invite_toast(peer, from_name, world_name);
@@ -1853,7 +2111,31 @@ impl Nebula {
                     ));
                 }
             }
+            WorldInviteMeta { peer, setup } => {
+                if let Some(invite) = self.live_invites.iter_mut().find(|i| i.peer == peer) {
+                    let badge = if setup.mod_count > 0 {
+                        format!(
+                            "{} · {} ({} mods) — click Join to enter.",
+                            setup.mc_version, setup.loader, setup.mod_count
+                        )
+                    } else {
+                        format!(
+                            "{} · {} — click Join to enter.",
+                            setup.mc_version, setup.loader
+                        )
+                    };
+                    if let Some(toast) = self.toasts.iter_mut().find(
+                        |t| matches!(&t.action, Some(ToastAction::JoinInvite(p)) if p == &peer),
+                    ) {
+                        toast.detail = Some(badge);
+                    }
+                    invite.setup = Some(setup);
+                } else {
+                    self.pending_invite_meta.insert(peer, setup);
+                }
+            }
             WorldInviteRevoked { peer } => {
+                self.pending_invite_meta.remove(&peer);
                 self.live_invites.retain(|invite| invite.peer != peer);
                 self.toasts.retain(|toast| {
                     !matches!(&toast.action, Some(ToastAction::JoinInvite(p)) if p == &peer)
@@ -1863,6 +2145,20 @@ impl Nebula {
                 {
                     self.joining_invite_peer = None;
                     self.set_message("The host closed or revoked that invite.", false);
+                }
+            }
+            SkinReceived {
+                peer,
+                mc_username,
+                slim,
+                png_bytes,
+            } => {
+                if let Some(server) = &self.skin_server {
+                    if let Err(err) = server.set_friend_skin(&mc_username, png_bytes, slim) {
+                        tracing::warn!(peer = %peer, error = %err, "Ignored invalid friend skin");
+                    } else {
+                        tracing::info!(peer = %peer, mc_username = %mc_username, "Synced friend skin");
+                    }
                 }
             }
         }
@@ -2058,11 +2354,16 @@ impl Nebula {
             self.profile.microsoft_username = account.username;
             self.profile.microsoft_uuid = account.uuid;
         }
+        self.sync_skin_server();
+        self.broadcast_skin_to_friends();
+        let skin_port = (self.profile.mode == LaunchMode::Offline)
+            .then(|| self.skin_server.as_ref().map(skin_server::SkinServer::port))
+            .flatten();
         let pack = self.pack_profile();
         let result = pack
             .as_ref()
             .map_err(|error| format!("{error:#}"))
-            .and_then(|pack| self.profile.launch(address, pack.as_ref()));
+            .and_then(|pack| self.profile.launch(address, pack.as_ref(), skin_port));
         match result {
             Ok(mut child) => {
                 self.console_buf.clear();
@@ -2091,10 +2392,13 @@ impl Nebula {
         if !self.can_launch() || self.profile.mode != LaunchMode::Offline {
             return;
         }
+        self.sync_skin_server();
+        self.broadcast_skin_to_friends();
+        let skin_port = self.skin_server.as_ref().map(skin_server::SkinServer::port);
         let command = self.pack_profile().and_then(|pack| {
             pack.as_ref()
                 .unwrap_or(&self.profile.offline)
-                .world_command(world)
+                .world_command(world, skin_port)
         });
         match command.and_then(|mut command| Ok(command.spawn()?)) {
             Ok(mut child) => {
@@ -2116,7 +2420,44 @@ impl Nebula {
             .filter(|p| p.is_file())
     }
 
+    fn detected_lan_port(&self) -> Option<(u16, bool)> {
+        if self.profile.mode == LaunchMode::Offline {
+            let pack = self.pack_profile().ok().flatten();
+            if let Some(port) = pack
+                .as_ref()
+                .or(Some(&self.profile.offline))
+                .and_then(|profile| profile.shared_port())
+            {
+                return Some((port, true));
+            }
+        }
+        self.child
+            .as_ref()
+            .and_then(|_| self.console_buf.detected_lan_port())
+            .map(|port| (port, false))
+    }
+
     fn poll_launcher(&mut self, ctx: &Context) {
+        if self.child.is_none() {
+            self.auto_hosted_port = None;
+            return;
+        }
+        if self.profile.auto_host_lan
+            && self.profile.friends_enabled
+            && !self.worlds.is_sharing()
+            && !self.worlds.is_busy()
+            && !self.worlds.is_guest_connected()
+            && let Some((port, _)) = self.detected_lan_port()
+            && self.auto_hosted_port != Some(port)
+        {
+            self.auto_hosted_port = Some(port);
+            self.worlds
+                .share(&self.runtime, port, self.world_shelf.latest_name());
+            self.set_message(format!("Auto-hosting LAN world on port {port}…"), false);
+            self.toast("LAN world detected — hosting started".to_owned());
+        } else if self.detected_lan_port().is_none() {
+            self.auto_hosted_port = None;
+        }
         let Some(child) = self.child.as_mut() else {
             return;
         };
@@ -2125,6 +2466,8 @@ impl Nebula {
             Ok(None) => ctx.request_repaint_after(Duration::from_secs(1)),
             Ok(Some(status)) => {
                 self.child = None;
+                self.auto_hosted_port = None;
+                self.console_buf.clear_lan_port();
                 if self.profile.mode == LaunchMode::Offline || !status.success() {
                     self.worlds.disconnect();
                 }
@@ -2181,6 +2524,8 @@ impl eframe::App for Nebula {
             if picker.is_finished() {
                 if let Ok(Some(path)) = self.runtime.block_on(self.skin_picker.take().unwrap()) {
                     self.profile.offline.skin_path = path.display().to_string();
+                    self.sync_skin_server();
+                    self.broadcast_skin_to_friends();
                 }
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(120));
@@ -2318,12 +2663,12 @@ impl eframe::App for Nebula {
                                     Page::Mods => self.mods_page(ui),
                                     Page::Worlds => {
                                         let can_launch = self.can_launch();
-                                        let pack = self.pack_profile().ok().flatten();
+                                        let detected = self.detected_lan_port();
                                         if let Some(event) = self.worlds.show(
                                             ui,
                                             &self.runtime,
                                             &self.profile,
-                                            pack.as_ref(),
+                                            detected,
                                             can_launch,
                                             self.setup.is_busy() || self.mods.is_busy(),
                                         ) {
@@ -2337,12 +2682,18 @@ impl eframe::App for Nebula {
                                             || self.worlds.is_busy();
                                         let is_joining = self.worlds.is_joining();
                                         let guest_status = self.worlds.guest_status();
+                                        let (active_target, _, _) = self.active_modrinth_target();
+                                        let active_loader = active_target.loader.label().to_owned();
+                                        let available_setups = self.available_setup_tags();
                                         if let Some(action) = invites_page::show(
                                             ui,
                                             invites_page::InvitesView {
                                                 invites: &self.live_invites,
                                                 profile: &self.profile,
                                                 search: &self.world_search,
+                                                active_mc_version: &active_target.mc_version,
+                                                active_loader: &active_loader,
+                                                available_setups: &available_setups,
                                                 can_launch,
                                                 busy,
                                                 is_joining,
@@ -2358,6 +2709,12 @@ impl eframe::App for Nebula {
                                                 invites_page::InviteAction::Dismiss(peer) => {
                                                     self.live_invites
                                                         .retain(|invite| invite.peer != peer);
+                                                }
+                                                invites_page::InviteAction::SwitchSetup(peer) => {
+                                                    self.switch_to_invite_setup(&peer);
+                                                }
+                                                invites_page::InviteAction::SyncMods(peer) => {
+                                                    self.sync_invite_mods(&peer);
                                                 }
                                                 invites_page::InviteAction::CancelJoin => {
                                                     if self.worlds.cancel_pending() {

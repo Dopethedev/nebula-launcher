@@ -13,7 +13,10 @@ use tokio::sync::watch;
 
 use crate::{
     offline::{OfflineProfile, VANILLA_ID, safe_segment},
-    setup::{self, Progress},
+    setup::{
+        self, Progress,
+        loaders::{self, LoaderKind},
+    },
 };
 
 use super::{
@@ -24,12 +27,22 @@ const MANIFEST_LIMIT: u64 = 4 * 1024 * 1024;
 const PACK_LIMIT: u64 = 16 * 1024 * 1024 * 1024;
 const PACK_METADATA: &str = ".nebula-pack.json";
 
+fn default_mc_version() -> String {
+    VANILLA_ID.to_owned()
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Pack {
     pub id: String,
     pub name: String,
     pub release: String,
+    #[serde(default = "default_mc_version")]
+    pub mc_version: String,
     pub loader: Option<String>,
+    #[serde(default)]
+    pub loader_kind: Option<LoaderKind>,
+    #[serde(default)]
+    pub version_id: Option<String>,
     java: PathBuf,
     #[serde(skip)]
     root: PathBuf,
@@ -40,6 +53,27 @@ impl Pack {
         self.root.join("packs").join(&self.id).join("game")
     }
 
+    pub fn effective_loader(&self) -> LoaderKind {
+        self.loader_kind.unwrap_or(if self.loader.is_some() {
+            LoaderKind::Fabric
+        } else {
+            LoaderKind::Vanilla
+        })
+    }
+
+    pub fn effective_version_id(&self) -> String {
+        self.version_id
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                loaders::expected_version_id(
+                    &self.mc_version,
+                    self.effective_loader(),
+                    self.loader.as_deref(),
+                )
+            })
+    }
+
     pub fn profile(&self, username: &str) -> Result<OfflineProfile> {
         let files = self.root.join("game-files");
         let java_path = if self.java.is_absolute() {
@@ -47,26 +81,27 @@ impl Pack {
         } else {
             self.root.join(&self.java)
         };
+        let loader_kind = self.effective_loader();
         Ok(OfflineProfile {
             username: username.to_owned(),
             install_directory: setup::displayable(&files)?,
             game_directory: setup::displayable(&self.game_dir())?,
             java: setup::displayable(&java_path)?,
-            version: setup::game_version(self.loader.as_deref()),
+            version: self.effective_version_id(),
             managed_edition: None,
             ram_mb: crate::offline::default_ram_mb(),
-            loader: if self.loader.is_some() {
-                crate::setup::loaders::LoaderKind::Fabric
-            } else {
-                crate::setup::loaders::LoaderKind::Vanilla
-            },
+            loader: loader_kind,
             loader_version: self.loader.clone(),
             ..Default::default()
         })
     }
 
-    pub fn loader_name(&self) -> &str {
-        self.loader.as_deref().unwrap_or("Vanilla")
+    pub fn loader_display(&self) -> String {
+        let kind = self.effective_loader();
+        match &self.loader {
+            Some(ver) if kind != LoaderKind::Vanilla => format!("{} {ver}", kind.label()),
+            _ => kind.label().to_owned(),
+        }
     }
 }
 
@@ -144,9 +179,10 @@ pub fn installed_packs(root: &Path) -> Vec<Pack> {
     packs
 }
 
-pub async fn install_pack(
+pub async fn install_pack_for(
     root: PathBuf,
     source: PackSource,
+    preferred_mc: Option<String>,
     progress: watch::Sender<Progress>,
 ) -> Result<Pack> {
     let packs = root.join("packs");
@@ -157,8 +193,10 @@ pub async fn install_pack(
     let client = client()?;
     let (archive, catalog_release) = match source {
         PackSource::Catalog(project) => {
-            progress.send_replace(Progress::phase("Finding compatible modpack version"));
-            let release = modrinth::best_release(&client, &project.project_id, Kind::Pack).await?;
+            progress.send_replace(Progress::phase("Finding modpack version"));
+            let release =
+                modrinth::best_pack_release(&client, &project.project_id, preferred_mc.as_deref())
+                    .await?;
             progress.send_replace(Progress::phase("Downloading modpack"));
             let archive = staging.path().join("download.mrpack");
             release
@@ -175,7 +213,7 @@ pub async fn install_pack(
         move || read_manifest(&archive)
     })
     .await??;
-    let loader = manifest.dependencies.get("fabric-loader").cloned();
+    let (mc_version, loader_kind, loader) = parse_pack_dependencies(&manifest.dependencies)?;
     let target = packs.join(&id);
     ensure!(
         !target.exists(),
@@ -245,8 +283,18 @@ pub async fn install_pack(
         move || apply_overrides(&archive, &game)
     })
     .await??;
-    let (_, java) = setup::install_pack_game(&root, loader.as_deref(), &progress).await?;
-    if loader.as_deref().is_some_and(supports_companion)
+    let (version_id, java) = setup::install_versioned(
+        &root,
+        &game,
+        &mc_version,
+        loader_kind,
+        loader.as_deref(),
+        &progress,
+    )
+    .await?;
+    if matches!(loader_kind, LoaderKind::Fabric | LoaderKind::Quilt)
+        && mc_version == VANILLA_ID
+        && (loader_kind == LoaderKind::Quilt || loader.as_deref().is_some_and(supports_companion))
         && !game.join("mods").join(setup::COMPANION_NAME).exists()
     {
         setup::install_companion(&game)?;
@@ -255,7 +303,10 @@ pub async fn install_pack(
         id,
         name: manifest.name,
         release: catalog_release.unwrap_or(manifest.version_id),
+        mc_version,
         loader,
+        loader_kind: Some(loader_kind),
+        version_id: Some(version_id),
         java: stored_java_path(&root, java),
         root,
     };
@@ -297,6 +348,52 @@ fn is_valid_pack_java(java: &Path) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
+fn parse_pack_dependencies(
+    dependencies: &BTreeMap<String, String>,
+) -> Result<(String, LoaderKind, Option<String>)> {
+    let mc_version = dependencies
+        .get("minecraft")
+        .context("This modpack does not specify a Minecraft version.")?;
+    ensure!(
+        !mc_version.trim().is_empty() && mc_version.len() <= 64 && safe_segment(mc_version),
+        "Invalid modpack Minecraft version."
+    );
+
+    let mut chosen_loader: Option<(LoaderKind, String)> = None;
+    for (dependency, version) in dependencies {
+        ensure!(
+            version.len() <= 64 && safe_segment(version),
+            "Invalid modpack dependency version."
+        );
+        if dependency == "minecraft" {
+            continue;
+        }
+        let kind = match dependency.as_str() {
+            "fabric-loader" => LoaderKind::Fabric,
+            "quilt-loader" => LoaderKind::Quilt,
+            "forge" => LoaderKind::Forge,
+            "neoforge" => LoaderKind::NeoForge,
+            other => anyhow::bail!("This pack requires the unsupported {other} loader."),
+        };
+        ensure!(
+            chosen_loader.is_none(),
+            "Modpack specifies multiple mod loaders."
+        );
+        let normalized = if kind == LoaderKind::Forge {
+            let prefix = format!("{mc_version}-");
+            version.strip_prefix(&prefix).unwrap_or(version).to_owned()
+        } else {
+            version.clone()
+        };
+        chosen_loader = Some((kind, normalized));
+    }
+
+    match chosen_loader {
+        Some((kind, ver)) => Ok((mc_version.clone(), kind, Some(ver))),
+        None => Ok((mc_version.clone(), LoaderKind::Vanilla, None)),
+    }
+}
+
 fn read_manifest(archive: &Path) -> Result<(Manifest, String)> {
     let mut zip = open_archive(archive).context("Choose a valid Modrinth .mrpack archive.")?;
     ensure!(
@@ -322,27 +419,7 @@ fn read_manifest(archive: &Path) -> Result<(Manifest, String)> {
         manifest.format_version == 1 && manifest.game == "minecraft",
         "Unsupported Modrinth modpack format."
     );
-    ensure!(
-        manifest
-            .dependencies
-            .get("minecraft")
-            .is_some_and(|version| version == VANILLA_ID),
-        "This pack needs Minecraft {}. Nebula currently installs {VANILLA_ID}.",
-        manifest
-            .dependencies
-            .get("minecraft")
-            .map_or("unspecified", String::as_str)
-    );
-    for (dependency, version) in &manifest.dependencies {
-        ensure!(
-            matches!(dependency.as_str(), "minecraft" | "fabric-loader"),
-            "This pack requires the unsupported {dependency} loader."
-        );
-        ensure!(
-            version.len() <= 64 && safe_segment(version),
-            "Invalid modpack dependency version."
-        );
-    }
+    let _ = parse_pack_dependencies(&manifest.dependencies)?;
     ensure!(
         !manifest.name.trim().is_empty()
             && manifest.name.chars().count() <= 128
@@ -444,7 +521,8 @@ mod tests {
         let bad = root.path().join("bad.mrpack");
         fs::write(&bad, b"this is not a zip archive")?;
         let (report, _progress) = watch::channel(Progress::phase("test"));
-        let result = install_pack(root.path().to_owned(), PackSource::Local(bad), report).await;
+        let result =
+            install_pack_for(root.path().to_owned(), PackSource::Local(bad), None, report).await;
         assert!(result.is_err(), "invalid archive must fail");
         assert_eq!(packs_dir_count(root.path()), 0, "no partial pack left");
         Ok(())
@@ -479,7 +557,13 @@ mod tests {
             zip.finish()?;
         }
         let (report, _progress) = watch::channel(Progress::phase("test"));
-        let result = install_pack(root.path().to_owned(), PackSource::Local(archive), report).await;
+        let result = install_pack_for(
+            root.path().to_owned(),
+            PackSource::Local(archive),
+            None,
+            report,
+        )
+        .await;
         assert!(result.is_err(), "failed download must fail");
         assert_eq!(packs_dir_count(root.path()), 0, "no partial pack left");
         Ok(())
@@ -516,7 +600,10 @@ mod tests {
             id: id.clone(),
             name: "Fabulously Optimized".to_owned(),
             release: "6.0.0".to_owned(),
+            mc_version: VANILLA_ID.to_owned(),
             loader: Some("0.16.14".to_owned()),
+            loader_kind: Some(LoaderKind::Fabric),
+            version_id: Some(format!("fabric-loader-0.16.14-{VANILLA_ID}")),
             java: stored_system,
             root: canonical_root.clone(),
         };
@@ -535,6 +622,53 @@ mod tests {
         assert!(!is_valid_pack_java(Path::new("../outside/java")));
         assert!(!is_valid_pack_java(Path::new("/usr/../bin/java")));
         assert!(!is_valid_pack_java(Path::new("mods/java")));
+        Ok(())
+    }
+
+    #[test]
+    fn pack_dependencies_support_all_versions_and_loaders() -> Result<()> {
+        let mut forge = BTreeMap::new();
+        forge.insert("minecraft".to_owned(), "1.20.1".to_owned());
+        forge.insert("forge".to_owned(), "1.20.1-47.3.0".to_owned());
+        assert_eq!(
+            parse_pack_dependencies(&forge)?,
+            (
+                "1.20.1".to_owned(),
+                LoaderKind::Forge,
+                Some("47.3.0".to_owned())
+            )
+        );
+
+        let mut neoforge = BTreeMap::new();
+        neoforge.insert("minecraft".to_owned(), "1.21.1".to_owned());
+        neoforge.insert("neoforge".to_owned(), "21.1.77".to_owned());
+        assert_eq!(
+            parse_pack_dependencies(&neoforge)?,
+            (
+                "1.21.1".to_owned(),
+                LoaderKind::NeoForge,
+                Some("21.1.77".to_owned())
+            )
+        );
+
+        let mut quilt = BTreeMap::new();
+        quilt.insert("minecraft".to_owned(), "1.21.4".to_owned());
+        quilt.insert("quilt-loader".to_owned(), "0.27.1".to_owned());
+        assert_eq!(
+            parse_pack_dependencies(&quilt)?,
+            (
+                "1.21.4".to_owned(),
+                LoaderKind::Quilt,
+                Some("0.27.1".to_owned())
+            )
+        );
+
+        let mut vanilla = BTreeMap::new();
+        vanilla.insert("minecraft".to_owned(), "1.19.2".to_owned());
+        assert_eq!(
+            parse_pack_dependencies(&vanilla)?,
+            ("1.19.2".to_owned(), LoaderKind::Vanilla, None)
+        );
         Ok(())
     }
 }
@@ -562,14 +696,14 @@ mod real_pack_verify {
                 .ok_or_else(|| anyhow::anyhow!("no packs"))?
         };
         let (report, _p) = tokio::sync::watch::channel(crate::setup::Progress::phase("test"));
-        let pack = super::install_pack(
+        let pack = super::install_pack_for(
             root.path().to_owned(),
             super::PackSource::Catalog(project),
+            None,
             report,
         )
         .await?;
-        // exact Fabric loader from pack (or Vanilla)
-        assert!(!pack.loader_name().is_empty());
+        assert!(!pack.loader_display().is_empty());
         // per-pack isolated saves/mods/settings dir
         assert!(pack.game_dir().is_dir());
         assert!(pack.game_dir().starts_with(root.path().join("packs")));

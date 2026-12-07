@@ -1,6 +1,6 @@
 [package]
 name = "nebula-launcher"
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 description = "A desktop launcher for Minecraft: Java Edition"
 repository = "https://github.com/Dopethedev/nebula-launcher"
@@ -49,7 +49,7 @@ identifier = "com.nebula.launcher"
 category = "Game"
 copyright = "Not an official Minecraft product; not approved by or associated with Mojang or Microsoft."
 icons = ["assets/app-icon.ico","assets/icons/app-icon-16.png","assets/icons/app-icon-32.png","assets/icons/app-icon-48.png","assets/icons/app-icon-64.png","assets/icons/app-icon-128.png","assets/icons/app-icon-256.png","assets/icons/app-icon-512.png","assets/icons/app-icon-1024.png"]
-resources = ["assets/hero-solar-flare.jpg","companion/dist/nebula-companion-0.1.0.jar"]
+resources = ["assets/hero-solar-flare.jpg","companion/dist/nebula-companion-0.1.0.jar","skin-agent/dist/nebula-skin-agent.jar"]
 
 [package.metadata.packager.linux]
 generate-desktop-entry = true

@@ -31,9 +31,12 @@ pub struct OfflineProfile {
     /// RAM for Minecraft `-Xmx`, in MiB. Default is based on total system RAM.
     #[serde(default = "crate::offline::default_ram_mb")]
     pub ram_mb: u32,
-    /// Optional local 64x64 or 64x32 PNG skin path for offline avatar preview.
+    /// Optional local 64x64 or 64x32 PNG skin path for offline avatar preview & in-game skin.
     #[serde(default)]
     pub skin_path: String,
+    /// Use slim (Alex) arm model when rendering custom offline skin in-game.
+    #[serde(default)]
+    pub skin_slim: bool,
     /// Optional extra JVM arguments per setup.
     #[serde(default)]
     pub jvm_args: String,
@@ -61,6 +64,7 @@ impl Default for OfflineProfile {
             managed_edition: None,
             ram_mb: default_ram_mb(),
             skin_path: String::new(),
+            skin_slim: false,
             jvm_args: String::new(),
             window_width: None,
             window_height: None,
@@ -145,8 +149,8 @@ impl OfflineProfile {
         (!path.is_empty()).then(|| Path::new(path))
     }
 
-    pub fn command(&self, server: Option<&str>) -> Result<Command> {
-        self.game_command(server.map(QuickPlay::Server), Auth::Offline)
+    pub fn command(&self, server: Option<&str>, skin_port: Option<u16>) -> Result<Command> {
+        self.game_command(server.map(QuickPlay::Server), Auth::Offline, skin_port)
     }
 
     /// Online (Microsoft) launch against a server/world using a keychain MC token.
@@ -164,10 +168,11 @@ impl OfflineProfile {
                 uuid: uuid.to_owned(),
                 access_token: access_token.to_owned(),
             },
+            None,
         )
     }
 
-    pub fn world_command(&self, world: &str) -> Result<Command> {
+    pub fn world_command(&self, world: &str, skin_port: Option<u16>) -> Result<Command> {
         let mut components = Path::new(world).components();
         ensure!(
             matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none(),
@@ -180,10 +185,15 @@ impl OfflineProfile {
             game.join("saves").join(world).join("level.dat").is_file(),
             "The Minecraft save no longer exists."
         );
-        self.game_command(Some(QuickPlay::World(world)), Auth::Offline)
+        self.game_command(Some(QuickPlay::World(world)), Auth::Offline, skin_port)
     }
 
-    fn game_command(&self, quick_play: Option<QuickPlay<'_>>, auth: Auth) -> Result<Command> {
+    fn game_command(
+        &self,
+        quick_play: Option<QuickPlay<'_>>,
+        auth: Auth,
+        skin_port: Option<u16>,
+    ) -> Result<Command> {
         let offline_username = self.username.trim();
         let username = match &auth {
             Auth::Offline => {
@@ -417,6 +427,22 @@ impl OfflineProfile {
         }
         if let Some(QuickPlay::Server(server)) = quick_play {
             vars.insert("quickPlayMultiplayer", server.to_owned());
+        }
+
+        if matches!(auth, Auth::Offline)
+            && let Some(port) = skin_port
+        {
+            let agent_root = install.parent().unwrap_or(&install);
+            if let Ok(agent_jar) = crate::skin_server::ensure_skin_agent(agent_root) {
+                command.arg(format!("-javaagent:{}", agent_jar.display()));
+                command.arg(format!("-Dnebula.skin.port={port}"));
+                command.arg(format!(
+                    "-Dminecraft.api.session.host=http://127.0.0.1:{port}"
+                ));
+                command.arg(format!(
+                    "-Dminecraft.api.services.host=http://127.0.0.1:{port}"
+                ));
+            }
         }
 
         // Extra user-supplied JVM args (before Mojang/loader JVM args).

@@ -217,19 +217,6 @@ pub fn install_companion(game: &Path) -> Result<()> {
         .context("Could not install the Nebula companion mod.")
 }
 
-pub async fn install_pack_game(
-    root: &Path,
-    loader: Option<&str>,
-    progress: &watch::Sender<Progress>,
-) -> Result<(PathBuf, PathBuf)> {
-    fs::create_dir_all(root).await?;
-    let root = fs::canonicalize(root).await?;
-    let _lock = installation_lock(&root.join(".setup.lock"))?;
-    let files = root.join("game-files");
-    let java = install_game_files(&client()?, &files, &root, loader, None, progress).await?;
-    Ok((files, java))
-}
-
 /// Install any Minecraft version + optional mod loader (`Vanilla`, `Fabric`, `Quilt`, `Forge`, `NeoForge`)
 /// into `root/game-files`, returning `(version_id, java_executable)`.
 pub async fn install_versioned(
@@ -262,7 +249,11 @@ pub async fn install_versioned(
     )
     .await?;
     fs::create_dir_all(game_dir).await?;
-    if loader == loaders::LoaderKind::Fabric && mc_version == VANILLA_ID {
+    if matches!(
+        loader,
+        loaders::LoaderKind::Fabric | loaders::LoaderKind::Quilt
+    ) && mc_version == VANILLA_ID
+    {
         install_companion(game_dir)?;
     }
     Ok((version_id, java))
@@ -688,7 +679,7 @@ mod tests {
         };
         installed.activate(&mut profile)?;
         profile
-            .command(None)
+            .command(None, None)
             .expect("scratch installation launches");
 
         // Damage a managed game file in the scratch installation...

@@ -53,6 +53,24 @@ pub enum FriendMsg {
     },
     /// Host stopped sharing or revoked this friend's world invite.
     WorldInviteRevoked,
+    /// Optional rich setup metadata for smart invite matching / mod sync (`v0.1.7+`).
+    WorldInviteMeta(InviteSetupInfo),
+    /// Peer's offline custom skin PNG (`v0.1.7+`), visible in-game to friends.
+    ProfileSkin {
+        mc_username: String,
+        slim: bool,
+        png_bytes: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InviteSetupInfo {
+    pub mc_version: String,
+    pub loader: String,
+    pub loader_version: Option<String>,
+    pub pack_name: Option<String>,
+    pub mod_count: u32,
+    pub setup_json: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,8 +107,18 @@ pub enum FriendEvent {
         code: String,
         unix: u64,
     },
+    WorldInviteMeta {
+        peer: String,
+        setup: InviteSetupInfo,
+    },
     WorldInviteRevoked {
         peer: String,
+    },
+    SkinReceived {
+        peer: String,
+        mc_username: String,
+        slim: bool,
+        png_bytes: Vec<u8>,
     },
 }
 
@@ -422,20 +450,22 @@ impl FriendsService {
             .insert(peer.to_owned(), 0);
     }
 
-    /// Send "Invite to my world" (a Nebula world invite code).
-    pub async fn send_world_invite(
+    /// Send "Invite to my world" followed by optional setup metadata (version/loader/mods).
+    pub async fn send_world_invite_with_meta(
         &self,
         id: &str,
         code: &str,
         my_name: &str,
         world: &str,
+        meta: Option<InviteSetupInfo>,
     ) -> Result<()> {
         let parsed = id
             .parse::<iroh::EndpointId>()
             .context("Invalid friend id.")?;
+        let addr = EndpointAddr::new(parsed);
         send_to(
             &self.endpoint,
-            EndpointAddr::new(parsed),
+            addr.clone(),
             FriendMsg::WorldInvite {
                 code: code.to_owned(),
                 name: my_name.to_owned(),
@@ -443,6 +473,10 @@ impl FriendsService {
             },
         )
         .await?;
+        if let Some(info) = meta {
+            // Best-effort: older peers ignore unknown trailing variant #10.
+            let _ = send_to(&self.endpoint, addr, FriendMsg::WorldInviteMeta(info)).await;
+        }
         Ok(())
     }
 
@@ -458,6 +492,31 @@ impl FriendsService {
         )
         .await?;
         Ok(())
+    }
+
+    /// Best-effort sync of our custom offline skin PNG to a friend.
+    pub async fn send_profile_skin(
+        &self,
+        id: &str,
+        mc_username: &str,
+        slim: bool,
+        png_bytes: Vec<u8>,
+    ) {
+        if png_bytes.len() > crate::skin::MAX_SHARED_SKIN_BYTES {
+            return;
+        }
+        if let Ok(parsed) = id.parse::<iroh::EndpointId>() {
+            let _ = send_to(
+                &self.endpoint,
+                EndpointAddr::new(parsed),
+                FriendMsg::ProfileSkin {
+                    mc_username: mc_username.to_owned(),
+                    slim,
+                    png_bytes,
+                },
+            )
+            .await;
+        }
     }
 }
 
@@ -614,6 +673,31 @@ async fn handle_stream(
             let _ = state
                 .events
                 .send(FriendEvent::WorldInviteRevoked { peer: peer_id });
+            None
+        }
+        FriendMsg::WorldInviteMeta(setup) => {
+            let _ = state.events.send(FriendEvent::WorldInviteMeta {
+                peer: peer_id,
+                setup,
+            });
+            None
+        }
+        FriendMsg::ProfileSkin {
+            mc_username,
+            slim,
+            png_bytes,
+        } => {
+            if png_bytes.len() <= crate::skin::MAX_SHARED_SKIN_BYTES
+                && crate::launcher::valid_username(mc_username.trim())
+                && crate::skin::validate_skin_png_bytes(&png_bytes).is_ok()
+            {
+                let _ = state.events.send(FriendEvent::SkinReceived {
+                    peer: peer_id,
+                    mc_username,
+                    slim,
+                    png_bytes,
+                });
+            }
             None
         }
         // responses arriving on a spawned stream are ignored here
@@ -890,8 +974,16 @@ mod e2e_tests {
         let host = crate::worlds::Host::start(mc_port).await?;
         let world_code = host.make_invite("Bob")?;
         assert!(world_code.starts_with("nebula1:"));
+        let meta = InviteSetupInfo {
+            mc_version: "1.21.1".to_owned(),
+            loader: "Fabric".to_owned(),
+            loader_version: Some("0.16.14".to_owned()),
+            pack_name: None,
+            mod_count: 3,
+            setup_json: None,
+        };
         alice
-            .send_world_invite(&bob_id, &world_code, "Alice", "world")
+            .send_world_invite_with_meta(&bob_id, &world_code, "Alice", "world", Some(meta.clone()))
             .await?;
         let event = next_event(&mut bob_rx, |e| {
             matches!(e, FriendEvent::WorldInvite { .. })
@@ -904,6 +996,48 @@ mod e2e_tests {
                 // existing private-world flow can parse it
                 let invite = crate::worlds::Invite::parse(&code)?;
                 assert_eq!(invite.name(), "Bob");
+            }
+            _ => unreachable!(),
+        }
+        let meta_event = next_event(&mut bob_rx, |e| {
+            matches!(e, FriendEvent::WorldInviteMeta { .. })
+        })
+        .await;
+        match meta_event {
+            FriendEvent::WorldInviteMeta { peer, setup } => {
+                assert_eq!(peer, alice_id);
+                assert_eq!(setup, meta);
+            }
+            _ => unreachable!(),
+        }
+        let mut skin_png = Vec::new();
+        let pixels = vec![200u8; 64 * 64 * 4];
+        <image::codecs::png::PngEncoder<&mut Vec<u8>> as image::ImageEncoder>::write_image(
+            image::codecs::png::PngEncoder::new(&mut skin_png),
+            &pixels,
+            64,
+            64,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+        alice
+            .send_profile_skin(&bob_id, "AliceMC", true, skin_png.clone())
+            .await;
+        let skin_event = next_event(&mut bob_rx, |e| {
+            matches!(e, FriendEvent::SkinReceived { .. })
+        })
+        .await;
+        match skin_event {
+            FriendEvent::SkinReceived {
+                peer,
+                mc_username,
+                slim,
+                png_bytes,
+            } => {
+                assert_eq!(peer, alice_id);
+                assert_eq!(mc_username, "AliceMC");
+                assert!(slim);
+                assert_eq!(png_bytes, skin_png);
             }
             _ => unreachable!(),
         }

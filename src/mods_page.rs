@@ -14,7 +14,8 @@ use tokio::{
 
 use crate::{
     content::{
-        self, Kind, ModrinthTarget, Pack, PackSource, Project, SearchResults, setup_share as share,
+        self, InstalledEntry, Kind, ModUpdate, ModrinthTarget, Pack, PackSource, Project,
+        SearchResults, setup_share as share,
     },
     primary_button,
     setup::Progress,
@@ -215,9 +216,13 @@ pub struct ModsPage {
     shaders: Catalog,
     featured: Catalog,
     packs: Vec<Pack>,
-    mods_list: Vec<String>,
-    resource_packs_list: Vec<String>,
-    shaders_list: Vec<String>,
+    pack_all_versions: bool,
+    mods_list: Vec<InstalledEntry>,
+    resource_packs_list: Vec<InstalledEntry>,
+    shaders_list: Vec<InstalledEntry>,
+    mod_updates: Vec<ModUpdate>,
+    update_check_task: Option<JoinHandle<Result<Vec<ModUpdate>>>>,
+    update_status: Option<String>,
     viewed_game: Option<PathBuf>,
     install: Option<Install>,
     picker: Option<(Kind, JoinHandle<Option<PathBuf>>)>,
@@ -249,9 +254,13 @@ impl ModsPage {
             shaders: Catalog::default(),
             featured: Catalog::default(),
             packs,
+            pack_all_versions: true,
             mods_list: Vec::new(),
             resource_packs_list: Vec::new(),
             shaders_list: Vec::new(),
+            mod_updates: Vec::new(),
+            update_check_task: None,
+            update_status: None,
             viewed_game: None,
             install: None,
             picker: None,
@@ -278,6 +287,22 @@ impl ModsPage {
 
     pub fn open_installed(&mut self) {
         self.tab = Tab::Installed;
+    }
+
+    pub fn start_share_preview_bytes(
+        &mut self,
+        runtime: &Runtime,
+        bytes: Vec<u8>,
+        destination: share::Destination,
+    ) {
+        self.tab = Tab::Installed;
+        self.share_msg = None;
+        self.start(runtime, move |progress| async move {
+            let plan = share::plan_import_bytes(&bytes, destination, progress)
+                .await
+                .context("Could not preview shared mods.")?;
+            Ok(Completion::SharePreview(Some(Box::new(plan))))
+        });
     }
 
     pub fn is_busy(&self) -> bool {
@@ -422,7 +447,7 @@ impl ModsPage {
                     ));
                     ui.label(
                         RichText::new(
-                            "Browse Modrinth modpacks or import a local .mrpack archive.",
+                            "Browse Modrinth modpacks across all Minecraft versions & loaders, or import a .mrpack.",
                         )
                         .color(p.muted),
                     );
@@ -433,7 +458,12 @@ impl ModsPage {
                         {
                             self.pick(runtime, Kind::Pack);
                         }
-                        ui.label(RichText::new("Supported: .mrpack").small().color(p.muted));
+                        ui.checkbox(&mut self.pack_all_versions, "All Minecraft versions");
+                        ui.label(
+                            RichText::new("Loaders: Vanilla, Fabric, Quilt, Forge, NeoForge")
+                                .small()
+                                .color(p.muted),
+                        );
                     });
                 }
                 Tab::ResourcePacks => {
@@ -539,6 +569,14 @@ impl ModsPage {
         });
 
         if let Some(kind) = self.tab.kind() {
+            let pack_target = if kind == Kind::Pack && self.pack_all_versions {
+                ModrinthTarget {
+                    mc_version: String::new(),
+                    loader: target.loader,
+                }
+            } else {
+                target.clone()
+            };
             let install_project = match kind {
                 Kind::Mod => self.mods.show(
                     ui,
@@ -547,7 +585,9 @@ impl ModsPage {
                     target,
                     can_install && game.is_some() && target.loader.is_modded(),
                 ),
-                Kind::Pack => self.modpacks.show(ui, runtime, kind, target, can_install),
+                Kind::Pack => self
+                    .modpacks
+                    .show(ui, runtime, kind, &pack_target, can_install),
                 Kind::ResourcePack => self.resourcepacks.show(
                     ui,
                     runtime,
@@ -573,7 +613,11 @@ impl ModsPage {
                                 .map(Completion::Imported)
                         });
                     }
-                    Kind::Pack => self.start_pack(runtime, PackSource::Catalog(project)),
+                    Kind::Pack => {
+                        let preferred =
+                            (!self.pack_all_versions).then(|| target.mc_version.clone());
+                        self.start_pack_for(runtime, PackSource::Catalog(project), preferred);
+                    }
                 }
             }
         } else {
@@ -586,15 +630,12 @@ impl ModsPage {
                 theme::glass_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.label(theme::heading(&pack.name, 18.0));
-                    let loader = if pack.loader.is_some() {
-                        format!("Fabric {}", pack.loader_name())
-                    } else {
-                        pack.loader_name().to_owned()
-                    };
                     ui.label(
                         RichText::new(format!(
-                            "{}  ·  Minecraft 1.21.1  ·  {loader}",
-                            pack.release
+                            "{}  ·  Minecraft {}  ·  {}",
+                            pack.release,
+                            pack.mc_version,
+                            pack.loader_display()
                         ))
                         .color(p.muted),
                     );
@@ -616,16 +657,47 @@ impl ModsPage {
                 self.refresh_mods(game);
             }
             ui.add_space(13.0);
+            let mut reload_list = false;
+            let mut single_update: Option<ModUpdate> = None;
+            let mut run_all_updates = false;
+            let mut run_check_updates = false;
             theme::glass_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::semibold("Installed mods in active setup"));
                     ui.label(RichText::new(format!("({})", self.mods_list.len())).color(p.muted));
+                    let checking = self.update_check_task.is_some();
+                    if ui
+                        .add_enabled(
+                            game.is_some()
+                                && !checking
+                                && can_install
+                                && !self.mods_list.is_empty(),
+                            Button::new(if checking {
+                                "Checking…"
+                            } else {
+                                "Check updates"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        run_check_updates = true;
+                    }
+                    if !self.mod_updates.is_empty()
+                        && ui
+                            .add_enabled(
+                                game.is_some() && can_install,
+                                primary_button(&format!("Update all ({})", self.mod_updates.len())),
+                            )
+                            .clicked()
+                    {
+                        run_all_updates = true;
+                    }
                     if ui
                         .add_enabled(game.is_some(), Button::new("Refresh"))
                         .clicked()
                     {
-                        self.refresh_mods(game);
+                        reload_list = true;
                     }
                     if ui
                         .add_enabled(game.is_some(), Button::new("Open folder"))
@@ -635,78 +707,170 @@ impl ModsPage {
                         crate::launcher::open_folder(&game.join("mods"));
                     }
                 });
+                if let Some(status) = &self.update_status {
+                    ui.label(RichText::new(status).color(p.accent_icon).size(12.0));
+                }
                 if self.mods_list.is_empty() {
                     ui.label(RichText::new("Installed mods will appear here.").color(p.muted));
                 }
-                for name in &self.mods_list {
-                    ui.label(name);
+                for entry in &self.mods_list {
+                    let update = self
+                        .mod_updates
+                        .iter()
+                        .find(|u| u.current_filename == entry.filename)
+                        .cloned();
+                    ui.horizontal_wrapped(|ui| {
+                        theme::badge_pill(
+                            ui,
+                            if entry.enabled { "ON" } else { "OFF" },
+                            if entry.enabled { p.online } else { p.muted },
+                        );
+                        ui.label(RichText::new(&entry.filename).color(if entry.enabled {
+                            p.text
+                        } else {
+                            p.muted
+                        }));
+                        if let Some(upd) = &update {
+                            theme::badge_pill(
+                                ui,
+                                &format!("-> {}", upd.new_version_number),
+                                p.online,
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(game_dir) = game {
+                                if ui
+                                    .add_enabled(can_install, Button::new("Remove").small())
+                                    .clicked()
+                                {
+                                    match content::remove_installed_file(
+                                        game_dir,
+                                        Kind::Mod,
+                                        &entry.filename,
+                                    ) {
+                                        Ok(()) => {
+                                            self.update_status =
+                                                Some(format!("Removed {}.", entry.filename));
+                                            reload_list = true;
+                                        }
+                                        Err(err) => {
+                                            self.update_status = Some(format!("{err:#}"));
+                                        }
+                                    }
+                                }
+                                let toggle_label = if entry.enabled { "Disable" } else { "Enable" };
+                                if ui
+                                    .add_enabled(can_install, Button::new(toggle_label).small())
+                                    .clicked()
+                                {
+                                    match content::toggle_installed_file(
+                                        game_dir,
+                                        Kind::Mod,
+                                        &entry.filename,
+                                    ) {
+                                        Ok(renamed) => {
+                                            self.update_status = Some(format!(
+                                                "{} {}.",
+                                                if entry.enabled { "Disabled" } else { "Enabled" },
+                                                renamed
+                                            ));
+                                            reload_list = true;
+                                        }
+                                        Err(err) => {
+                                            self.update_status = Some(format!("{err:#}"));
+                                        }
+                                    }
+                                }
+                                if let Some(upd) = update
+                                    && ui
+                                        .add_enabled(can_install, Button::new("Update").small())
+                                        .clicked()
+                                {
+                                    single_update = Some(upd);
+                                }
+                            }
+                        });
+                    });
                 }
             });
 
-            ui.add_space(13.0);
-            theme::glass_card(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::semibold("Installed resource packs"));
-                    ui.label(
-                        RichText::new(format!("({})", self.resource_packs_list.len()))
-                            .color(p.muted),
-                    );
-                    if ui
-                        .add_enabled(game.is_some(), Button::new("Open folder"))
-                        .clicked()
-                        && let Some(game) = game
-                    {
-                        crate::launcher::open_folder(&game.join("resourcepacks"));
-                    }
+            if run_check_updates && let Some(game_dir) = game.map(Path::to_owned) {
+                let target_owned = target.clone();
+                self.update_status = Some("Checking Modrinth for updates…".to_owned());
+                self.update_check_task =
+                    Some(runtime.spawn(content::check_mod_updates(game_dir, target_owned)));
+            }
+            if let Some(upd) = single_update
+                && let Some(game_dir) = game.map(Path::to_owned)
+            {
+                self.mod_updates
+                    .retain(|u| u.current_filename != upd.current_filename);
+                self.start(runtime, move |report| async move {
+                    content::apply_mod_updates(game_dir, vec![upd], report)
+                        .await
+                        .map(Completion::Imported)
                 });
-                if self.resource_packs_list.is_empty() {
-                    ui.label(
-                        RichText::new("Installed resource packs will appear here.").color(p.muted),
-                    );
-                }
-                for name in &self.resource_packs_list {
-                    ui.label(name);
-                }
-            });
+            } else if run_all_updates
+                && !self.mod_updates.is_empty()
+                && let Some(game_dir) = game.map(Path::to_owned)
+            {
+                let updates = std::mem::take(&mut self.mod_updates);
+                self.start(runtime, move |report| async move {
+                    content::apply_mod_updates(game_dir, updates, report)
+                        .await
+                        .map(Completion::Imported)
+                });
+            }
 
             ui.add_space(13.0);
-            theme::glass_card(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(theme::semibold("Installed shader packs"));
-                    ui.label(
-                        RichText::new(format!("({})", self.shaders_list.len())).color(p.muted),
-                    );
-                    if ui
-                        .add_enabled(game.is_some(), Button::new("Open folder"))
-                        .clicked()
-                        && let Some(game) = game
-                    {
-                        crate::launcher::open_folder(&game.join("shaderpacks"));
-                    }
-                });
-                if self.shaders_list.is_empty() {
-                    ui.label(
-                        RichText::new("Installed shader packs will appear here.").color(p.muted),
-                    );
-                }
-                for name in &self.shaders_list {
-                    ui.label(name);
-                }
-            });
+            if show_installed_pack_card(
+                ui,
+                "Installed resource packs",
+                "Installed resource packs will appear here.",
+                "resourcepacks",
+                Kind::ResourcePack,
+                &self.resource_packs_list,
+                game,
+                can_install,
+            ) {
+                reload_list = true;
+            }
+
+            ui.add_space(13.0);
+            if show_installed_pack_card(
+                ui,
+                "Installed shader packs",
+                "Installed shader packs will appear here.",
+                "shaderpacks",
+                Kind::Shader,
+                &self.shaders_list,
+                game,
+                can_install,
+            ) {
+                reload_list = true;
+            }
+            if reload_list {
+                self.refresh_mods(game);
+            }
         }
         action
     }
 
     fn refresh_mods(&mut self, game: Option<&Path>) {
+        if self.viewed_game.as_deref() != game {
+            self.mod_updates.clear();
+            self.update_status = None;
+            if let Some(task) = self.update_check_task.take() {
+                task.abort();
+            }
+        }
         self.viewed_game = game.map(Path::to_owned);
-        self.mods_list = game.map(content::installed_mods).unwrap_or_default();
+        self.mods_list = game.map(content::installed_mod_entries).unwrap_or_default();
         self.resource_packs_list = game
-            .map(|game| content::installed_files(content::Kind::ResourcePack, game))
+            .map(|game| content::installed_entries(content::Kind::ResourcePack, game))
             .unwrap_or_default();
         self.shaders_list = game
-            .map(|game| content::installed_files(content::Kind::Shader, game))
+            .map(|game| content::installed_entries(content::Kind::Shader, game))
             .unwrap_or_default();
     }
 
@@ -730,11 +894,20 @@ impl ModsPage {
     }
 
     fn start_pack(&mut self, runtime: &Runtime, source: PackSource) {
+        self.start_pack_for(runtime, source, None);
+    }
+
+    fn start_pack_for(
+        &mut self,
+        runtime: &Runtime,
+        source: PackSource,
+        preferred_mc: Option<String>,
+    ) {
         let Some(root) = self.root.clone() else {
             return;
         };
         self.start(runtime, move |report| async move {
-            content::install_pack(root, source, report)
+            content::install_pack_for(root, source, preferred_mc, report)
                 .await
                 .map(Completion::Pack)
         });
@@ -772,6 +945,32 @@ impl ModsPage {
         self.resourcepacks.poll(ctx, runtime);
         self.shaders.poll(ctx, runtime);
         self.featured.poll(ctx, runtime);
+        if let Some(task) = &self.update_check_task {
+            if !task.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else {
+                let task = self.update_check_task.take().expect("update check task");
+                match runtime.block_on(task) {
+                    Ok(Ok(updates)) => {
+                        self.update_status = Some(if updates.is_empty() {
+                            "All mods are up to date.".to_owned()
+                        } else if updates.len() == 1 {
+                            "1 mod update available.".to_owned()
+                        } else {
+                            format!("{} mod updates available.", updates.len())
+                        });
+                        self.mod_updates = updates;
+                    }
+                    Ok(Err(err)) => {
+                        self.update_status = Some(format!("Update check failed: {err:#}"));
+                    }
+                    Err(err) => {
+                        self.update_status = Some(format!("Update check stopped: {err}"));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
         if let Some((_, picker)) = &self.picker {
             if !picker.is_finished() {
                 ctx.request_repaint_after(Duration::from_millis(120));
@@ -1483,4 +1682,67 @@ impl ModsPage {
             });
         });
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_installed_pack_card(
+    ui: &mut Ui,
+    heading: &str,
+    empty_hint: &str,
+    folder: &str,
+    kind: Kind,
+    entries: &[InstalledEntry],
+    game: Option<&Path>,
+    can_install: bool,
+) -> bool {
+    let p = theme::palette(ui.ctx());
+    let mut reload = false;
+    theme::glass_card(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(theme::semibold(heading));
+            ui.label(RichText::new(format!("({})", entries.len())).color(p.muted));
+            if ui
+                .add_enabled(game.is_some(), Button::new("Open folder"))
+                .clicked()
+                && let Some(game) = game
+            {
+                crate::launcher::open_folder(&game.join(folder));
+            }
+        });
+        if entries.is_empty() {
+            ui.label(RichText::new(empty_hint).color(p.muted));
+        }
+        for entry in entries {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&entry.filename).color(if entry.enabled {
+                    p.text
+                } else {
+                    p.muted
+                }));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(game_dir) = game {
+                        if ui
+                            .add_enabled(can_install, Button::new("Remove").small())
+                            .clicked()
+                            && content::remove_installed_file(game_dir, kind, &entry.filename)
+                                .is_ok()
+                        {
+                            reload = true;
+                        }
+                        let toggle_label = if entry.enabled { "Disable" } else { "Enable" };
+                        if ui
+                            .add_enabled(can_install, Button::new(toggle_label).small())
+                            .clicked()
+                            && content::toggle_installed_file(game_dir, kind, &entry.filename)
+                                .is_ok()
+                        {
+                            reload = true;
+                        }
+                    }
+                });
+            });
+        }
+    });
+    reload
 }

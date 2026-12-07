@@ -48,6 +48,7 @@ pub enum Event {
     Message(String, bool),
     Connected(String),
     Revoked(String),
+    AutoHost(bool),
 }
 
 /// A quick action requested from the Play or Friends page.
@@ -299,7 +300,7 @@ impl WorldPage {
         ui: &mut Ui,
         runtime: &Runtime,
         profile: &Profile,
-        active_pack: Option<&crate::offline::OfflineProfile>,
+        detected_lan: Option<(u16, bool)>,
         can_launch: bool,
         setup_busy: bool,
     ) -> Option<Event> {
@@ -337,21 +338,39 @@ impl WorldPage {
                     ));
                 }
             } else {
-                let detected = if profile.mode == LaunchMode::Offline {
-                    active_pack.unwrap_or(&profile.offline).shared_port()
-                } else {
-                    None
-                };
+                let detected = detected_lan.map(|(port, _)| port);
+                let from_logs = detected_lan.is_some_and(|(_, companion)| !companion);
                 ui.label(
-                    RichText::new(if detected.is_some() {
-                        "Minecraft world detected. Start hosting to invite a friend."
+                    RichText::new(if let Some(port) = detected {
+                        if from_logs {
+                            format!("LAN world detected on port {port} from game logs. Start hosting to invite a friend.")
+                        } else {
+                            format!("Minecraft world detected (port {port}). Start hosting to invite a friend.")
+                        }
                     } else {
-                        "Open a Fabric world to LAN in Minecraft, then return here."
+                        "Open any single-player world to LAN in Minecraft, then return here."
+                            .to_owned()
                     })
                     .color(MUTED),
                 );
-                if detected.is_none() && profile.mode == LaunchMode::Offline {
+                if from_logs {
+                    ui.label(
+                        RichText::new(
+                            "Tip: Non-Fabric / non-1.21.1 setups bind all local interfaces when opened to LAN.",
+                        )
+                        .color(MUTED)
+                        .size(11.5),
+                    );
+                }
+                if detected.is_none() {
                     ui.ctx().request_repaint_after(Duration::from_secs(1));
+                }
+                let mut auto_host = profile.auto_host_lan;
+                if ui
+                    .checkbox(&mut auto_host, "Auto-host when Open to LAN is detected")
+                    .changed()
+                {
+                    event = Some(Event::AutoHost(auto_host));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if self.manual_port {

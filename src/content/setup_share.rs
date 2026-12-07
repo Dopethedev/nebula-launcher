@@ -12,15 +12,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::{
-    offline::VANILLA_ID,
-    setup::{COMPANION_NAME, Progress, installation_lock, write_atomic},
+    offline::safe_segment,
+    setup::{COMPANION_NAME, Progress, installation_lock, loaders::LoaderKind, write_atomic},
 };
 
 use super::{
-    Kind, client,
+    Kind, ModrinthTarget, client,
     modrinth::{
         InstalledMod, MOD_INDEX, ReleaseFile, file_matches, get_release, installed_index,
-        resolve_mods,
+        resolve_mods_for,
     },
     portable_name,
 };
@@ -69,6 +69,8 @@ pub struct SetupManifest {
 pub struct Destination {
     pub name: String,
     pub game: PathBuf,
+    pub mc_version: String,
+    pub loader: LoaderKind,
 }
 
 struct PlannedMod {
@@ -154,24 +156,44 @@ fn shareable_jar(name: &str) -> bool {
 }
 
 pub fn export_manifest(destination: &Destination, path: &Path) -> Result<usize> {
+    let (count, bytes) = export_manifest_bytes(destination)?;
+    write_atomic(path, &bytes)?;
+    Ok(count)
+}
+
+pub fn export_manifest_bytes(destination: &Destination) -> Result<(usize, Vec<u8>)> {
+    ensure!(
+        destination.loader.is_modded(),
+        "Setups without a mod loader cannot export mods."
+    );
     let mods = Inventory::read(&destination.game)?.export_mods();
     let manifest = SetupManifest {
         format: SETUP_FORMAT,
         name: destination.name.clone(),
-        game_version: VANILLA_ID.to_owned(),
-        loader: Some("fabric".to_owned()),
+        game_version: destination.mc_version.clone(),
+        loader: Some(destination.loader.modrinth_slug().to_owned()),
         mods,
         ram_mb: None,
         created: String::new(),
     };
     validate(&manifest)?;
-    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    let count = manifest.mods.len();
+    let bytes = serde_json::to_vec(&manifest)?;
     ensure!(
         bytes.len() as u64 <= MAX_MANIFEST,
         "Setup manifest is too large."
     );
-    write_atomic(path, &bytes)?;
-    Ok(manifest.mods.len())
+    Ok((count, bytes))
+}
+
+fn load_manifest_bytes(bytes: &[u8]) -> Result<SetupManifest> {
+    ensure!(
+        bytes.len() as u64 <= MAX_MANIFEST,
+        "Setup manifest is too large."
+    );
+    let manifest = serde_json::from_slice(bytes).context("This is not a valid shared setup.")?;
+    validate(&manifest)?;
+    Ok(manifest)
 }
 
 fn load_manifest(path: &Path) -> Result<SetupManifest> {
@@ -179,13 +201,18 @@ fn load_manifest(path: &Path) -> Result<SetupManifest> {
     fs::File::open(path)?
         .take(MAX_MANIFEST + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_MANIFEST,
-        "Setup manifest is too large."
-    );
-    let manifest = serde_json::from_slice(&bytes).context("This is not a valid shared setup.")?;
-    validate(&manifest)?;
-    Ok(manifest)
+    load_manifest_bytes(&bytes)
+}
+
+fn parse_loader_slug(slug: Option<&str>) -> Result<LoaderKind> {
+    match slug {
+        Some("fabric") => Ok(LoaderKind::Fabric),
+        Some("quilt") => Ok(LoaderKind::Quilt),
+        Some("forge") => Ok(LoaderKind::Forge),
+        Some("neoforge") => Ok(LoaderKind::NeoForge),
+        Some(other) => bail!("Shared setups do not support the {other} loader."),
+        None => bail!("Shared setup is missing its mod loader."),
+    }
 }
 
 fn validate(manifest: &SetupManifest) -> Result<()> {
@@ -194,9 +221,12 @@ fn validate(manifest: &SetupManifest) -> Result<()> {
         "Update Nebula to open this setup format."
     );
     ensure!(
-        manifest.game_version == VANILLA_ID && manifest.loader.as_deref() == Some("fabric"),
-        "Shared setups require Fabric for Minecraft {VANILLA_ID}."
+        !manifest.game_version.trim().is_empty()
+            && manifest.game_version.len() <= 64
+            && safe_segment(&manifest.game_version),
+        "Shared setup has an invalid Minecraft version."
     );
+    let _ = parse_loader_slug(manifest.loader.as_deref())?;
     ensure!(
         manifest.mods.len() <= MAX_MODS,
         "This setup has too many mods."
@@ -231,6 +261,33 @@ pub async fn plan_import(
     progress: watch::Sender<Progress>,
 ) -> Result<ImportPlan> {
     let manifest = load_manifest(path)?;
+    plan_manifest_import(manifest, destination, progress).await
+}
+
+/// Reads metadata from an in-memory `.nebula-setup` JSON payload (e.g. received in a world invite).
+pub async fn plan_import_bytes(
+    bytes: &[u8],
+    destination: Destination,
+    progress: watch::Sender<Progress>,
+) -> Result<ImportPlan> {
+    let manifest = load_manifest_bytes(bytes)?;
+    plan_manifest_import(manifest, destination, progress).await
+}
+
+async fn plan_manifest_import(
+    manifest: SetupManifest,
+    destination: Destination,
+    progress: watch::Sender<Progress>,
+) -> Result<ImportPlan> {
+    let manifest_loader = parse_loader_slug(manifest.loader.as_deref())?;
+    ensure!(
+        manifest.game_version == destination.mc_version && manifest_loader == destination.loader,
+        "This shared setup targets Minecraft {} ({}), while your active setup is {} ({}).",
+        manifest.game_version,
+        manifest_loader.label(),
+        destination.mc_version,
+        destination.loader.label()
+    );
     let before = Inventory::read(&destination.game)?;
     progress.send_replace(Progress::phase("Resolving shared mods and dependencies"));
     let client = client()?;
@@ -260,7 +317,11 @@ pub async fn plan_import(
             labels.insert(entry.project_id, entry.name);
         }
     }
-    let releases = resolve_mods(&client, exact, unpinned, &BTreeMap::new()).await?;
+    let target = ModrinthTarget {
+        mc_version: destination.mc_version.clone(),
+        loader: destination.loader,
+    };
+    let releases = resolve_mods_for(&client, exact, unpinned, &BTreeMap::new(), &target).await?;
     let mut filenames = BTreeSet::new();
     let mut incoming = BTreeMap::new();
     for (project, release) in releases {
@@ -580,6 +641,8 @@ mod tests {
         Destination {
             name: name.to_owned(),
             game,
+            mc_version: "1.21.1".to_owned(),
+            loader: LoaderKind::Fabric,
         }
     }
 
@@ -748,14 +811,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("shared.nebula-setup");
         for data in [
-            r#"{"format":1,"game_version":"1.21.1","loader":"forge"}"#,
-            r#"{"format":1,"game_version":"1.21.5","loader":"fabric"}"#,
+            r#"{"format":1,"game_version":"1.21.1","loader":"liteloader"}"#,
+            r#"{"format":1,"game_version":"../bad","loader":"fabric"}"#,
             r#"{"format":1,"game_version":"1.21.1","loader":"fabric","mods":[{"filename":"../outside.jar"}]}"#,
             r#"{"format":1,"game_version":"1.21.1","loader":"fabric","accessToken":"secret"}"#,
         ] {
             fs::write(&path, data).unwrap();
             assert!(load_manifest(&path).is_err(), "{data}");
         }
+        // Cross-version / cross-loader manifests validate cleanly.
+        let forge_json = r#"{"format":1,"game_version":"1.20.1","loader":"forge","mods":[]}"#;
+        fs::write(&path, forge_json).unwrap();
+        assert!(load_manifest(&path).is_ok());
     }
 
     #[tokio::test]

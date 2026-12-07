@@ -19,12 +19,15 @@ pub struct LiveInvite {
     pub received_at: Instant,
     pub unread: bool,
     pub seen_in_game: bool,
+    pub setup: Option<crate::friends::protocol::InviteSetupInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InviteAction {
     Join(String),
     Dismiss(String),
+    SwitchSetup(String),
+    SyncMods(String),
     CancelJoin,
     DisconnectGuest,
     OpenFriends,
@@ -35,6 +38,9 @@ pub struct InvitesView<'a> {
     pub invites: &'a [LiveInvite],
     pub profile: &'a Profile,
     pub search: &'a str,
+    pub active_mc_version: &'a str,
+    pub active_loader: &'a str,
+    pub available_setups: &'a [(String, String)],
     pub can_launch: bool,
     pub busy: bool,
     pub is_joining: bool,
@@ -48,6 +54,9 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
         invites,
         profile,
         search,
+        active_mc_version,
+        active_loader,
+        available_setups,
         can_launch,
         busy,
         is_joining,
@@ -156,6 +165,21 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
         let mut info_clicked = false;
         let mut join_clicked = false;
         let mut dismiss_clicked = false;
+        let mut switch_clicked = false;
+        let mut sync_clicked = false;
+        let setup_mismatch = invite.setup.as_ref().is_some_and(|s| {
+            !s.mc_version.eq_ignore_ascii_case(active_mc_version)
+                || !s.loader.eq_ignore_ascii_case(active_loader)
+        });
+        let has_matching_setup = invite.setup.as_ref().is_some_and(|s| {
+            available_setups.iter().any(|(mc, loader)| {
+                mc.eq_ignore_ascii_case(&s.mc_version) && loader.eq_ignore_ascii_case(&s.loader)
+            })
+        });
+        let can_sync_mods = invite
+            .setup
+            .as_ref()
+            .is_some_and(|s| s.setup_json.is_some() && !setup_mismatch);
         theme::interactive_card(
             ui,
             ("live_invite_card", &invite.peer),
@@ -197,6 +221,21 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
                                     info_clicked = true;
                                 }
                                 theme::badge_pill(ui, "LIVE", p.online);
+                                if let Some(info) = &invite.setup {
+                                    let badge = if info.mod_count > 0 {
+                                        format!(
+                                            "{} · {} · {} mods",
+                                            info.mc_version, info.loader, info.mod_count
+                                        )
+                                    } else {
+                                        format!("{} · {}", info.mc_version, info.loader)
+                                    };
+                                    theme::badge_pill(
+                                        ui,
+                                        &badge,
+                                        if setup_mismatch { p.warn } else { p.accent_icon },
+                                    );
+                                }
                             });
                             let sent_time = format_time(invite.received_unix);
                             let subtitle = if sent_time.is_empty() {
@@ -217,6 +256,24 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
                                 .clicked()
                             {
                                 info_clicked = true;
+                            }
+
+                            if let Some(info) = &invite.setup
+                                && setup_mismatch
+                            {
+                                let pack_hint = info
+                                    .pack_name
+                                    .as_deref()
+                                    .map(|name| format!(" ({name})"))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Setup mismatch: host uses {} {}{pack_hint}; you have {} {active_loader}.",
+                                        info.mc_version, info.loader, active_mc_version
+                                    ))
+                                    .color(p.warn)
+                                    .size(12.0),
+                                );
                             }
 
                             if profile.mode == LaunchMode::Offline
@@ -250,6 +307,23 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
                         if ui.add(dismiss_btn).clicked() {
                             dismiss_clicked = true;
                         }
+                        if setup_mismatch && has_matching_setup {
+                            let switch_btn = Button::new(RichText::new("Switch setup").color(p.text))
+                                .fill(p.elevated)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(8);
+                            if ui.add_enabled(!busy, switch_btn).clicked() {
+                                switch_clicked = true;
+                            }
+                        } else if can_sync_mods {
+                            let sync_btn = Button::new(RichText::new("Sync mods").color(p.text))
+                                .fill(p.elevated)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(8);
+                            if ui.add_enabled(!busy, sync_btn).clicked() {
+                                sync_clicked = true;
+                            }
+                        }
                         let join_label = if is_this_joining {
                             "Joining…"
                         } else {
@@ -271,6 +345,10 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
 
         if dismiss_clicked {
             action = Some(InviteAction::Dismiss(invite.peer.clone()));
+        } else if switch_clicked {
+            action = Some(InviteAction::SwitchSetup(invite.peer.clone()));
+        } else if sync_clicked {
+            action = Some(InviteAction::SyncMods(invite.peer.clone()));
         } else if join_clicked || (info_clicked && join_ready) {
             action = Some(InviteAction::Join(invite.peer.clone()));
         }
@@ -298,6 +376,7 @@ mod tests {
             received_at: Instant::now(),
             unread: true,
             seen_in_game: true,
+            setup: None,
         }
     }
 
@@ -327,6 +406,9 @@ mod tests {
                     invites: &[],
                     profile: &profile,
                     search: "",
+                    active_mc_version: "1.21.1",
+                    active_loader: "Fabric",
+                    available_setups: &[],
                     can_launch: true,
                     busy: false,
                     is_joining: false,
@@ -372,6 +454,9 @@ mod tests {
                     invites: std::slice::from_ref(&invite),
                     profile: &profile,
                     search: "",
+                    active_mc_version: "1.21.1",
+                    active_loader: "Fabric",
+                    available_setups: &[],
                     can_launch: true,
                     busy: false,
                     is_joining: false,
@@ -411,6 +496,66 @@ mod tests {
         assert_eq!(
             *last_action.borrow(),
             Some(InviteAction::Dismiss("peer-alice".to_owned()))
+        );
+    }
+
+    #[test]
+    fn setup_mismatch_shows_warning_and_switch_button() {
+        let profile = Profile {
+            mode: LaunchMode::Offline,
+            offline: crate::offline::OfflineProfile {
+                username: "PlayerOne".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut invite = sample_invite();
+        invite.setup = Some(crate::friends::protocol::InviteSetupInfo {
+            mc_version: "1.20.1".to_owned(),
+            loader: "Forge".to_owned(),
+            loader_version: Some("47.3.0".to_owned()),
+            pack_name: Some("Better MC".to_owned()),
+            mod_count: 140,
+            setup_json: None,
+        });
+        let available = vec![("1.20.1".to_owned(), "Forge".to_owned())];
+        let action = Rc::new(RefCell::new(None));
+        let captured = action.clone();
+        let mut fonts_ready = false;
+        let mut harness = Harness::new_ui(move |ui| {
+            if !fonts_ready {
+                theme::install_fonts(ui.ctx());
+                fonts_ready = true;
+                ui.ctx().request_repaint();
+                return;
+            }
+            if let Some(a) = show(
+                ui,
+                InvitesView {
+                    invites: std::slice::from_ref(&invite),
+                    profile: &profile,
+                    search: "",
+                    active_mc_version: "1.21.1",
+                    active_loader: "Fabric",
+                    available_setups: &available,
+                    can_launch: true,
+                    busy: false,
+                    is_joining: false,
+                    joining_peer: None,
+                    joining_world: None,
+                    guest_status: None,
+                },
+            ) {
+                *captured.borrow_mut() = Some(a);
+            }
+        });
+        harness.run_steps(2);
+        assert!(harness.query_by_label_contains("Setup mismatch").is_some());
+        harness.get_by_label("Switch setup").click();
+        harness.run_steps(2);
+        assert_eq!(
+            *action.borrow(),
+            Some(InviteAction::SwitchSetup("peer-alice".to_owned()))
         );
     }
 }

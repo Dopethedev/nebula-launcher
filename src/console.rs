@@ -32,11 +32,17 @@ pub struct LogLine {
 #[derive(Clone, Default)]
 pub struct LogBuffer {
     lines: Arc<Mutex<VecDeque<LogLine>>>,
+    lan_port: Arc<Mutex<Option<u16>>>,
 }
 
 impl LogBuffer {
     pub fn push_raw(&self, raw: &str) {
         let masked = mask_sensitive(raw);
+        if let Some(port) = parse_lan_port(&masked) {
+            *self.lan_port.lock().unwrap_or_else(PoisonError::into_inner) = Some(port);
+        } else if masked.contains("Stopping singleplayer server") {
+            *self.lan_port.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         let level = detect_level(&masked);
         let mut guard = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.len() >= MAX_LINES {
@@ -46,6 +52,14 @@ impl LogBuffer {
             text: masked,
             level,
         });
+    }
+
+    pub fn detected_lan_port(&self) -> Option<u16> {
+        *self.lan_port.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn clear_lan_port(&self) {
+        *self.lan_port.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     pub fn push_launcher(&self, msg: &str) {
@@ -66,6 +80,7 @@ impl LogBuffer {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.clear_lan_port();
     }
 
     pub fn full_text(&self) -> String {
@@ -388,6 +403,13 @@ impl ConsoleState {
     }
 }
 
+pub fn parse_lan_port(line: &str) -> Option<u16> {
+    let idx = line.find("Local game hosted on port ")?;
+    let rest = &line[idx + "Local game hosted on port ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +430,15 @@ mod tests {
         }];
         let diagnoses = analyze_crash(&lines);
         assert!(diagnoses.iter().any(|d| d.title.contains("Out of Memory")));
+    }
+
+    #[test]
+    fn detects_lan_port_from_game_logs() {
+        let buf = LogBuffer::default();
+        assert_eq!(buf.detected_lan_port(), None);
+        buf.push_raw("[14:22:01] [Server thread/INFO]: Local game hosted on port 45123");
+        assert_eq!(buf.detected_lan_port(), Some(45123));
+        buf.push_raw("[14:25:00] [Server thread/INFO]: Stopping singleplayer server");
+        assert_eq!(buf.detected_lan_port(), None);
     }
 }

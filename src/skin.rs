@@ -70,6 +70,41 @@ fn load_nearest(ctx: &egui::Context, name: &str, image: &RgbaImage) -> TextureHa
     )
 }
 
+pub const MAX_SHARED_SKIN_BYTES: usize = 64 * 1024;
+
+pub fn validate_skin_png_bytes(bytes: &[u8]) -> Result<RgbaImage> {
+    ensure!(
+        bytes.len() <= MAX_SKIN_BYTES as usize,
+        "Skin PNG exceeds 2 MiB size limit."
+    );
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(128);
+    limits.max_image_height = Some(128);
+    reader.limits(limits);
+    let img = reader.decode()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    ensure!(
+        (w == 64 && h == 64) || (w == 64 && h == 32),
+        "Minecraft skins must be 64x64 or 64x32 PNGs (got {w}x{h})."
+    );
+    Ok(img)
+}
+
+pub fn read_validated_skin_png(path: &Path) -> Result<Vec<u8>> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("Could not open skin file {}.", path.display()))?;
+    ensure!(meta.is_file(), "Skin path is not a file.");
+    ensure!(
+        meta.len() <= MAX_SKIN_BYTES,
+        "Skin PNG exceeds 2 MiB size limit."
+    );
+    let bytes = std::fs::read(path)?;
+    let _ = validate_skin_png_bytes(&bytes)?;
+    Ok(bytes)
+}
+
 pub fn load_skin_file(path: &Path) -> Result<(RgbaImage, RgbaImage)> {
     let meta = std::fs::metadata(path)
         .with_context(|| format!("Could not open skin file {}.", path.display()))?;

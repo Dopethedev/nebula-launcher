@@ -699,14 +699,7 @@ impl Nebula {
 
     fn multiplayer_panel(&mut self, ui: &mut Ui) {
         // Quick path into a world: Share World / Join Invite within easy reach.
-        let pack = self.pack_profile().ok().flatten();
-        let detected_port = if self.profile.mode == LaunchMode::Offline {
-            pack.as_ref()
-                .or(Some(&self.profile.offline))
-                .and_then(|profile| profile.shared_port())
-        } else {
-            None
-        };
+        let detected_port = self.detected_lan_port().map(|(port, _)| port);
         let can_launch = self.can_launch();
         let busy = self.setup.is_busy() || self.mods.is_busy();
         if let Some(action) = self.worlds.show_quick(

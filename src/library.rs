@@ -142,12 +142,8 @@ impl Library {
                 key: pack.id.clone(),
                 kind: CardKind::Pack(pack.id.clone()),
                 title: pack.name.clone(),
-                version: offline::VANILLA_ID.to_owned(),
-                loader: if pack.loader.is_some() {
-                    format!("Fabric {}", pack.loader_name())
-                } else {
-                    "Vanilla".to_owned()
-                },
+                version: pack.mc_version.clone(),
+                loader: pack.loader_display(),
                 favorite: prefs.is_some_and(|pr| pr.favorite),
                 ram_mb: prefs
                     .and_then(|pr| pr.ram_mb)
