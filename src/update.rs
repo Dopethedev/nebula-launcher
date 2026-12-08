@@ -241,7 +241,7 @@ pub fn launch_verified_update(path: &std::path::Path) -> Result<()> {
         std::process::Command::new(path)
             .spawn()
             .context("Could not launch the update installer.")?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "macos")]
     {
@@ -249,7 +249,7 @@ pub fn launch_verified_update(path: &std::path::Path) -> Result<()> {
             .arg(path)
             .spawn()
             .context("Could not open the update package.")?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
