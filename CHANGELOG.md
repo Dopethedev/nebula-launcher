@@ -5,6 +5,16 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.13] - 2026-12-09
+
+### Security
+- **Signed Auto-Updates Enabled** (`src/update.rs`, `.github/workflows/release.yml`): activated the official Ed25519 update signing key (`NEBULA_UPDATE_SIGNING_KEY` / `NEBULA_UPDATE_PUBKEY`), embedded the official public key fallback (`DEFAULT_OFFICIAL_UPDATE_PUBKEY`) for `Dopethedev/nebula-launcher`, and switched CI release signing to zero-dependency OpenSSL with pre-publish signature verification for `SHA256SUMS.txt.sig`.
+- **RustSec Advisory Patch** (`Cargo.lock`): updated `serde_json` (`1.0.154` → `1.0.157`) to resolve `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`, and updated yanked `serde` (`1.0.229` → `1.0.230`).
+- **Supply-Chain & Reproducible JAR Gates** (`deny.toml`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `skin-agent/build.sh`, `companion/build.gradle`): added `cargo-deny` advisory/license/ban/source enforcement and byte-for-byte source rebuild verification for `nebula-skin-agent.jar` and `nebula-companion-0.1.0.jar`.
+
+### Changed
+- **Website & Auto-Deploy** (`website/index.html`, `.github/workflows/pages.yml`): updated download links and copy snippets to `v0.1.13` and added automated `gh-pages` deployment from `website/`.
+
 ## [0.1.12] - 2026-12-09
 
 ### Security
