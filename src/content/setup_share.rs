@@ -297,6 +297,20 @@ pub fn mods_in_sync_with_bytes(bytes: &[u8], game: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Return any custom non-Modrinth `.jar` filenames in `bytes` that are not yet
+/// present in `game/mods` and would need to be streamed unverified over P2P.
+pub fn missing_local_mods_in_bytes(bytes: &[u8], game: &Path) -> Result<Vec<String>> {
+    let manifest = load_manifest_bytes(bytes)?;
+    let before = Inventory::read(game)?;
+    let mut missing = BTreeSet::new();
+    for entry in &manifest.mods {
+        if entry.project_id.is_empty() && !before.jars.contains(&entry.filename) {
+            missing.insert(entry.filename.clone());
+        }
+    }
+    Ok(missing.into_iter().collect())
+}
+
 /// Synchronize all Modrinth mods and missing local `.jar` mods from an invite's
 /// `.nebula-setup` JSON payload into `destination`.
 pub async fn auto_sync_bytes<F, Fut>(

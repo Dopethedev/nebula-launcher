@@ -125,7 +125,7 @@ async fn download_from(
     Ok(())
 }
 
-fn open_archive(path: &Path) -> Result<zip::ZipArchive<File>> {
+pub(crate) fn open_archive(path: &Path) -> Result<zip::ZipArchive<File>> {
     let file = File::open(path)?;
     ensure!(
         file.metadata()?.len() <= FILE_LIMIT,

@@ -5,6 +5,18 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.12] - 2026-12-09
+
+### Security
+- **Self-Updater & Release Hardening** (`src/update.rs`, `src/main.rs`, `.github/workflows/release.yml`, `Cargo.toml`): enforced HTTPS GitHub-only update URLs/redirects, anti-downgrade version checks, streaming SHA-256 verification with size limits, optional Ed25519 signature verification (`SHA256SUMS.txt.sig` via `NEBULA_UPDATE_PUBKEY`), Sigstore build provenance attestations, scoped CI job permissions, release profile hardening (`lto`, `strip`, `panic = "abort"`), Linux RELRO/PIE linker flags, and safe `webbrowser_open` URL validation.
+- **P2P Custom Mod Trust Gate** (`src/content/setup_share.rs`, `src/main.rs`, `src/friends/protocol.rs`): kept Modrinth mods auto-syncing while prompting for explicit user confirmation before downloading unverified custom local `.jar` mods over Iroh, and validated mod JAR archives before persisting into `mods/`.
+- **Loopback `SkinServer` & Overlay IPC Hardening** (`src/skin_server.rs`, `src/overlay.rs`): enforced strict `Host` header validation and `Origin`/`Referer` rejection to stop DNS rebinding and browser CSRF, added an ephemeral per-server token on `/nebula-skin/` URLs, added connection caps/timeouts, and added symlink and action validation for `.nebula-overlay`.
+- **Iroh P2P Rate Limits & Bounds** (`src/friends/protocol.rs`, `src/friends/model.rs`, `src/worlds/mod.rs`): added connection/stream concurrency caps, per-peer rate limiting, chat/invite size and history limits, `0600` key/chat file permissions, self-join blocking, and faster slot release on rejected world probes.
+- **Archive, Cache & Skin Safeguards** (`src/content/pack.rs`, `src/content/cache.rs`, `src/skin.rs`, `src/setup/mod.rs`): added `.mrpack` zip-bomb compression-ratio checks, read-only hardlink cache blobs, `64×64` / `8 MiB` skin PNG decode limits, and companion mod symlink guards.
+
+### Changed
+- **Website Download Links** (`website/index.html`): updated download links and copy snippets to `v0.1.12`.
+
 ## [0.1.11] - 2026-12-09
 
 ### Added

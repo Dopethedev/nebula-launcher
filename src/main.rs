@@ -238,6 +238,15 @@ enum PendingInviteSync {
     },
 }
 
+struct PendingUnverifiedModPrompt {
+    peer: String,
+    from_name: String,
+    world: String,
+    custom_jars: Vec<String>,
+    setup_json: String,
+    destination: content::setup_share::Destination,
+}
+
 fn parse_invite_loader(label: &str) -> setup::loaders::LoaderKind {
     match label.trim().to_ascii_lowercase().as_str() {
         "fabric" => setup::loaders::LoaderKind::Fabric,
@@ -286,6 +295,7 @@ struct Nebula {
     joining_invite_peer: Option<String>,
     pending_invite_pack_peer: Option<String>,
     pending_invite_sync: Option<PendingInviteSync>,
+    pending_unverified_mod_prompt: Option<PendingUnverifiedModPrompt>,
     last_shared_mods_dir: Option<std::path::PathBuf>,
     last_shared_invited_peers: HashSet<String>,
     last_overlay_state: Option<overlay::OverlayState>,
@@ -425,6 +435,7 @@ impl Nebula {
             joining_invite_peer: None,
             pending_invite_pack_peer: None,
             pending_invite_sync: None,
+            pending_unverified_mod_prompt: None,
             last_shared_mods_dir: None,
             last_shared_invited_peers: HashSet::new(),
             last_overlay_state: None,
@@ -1853,6 +1864,63 @@ impl Nebula {
         }
     }
 
+    fn show_unverified_mod_prompt(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.pending_unverified_mod_prompt.take() else {
+            return;
+        };
+        let mut decision: Option<bool> = None;
+        egui::Window::new("Trust Custom Mods from Friend?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} invited you to \"{}\" with custom mod JARs not verified by Modrinth:",
+                        prompt.from_name, prompt.world
+                    ))
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        for jar in &prompt.custom_jars {
+                            ui.label(RichText::new(format!("• {jar}")).monospace());
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(
+                        "Custom JARs run arbitrary code on your computer when Minecraft starts. Only download them from friends you trust.",
+                    )
+                    .color(MUTED)
+                    .size(12.5),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("Trust & Download")).clicked() {
+                        decision = Some(true);
+                    }
+                    if ui.add(Button::new("Cancel")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        match decision {
+            Some(true) => {
+                self.start_auto_sync_mods(&prompt.peer, prompt.setup_json, prompt.destination);
+            }
+            Some(false) => {
+                self.set_message("Cancelled downloading unverified custom mods.", false);
+            }
+            None => {
+                self.pending_unverified_mod_prompt = Some(prompt);
+            }
+        }
+    }
+
     fn start_update_check(&mut self, ctx: &Context) {
         let (sender, receiver) = oneshot::channel();
         self.update_check = Some(receiver);
@@ -1943,7 +2011,9 @@ impl Nebula {
                                 self.download_update(info.clone());
                             }
                         }
-                        if ui.add(Button::new("View release")).clicked() {
+                        if ui.add(Button::new("View release")).clicked()
+                            && update::is_allowed_external_url(&info.html_url)
+                        {
                             let _ = webbrowser_open(&info.html_url);
                         }
                         if ui.add(Button::new("Dismiss")).clicked() {
@@ -1960,13 +2030,7 @@ impl Nebula {
         if self.update_download.is_some() {
             return;
         }
-        let client = match reqwest::Client::builder()
-            .https_only(true)
-            .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(180))
-            .build()
-        {
+        let client = match update::update_client() {
             Ok(c) => c,
             Err(e) => {
                 self.set_message(format!("Download failed: {e}"), true);
@@ -2692,7 +2756,7 @@ impl Nebula {
                 }
             }
 
-            // 3) Auto-download any missing Modrinth mods or custom P2P JARs from host.
+            // 3) Auto-download any missing Modrinth mods (or prompt before custom P2P JARs).
             if let Some(json) = info.setup_json.as_deref()
                 && let Some(destination) = self.sharing_destination()
                 && !content::setup_share::mods_in_sync_with_bytes(
@@ -2701,12 +2765,49 @@ impl Nebula {
                 )
                 .unwrap_or(false)
             {
-                self.start_auto_sync_mods(peer, json.to_owned(), destination);
+                self.begin_invite_mod_sync(
+                    peer,
+                    &invite.from_name,
+                    &invite.world,
+                    json.to_owned(),
+                    destination,
+                );
                 return;
             }
         }
 
         self.connect_live_invite(peer);
+    }
+
+    fn begin_invite_mod_sync(
+        &mut self,
+        peer: &str,
+        from_name: &str,
+        world: &str,
+        setup_json: String,
+        destination: content::setup_share::Destination,
+    ) {
+        match content::setup_share::missing_local_mods_in_bytes(
+            setup_json.as_bytes(),
+            &destination.game,
+        ) {
+            Ok(custom_jars) if !custom_jars.is_empty() => {
+                self.pending_unverified_mod_prompt = Some(PendingUnverifiedModPrompt {
+                    peer: peer.to_owned(),
+                    from_name: from_name.to_owned(),
+                    world: world.to_owned(),
+                    custom_jars,
+                    setup_json,
+                    destination,
+                });
+            }
+            Ok(_) => {
+                self.start_auto_sync_mods(peer, setup_json, destination);
+            }
+            Err(err) => {
+                self.set_message(format!("Invalid host mod list: {err:#}"), true);
+            }
+        }
     }
 
     fn start_auto_sync_mods(
@@ -3176,6 +3277,7 @@ impl eframe::App for Nebula {
             }
         }
         self.show_error_dialog(ui.ctx());
+        self.show_unverified_mod_prompt(ui.ctx());
 
         // Start the optional release check without waiting for the network.
         if !self.update_checked {
@@ -3344,7 +3446,8 @@ impl eframe::App for Nebula {
                                         let busy = self.setup.is_busy()
                                             || self.mods.is_busy()
                                             || self.worlds.is_busy()
-                                            || self.pending_invite_sync.is_some();
+                                            || self.pending_invite_sync.is_some()
+                                            || self.pending_unverified_mod_prompt.is_some();
                                         let is_joining = self.worlds.is_joining();
                                         let guest_status = self.worlds.guest_status();
                                         let (active_target, _, _) = self.active_modrinth_target();
@@ -3491,7 +3594,19 @@ impl eframe::App for Nebula {
                         if let Some(json) = setup_json
                             && let Some(destination) = self.sharing_destination()
                         {
-                            self.start_auto_sync_mods(&peer, json, destination);
+                            let (from_name, world) = self
+                                .live_invites
+                                .iter()
+                                .find(|i| i.peer == peer)
+                                .map(|i| (i.from_name.clone(), i.world.clone()))
+                                .unwrap_or_else(|| ("Friend".to_owned(), "World".to_owned()));
+                            self.begin_invite_mod_sync(
+                                &peer,
+                                &from_name,
+                                &world,
+                                json,
+                                destination,
+                            );
                         } else {
                             self.set_message(format!("{msg} Joining world…"), false);
                             self.connect_live_invite(&peer);
@@ -3686,6 +3801,21 @@ struct Toast {
 
 /// Best-effort open a URL in the default browser. Cross-platform; no extra crate.
 fn webbrowser_open(url: &str) -> std::io::Result<()> {
+    let valid = reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
+        && !url.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '&' | '|' | '>' | '<' | '^' | '%' | '"' | '\'' | '`' | ';'
+                )
+        });
+    if !valid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to open non-HTTPS or unsafe URL",
+        ));
+    }
     let (cmd, args): (&str, Vec<String>) = if cfg!(target_os = "windows") {
         (
             "cmd",

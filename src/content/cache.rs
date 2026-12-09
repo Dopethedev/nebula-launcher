@@ -59,6 +59,7 @@ pub(super) async fn download_cached(
             anyhow::bail!("{} already exists.", destination.display());
         }
     } else if blob.exists() {
+        clear_readonly(&blob);
         let _ = fs::remove_file(&blob);
     }
 
@@ -121,9 +122,43 @@ pub fn cache_stats(cache_root: &Path) -> CacheStats {
 
 pub fn clear_cache(cache_root: &Path) -> Result<()> {
     if cache_root.exists() {
+        clear_readonly_recursive(cache_root);
         fs::remove_dir_all(cache_root).context("Could not clear shared mod cache.")?;
     }
     Ok(())
+}
+
+fn set_blob_readonly(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn clear_readonly_recursive(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            clear_readonly_recursive(&path);
+        } else {
+            clear_readonly(&path);
+        }
+    }
 }
 
 fn blob_path(cache_root: &Path, sha512_lower: &str) -> PathBuf {
@@ -185,19 +220,27 @@ fn link_fresh_to_destination(staged: &Path, destination: &Path) -> io::Result<()
 
 fn populate_blob(staged: &Path, blob: &Path) -> Result<()> {
     if blob.is_file() {
+        set_blob_readonly(blob);
         return Ok(());
     }
     let parent = blob.parent().context("Invalid cache blob path.")?;
     fs::create_dir_all(parent)?;
     if fs::hard_link(staged, blob).is_ok() {
+        set_blob_readonly(blob);
         return Ok(());
     }
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     let mut src = File::open(staged)?;
     io::copy(&mut src, &mut tmp)?;
     match tmp.persist_noclobber(blob) {
-        Ok(_) => Ok(()),
-        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Ok(_) => {
+            set_blob_readonly(blob);
+            Ok(())
+        }
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+            set_blob_readonly(blob);
+            Ok(())
+        }
         Err(err) => Err(err.error.into()),
     }
 }

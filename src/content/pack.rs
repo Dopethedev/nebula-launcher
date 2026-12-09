@@ -716,6 +716,12 @@ fn apply_overrides(archive: &Path, game: &Path) -> Result<()> {
             let parent = destination.parent().context("Invalid override folder.")?;
             fs::create_dir_all(parent)?;
             let size = entry.size();
+            let compressed = entry.compressed_size();
+            ensure!(
+                !(size > 1024 * 1024 && (compressed == 0 || size / compressed > 200)),
+                "Modpack override {} has a suspicious compression ratio.",
+                relative
+            );
             total = total.saturating_add(size);
             ensure!(
                 size <= FILE_LIMIT && total <= PACK_LIMIT,

@@ -77,6 +77,8 @@ pub struct FriendsData {
     pub outgoing: Vec<FriendRequest>,
 }
 
+const MAX_INCOMING_REQUESTS: usize = 64;
+
 impl FriendsData {
     fn path(directory: &std::path::Path) -> PathBuf {
         directory.join("friends.json")
@@ -99,6 +101,11 @@ impl FriendsData {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let temporary = directory.join(format!(".friends.{}.{seq}.tmp", std::process::id()));
         fs::write(&temporary, json)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
+        }
         fs::rename(&temporary, Self::path(directory))?;
         Ok(())
     }
@@ -212,7 +219,9 @@ impl FriendsData {
         if id == own_id || self.is_friend(&id) {
             return false;
         }
-        if self.incoming.iter().any(|request| request.id == id) {
+        if self.incoming.iter().any(|request| request.id == id)
+            || self.incoming.len() >= MAX_INCOMING_REQUESTS
+        {
             return false;
         }
         self.incoming.push(FriendRequest {

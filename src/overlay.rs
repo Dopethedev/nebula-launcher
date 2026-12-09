@@ -20,6 +20,7 @@ const STATE_FILE: &str = "state.json";
 const INBOX_DIR: &str = "inbox";
 const MAX_ACTION_BYTES: u64 = 16 * 1024;
 const MAX_ACTIONS_PER_TICK: usize = 32;
+const MAX_CHAT_ACTION_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct OverlayFriend {
@@ -80,30 +81,74 @@ pub fn overlay_dir(game_dir: &Path) -> PathBuf {
 
 pub fn write_state(game_dir: &Path, state: &OverlayState) -> anyhow::Result<()> {
     let dir = overlay_dir(game_dir);
-    fs::create_dir_all(dir.join(INBOX_DIR))?;
+    ensure_real_dir(&dir)?;
+    let inbox = dir.join(INBOX_DIR);
+    ensure_real_dir(&inbox)?;
+    let state_path = dir.join(STATE_FILE);
+    if let Ok(meta) = fs::symlink_metadata(&state_path)
+        && meta.file_type().is_symlink()
+    {
+        fs::remove_file(&state_path)?;
+    }
     let bytes = serde_json::to_vec(state)?;
-    write_atomic(&dir.join(STATE_FILE), &bytes)?;
+    write_atomic(&state_path, &bytes)?;
+    Ok(())
+}
+
+fn ensure_real_dir(path: &Path) -> anyhow::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        anyhow::ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "Refusing symlinked overlay directory: {}",
+            path.display()
+        );
+    } else {
+        fs::create_dir_all(path)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
     Ok(())
 }
 
 pub fn clear_state(game_dir: &Path) {
     let dir = overlay_dir(game_dir);
     let _ = fs::remove_file(dir.join(STATE_FILE));
-    if let Ok(entries) = fs::read_dir(dir.join(INBOX_DIR)) {
+    let inbox = dir.join(INBOX_DIR);
+    if fs::symlink_metadata(&inbox).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && let Ok(entries) = fs::read_dir(&inbox)
+    {
         for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
+            if entry
+                .file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+            {
+                let _ = fs::remove_file(entry.path());
+            }
         }
     }
 }
 
 pub fn poll_actions(game_dir: &Path) -> Vec<OverlayAction> {
-    let inbox = overlay_dir(game_dir).join(INBOX_DIR);
+    let dir = overlay_dir(game_dir);
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Vec::new();
+    }
+    let inbox = dir.join(INBOX_DIR);
+    if !fs::symlink_metadata(&inbox).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(&inbox) else {
         return Vec::new();
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
+        .filter(|e| {
+            e.file_type()
+                .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+        })
         .map(|e| e.path())
         .filter(|p| {
             p.extension().is_some_and(|ext| ext == "json")
@@ -117,7 +162,9 @@ pub fn poll_actions(game_dir: &Path) -> Vec<OverlayAction> {
 
     let mut actions = Vec::new();
     for path in files.into_iter().take(MAX_ACTIONS_PER_TICK) {
-        if let Ok(file) = fs::File::open(&path) {
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+            && let Ok(file) = fs::File::open(&path)
+        {
             let mut bytes = Vec::new();
             if file
                 .take(MAX_ACTION_BYTES + 1)
@@ -125,6 +172,7 @@ pub fn poll_actions(game_dir: &Path) -> Vec<OverlayAction> {
                 .is_ok()
                 && bytes.len() as u64 <= MAX_ACTION_BYTES
                 && let Ok(action) = serde_json::from_slice::<OverlayAction>(&bytes)
+                && is_valid_action(&action)
             {
                 actions.push(action);
             }
@@ -132,6 +180,27 @@ pub fn poll_actions(game_dir: &Path) -> Vec<OverlayAction> {
         let _ = fs::remove_file(&path);
     }
     actions
+}
+
+fn is_valid_peer_id(peer_id: &str) -> bool {
+    !peer_id.is_empty()
+        && peer_id.len() <= 128
+        && peer_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_action(action: &OverlayAction) -> bool {
+    match action {
+        OverlayAction::InviteFriend { peer_id }
+        | OverlayAction::DismissInvite { peer_id }
+        | OverlayAction::MarkChatRead { peer_id } => is_valid_peer_id(peer_id),
+        OverlayAction::SendChat { peer_id, text } => {
+            is_valid_peer_id(peer_id)
+                && !text.trim().is_empty()
+                && text.len() <= MAX_CHAT_ACTION_BYTES
+        }
+    }
 }
 
 #[cfg(test)]

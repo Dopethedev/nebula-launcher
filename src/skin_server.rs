@@ -20,6 +20,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Runtime,
+    sync::Semaphore,
     task::JoinHandle,
 };
 
@@ -28,6 +29,8 @@ use crate::skin;
 pub const SKIN_AGENT_NAME: &str = "nebula-skin-agent.jar";
 const SKIN_AGENT_BYTES: &[u8] = include_bytes!("../skin-agent/dist/nebula-skin-agent.jar");
 const MAX_HTTP_REQ: usize = 16 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 struct StoredSkin {
@@ -59,6 +62,11 @@ pub fn ensure_skin_agent(root: &Path) -> Result<std::path::PathBuf> {
     let dir = root.join("runtime");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(SKIN_AGENT_NAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        std::fs::remove_file(&path)?;
+    }
     let needs_write = std::fs::read(&path)
         .map(|existing| existing != SKIN_AGENT_BYTES)
         .unwrap_or(true);
@@ -80,8 +88,13 @@ impl SkinServer {
         let std_listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         std_listener.set_nonblocking(true)?;
         let port = std_listener.local_addr()?.port();
+        let mut token_bytes = [0u8; 16];
+        getrandom::fill(&mut token_bytes)
+            .map_err(|err| anyhow::anyhow!("Could not generate skin server token: {err}"))?;
+        let skin_token: Arc<str> = hex::encode(token_bytes).into();
         let state = Arc::new(RwLock::new(SkinRegistry::default()));
         let state_clone = state.clone();
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
         let client = Client::builder()
             .https_only(true)
             .connect_timeout(Duration::from_secs(2))
@@ -93,10 +106,16 @@ impl SkinServer {
                 return;
             };
             while let Ok((stream, _)) = listener.accept().await {
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
                 let state = state_clone.clone();
                 let client = client.clone();
+                let skin_token = skin_token.clone();
                 tokio::spawn(async move {
-                    let _ = handle_connection(stream, port, state, client).await;
+                    let _permit = permit;
+                    let _ = handle_connection(stream, port, &skin_token, state, client).await;
                 });
             }
         });
@@ -175,20 +194,27 @@ impl SkinServer {
 async fn handle_connection(
     mut stream: TcpStream,
     port: u16,
+    skin_token: &str,
     state: Arc<RwLock<SkinRegistry>>,
     client: Client,
 ) -> Result<()> {
     let mut buf = vec![0u8; MAX_HTTP_REQ];
     let mut read = 0usize;
+    let mut header_end = None;
     loop {
-        let n = stream.read(&mut buf[read..]).await?;
+        let Ok(n) = tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut buf[read..])).await
+        else {
+            return Ok(());
+        };
+        let n = n?;
         if n == 0 {
             break;
         }
         read += n;
         if let Some(pos) = buf[..read].windows(4).position(|w| w == b"\r\n\r\n") {
-            let header_end = pos + 4;
-            let header_text = String::from_utf8_lossy(&buf[..header_end]);
+            let end = pos + 4;
+            header_end = Some(end);
+            let header_text = String::from_utf8_lossy(&buf[..end]);
             let content_len = header_text
                 .lines()
                 .find_map(|line| {
@@ -200,8 +226,13 @@ async fn handle_connection(
                 })
                 .unwrap_or(0)
                 .min(MAX_HTTP_REQ);
-            while read < header_end + content_len && read < MAX_HTTP_REQ {
-                let more = stream.read(&mut buf[read..]).await?;
+            while read < end + content_len && read < MAX_HTTP_REQ {
+                let Ok(more) =
+                    tokio::time::timeout(HTTP_READ_TIMEOUT, stream.read(&mut buf[read..])).await
+                else {
+                    return Ok(());
+                };
+                let more = more?;
                 if more == 0 {
                     break;
                 }
@@ -221,10 +252,15 @@ async fn handle_connection(
         }
     }
 
-    let req = String::from_utf8_lossy(&buf[..read]);
-    let Some(first_line) = req.lines().next() else {
+    let req = String::from_utf8_lossy(&buf[..header_end.unwrap_or(read)]);
+    let mut lines = req.lines();
+    let Some(first_line) = lines.next() else {
         return Ok(());
     };
+    if !validate_local_headers(lines, port) {
+        write_response(&mut stream, "403 Forbidden", "text/plain", b"Forbidden").await?;
+        return Ok(());
+    }
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
@@ -260,7 +296,8 @@ async fn handle_connection(
             };
             match allowed {
                 Some((uuid, name, maybe_skin)) => {
-                    let body = build_profile_json(port, &uuid, &name, maybe_skin.as_ref());
+                    let body =
+                        build_profile_json(port, skin_token, &uuid, &name, maybe_skin.as_ref());
                     write_response(&mut stream, "200 OK", "application/json", body.as_bytes())
                         .await?;
                 }
@@ -283,7 +320,7 @@ async fn handle_connection(
                 reg.by_uuid.get(&raw_uuid).cloned()
             };
             if let Some(skin) = stored {
-                let body = build_profile_json(port, &raw_uuid, &skin.name, Some(&skin));
+                let body = build_profile_json(port, skin_token, &raw_uuid, &skin.name, Some(&skin));
                 write_response(&mut stream, "200 OK", "application/json", body.as_bytes()).await?;
             } else if let Ok(resp) = client
                 .get(format!(
@@ -301,10 +338,22 @@ async fn handle_connection(
             }
         }
         ("GET", p) if p.starts_with("/nebula-skin/") && p.ends_with(".png") => {
-            let uuid = p
+            let rest = p
                 .trim_start_matches("/nebula-skin/")
-                .trim_end_matches(".png")
-                .to_ascii_lowercase();
+                .trim_end_matches(".png");
+            let Some((tok, raw_uuid)) = rest.split_once('/') else {
+                write_response(&mut stream, "403 Forbidden", "text/plain", b"Forbidden").await?;
+                return Ok(());
+            };
+            if !constant_time_eq(tok.as_bytes(), skin_token.as_bytes()) {
+                write_response(&mut stream, "403 Forbidden", "text/plain", b"Forbidden").await?;
+                return Ok(());
+            }
+            let uuid = raw_uuid.to_ascii_lowercase();
+            if !is_hex_uuid(&uuid) {
+                write_response(&mut stream, "404 Not Found", "text/plain", b"").await?;
+                return Ok(());
+            }
             let png = {
                 let reg = state.read().unwrap_or_else(PoisonError::into_inner);
                 reg.by_uuid.get(&uuid).map(|s| s.png_bytes.clone())
@@ -321,14 +370,65 @@ async fn handle_connection(
     Ok(())
 }
 
-fn build_profile_json(port: u16, uuid: &str, name: &str, skin: Option<&StoredSkin>) -> String {
+fn validate_local_headers<'a>(lines: impl Iterator<Item = &'a str>, port: u16) -> bool {
+    let expected_ip = format!("127.0.0.1:{port}");
+    let expected_lh = format!("localhost:{port}");
+    let expected_v6 = format!("[::1]:{port}");
+    let mut host_valid = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some((name, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = name.trim();
+        let val = value.trim();
+        if key.eq_ignore_ascii_case("host") {
+            if host_valid {
+                return false;
+            }
+            host_valid =
+                val == expected_ip || val.eq_ignore_ascii_case(&expected_lh) || val == expected_v6;
+            if !host_valid {
+                return false;
+            }
+        } else if (key.eq_ignore_ascii_case("origin") || key.eq_ignore_ascii_case("referer"))
+            && !val.is_empty()
+        {
+            // Block browser-initiated CSRF requests against the loopback daemon.
+            return false;
+        }
+    }
+    host_valid
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn build_profile_json(
+    port: u16,
+    skin_token: &str,
+    uuid: &str,
+    name: &str,
+    skin: Option<&StoredSkin>,
+) -> String {
     let mut properties = Vec::new();
     if let Some(s) = skin {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let url = format!("http://127.0.0.1:{port}/nebula-skin/{uuid}.png");
+        let url = format!("http://127.0.0.1:{port}/nebula-skin/{skin_token}/{uuid}.png");
         let skin_obj = if s.slim {
             json!({
                 "url": url,
@@ -459,6 +559,28 @@ mod tests {
 
             let fetched_png = client.get(url).send().await?.bytes().await?;
             assert_eq!(fetched_png.as_ref(), png.as_slice());
+
+            // Wrong skin token must be rejected with 403.
+            let bad_token = client
+                .get(format!("{base}/nebula-skin/badtoken/{uuid}.png"))
+                .send()
+                .await?;
+            assert_eq!(bad_token.status().as_u16(), 403);
+
+            // Browser CSRF (Origin header) and DNS rebinding (Host header) must be rejected with 403.
+            let csrf = client
+                .get(format!("{base}/publickeys"))
+                .header("Origin", "https://evil.example")
+                .send()
+                .await?;
+            assert_eq!(csrf.status().as_u16(), 403);
+
+            let rebind = client
+                .get(format!("{base}/publickeys"))
+                .header("Host", "rebind.evil.example")
+                .send()
+                .await?;
+            assert_eq!(rebind.status().as_u16(), 403);
 
             let joined = client
                 .get(format!(

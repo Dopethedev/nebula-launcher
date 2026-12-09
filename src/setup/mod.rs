@@ -239,6 +239,11 @@ pub fn sync_companion(game: &Path) -> Result<()> {
         return Ok(());
     }
     let dest = mods.join(COMPANION_NAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        std::fs::remove_file(&dest)?;
+    }
     if std::fs::read(&dest).ok().as_deref() != Some(COMPANION) {
         install_companion(game)?;
     }

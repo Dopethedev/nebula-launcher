@@ -4,14 +4,14 @@
 //! invites travel directly between launchers (relay fallback via Iroh).
 
 use std::{
-    collections::HashSet,
-    io::Write as _,
+    collections::{HashMap, HashSet, VecDeque},
+    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -27,6 +27,11 @@ use super::model::{FriendsData, Presence};
 
 pub const FRIEND_ALPN: &[u8] = b"nebula-friends/1";
 const MAX_MESSAGE: usize = 72 * 1024;
+const MAX_CONCURRENT_FRIEND_CONNS: usize = 64;
+const MAX_STREAMS_PER_CONN: usize = 8;
+const MAX_CHAT_TEXT_BYTES: usize = 4096;
+const MAX_CHAT_HISTORY: usize = 1000;
+const MAX_TRACKED_RATE_PEERS: usize = 512;
 const TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -189,6 +194,11 @@ impl ChatStore {
             let safe = safe_peer_file(peer);
             let tmp = chats_dir.join(format!(".{safe}.{}.{seq}.tmp", std::process::id()));
             if std::fs::write(&tmp, json).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
                 let _ = std::fs::rename(&tmp, chats_dir.join(format!("{safe}.json")));
             }
         }
@@ -260,6 +270,7 @@ impl FriendsService {
             in_game: Arc::new(RwLock::new(false)),
             active_mods_dir: active_mods_dir.clone(),
             invited_peers: invited_peers.clone(),
+            rate_limiter: PeerRateLimiter::default(),
             persist_lock: persist_lock.clone(),
             shutdown: shutdown_rx.clone(),
             events: events.clone(),
@@ -619,6 +630,36 @@ impl Drop for FriendsService {
     }
 }
 
+#[derive(Clone, Default)]
+struct PeerRateLimiter {
+    hits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+}
+
+impl PeerRateLimiter {
+    fn allow(&self, peer_id: &str, max_hits: usize, window: Duration) -> bool {
+        let now = Instant::now();
+        let mut guard = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_TRACKED_RATE_PEERS && !guard.contains_key(peer_id) {
+            guard.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
+            if guard.len() >= MAX_TRACKED_RATE_PEERS {
+                return false;
+            }
+        }
+        let queue = guard.entry(peer_id.to_owned()).or_default();
+        while queue
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
+            queue.pop_front();
+        }
+        if queue.len() >= max_hits {
+            return false;
+        }
+        queue.push_back(now);
+        true
+    }
+}
+
 #[derive(Clone)]
 struct ServiceState {
     endpoint: Endpoint,
@@ -629,12 +670,14 @@ struct ServiceState {
     in_game: Arc<RwLock<bool>>,
     active_mods_dir: Arc<RwLock<Option<PathBuf>>>,
     invited_peers: Arc<RwLock<HashSet<String>>>,
+    rate_limiter: PeerRateLimiter,
     persist_lock: Arc<Mutex<()>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     events: mpsc::UnboundedSender<FriendEvent>,
 }
 
 async fn serve(mut state: ServiceState) {
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FRIEND_CONNS));
     loop {
         tokio::select! {
             _ = state.shutdown.changed() => {
@@ -644,8 +687,13 @@ async fn serve(mut state: ServiceState) {
             }
             incoming = state.endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
+                let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
                 let state = state.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Ok(Ok(connection)) = tokio::time::timeout(TIMEOUT, incoming).await {
                         let _ = handle_connection(connection, state).await;
                     }
@@ -657,6 +705,7 @@ async fn serve(mut state: ServiceState) {
 
 async fn handle_connection(connection: Connection, mut state: ServiceState) -> Result<()> {
     let peer_id = connection.remote_id().to_string();
+    let stream_limit = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_CONN));
     // hold connection open, serve streams until closed or shutdown
     loop {
         tokio::select! {
@@ -668,9 +717,13 @@ async fn handle_connection(connection: Connection, mut state: ServiceState) -> R
             }
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break };
+                let Ok(permit) = stream_limit.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let state = state.clone();
                 let peer_id = peer_id.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_stream(send, recv, state, peer_id).await;
                 });
             }
@@ -692,6 +745,26 @@ async fn handle_stream(
         Ok(Err(error)) => return Err(error),
         Err(_) => anyhow::bail!("timed out waiting for message"),
     };
+    let is_known_friend = state
+        .data
+        .read()
+        .expect("friends poisoned")
+        .is_friend(&peer_id);
+    if is_known_friend {
+        ensure!(
+            state
+                .rate_limiter
+                .allow(&peer_id, 60, Duration::from_secs(10)),
+            "Friend rate limit exceeded"
+        );
+    } else {
+        ensure!(
+            state
+                .rate_limiter
+                .allow(&peer_id, 6, Duration::from_secs(60)),
+            "Peer rate limit exceeded"
+        );
+    }
     let response: Option<FriendMsg> = match message {
         FriendMsg::Request { name, mc_username } => {
             let added = {
@@ -797,6 +870,8 @@ async fn handle_stream(
                 .read()
                 .expect("friends poisoned")
                 .is_friend(&peer_id)
+                || text.trim().is_empty()
+                || text.len() > MAX_CHAT_TEXT_BYTES
             {
                 None
             } else {
@@ -814,6 +889,10 @@ async fn handle_stream(
                 let peer_messages = {
                     let entry = chats.messages.entry(peer_id.clone()).or_default();
                     entry.push(message.clone());
+                    if entry.len() > MAX_CHAT_HISTORY {
+                        let excess = entry.len() - MAX_CHAT_HISTORY;
+                        entry.drain(..excess);
+                    }
                     entry.clone()
                 };
                 *chats.unread.entry(peer_id.clone()).or_default() += 1;
@@ -827,7 +906,12 @@ async fn handle_stream(
             }
         }
         FriendMsg::WorldInvite { code, name, world } => {
-            let is_friend = {
+            let valid_invite = crate::worlds::Invite::parse(&code).is_ok()
+                && !name.trim().is_empty()
+                && name.len() <= 128
+                && !world.trim().is_empty()
+                && world.len() <= 128;
+            let is_friend = if valid_invite {
                 let mut data = state.data.write().expect("friends poisoned");
                 if let Some(friend) = data.friends.iter_mut().find(|f| f.id == peer_id) {
                     friend.presence = Presence::InGame;
@@ -835,6 +919,8 @@ async fn handle_stream(
                 } else {
                     false
                 }
+            } else {
+                false
             };
             if is_friend {
                 let _ = state.events.send(FriendEvent::WorldInvite {
@@ -866,6 +952,7 @@ async fn handle_stream(
                 .read()
                 .expect("friends poisoned")
                 .is_friend(&peer_id)
+                && is_valid_invite_meta(&setup)
             {
                 let _ = state.events.send(FriendEvent::WorldInviteMeta {
                     peer: peer_id,
@@ -1005,12 +1092,23 @@ async fn stream_local_mod(
     };
     let path = mods_dir.join(filename);
     let loaded = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
-        let meta = std::fs::symlink_metadata(&path).context("Mod file not found.")?;
+        let link_meta = std::fs::symlink_metadata(&path).context("Mod file not found.")?;
+        ensure!(
+            !link_meta.file_type().is_symlink() && link_meta.is_file(),
+            "Mod path is not a regular file."
+        );
+        let file = std::fs::File::open(&path).context("Mod file not found.")?;
+        let meta = file.metadata()?;
         ensure!(
             meta.is_file() && meta.len() <= MAX_SHARED_MOD_JAR,
             "Mod JAR exceeds 64 MiB limit."
         );
-        let bytes = std::fs::read(&path)?;
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        file.take(MAX_SHARED_MOD_JAR + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_SHARED_MOD_JAR,
+            "Mod JAR exceeds 64 MiB limit."
+        );
         let sha512 = hex::encode(Sha512::digest(&bytes));
         Ok((bytes, sha512))
     })
@@ -1130,6 +1228,23 @@ pub async fn download_mod_from_endpoint(
         "Downloaded mod {filename} failed SHA-512 verification."
     );
     temp.as_file_mut().flush()?;
+    // Verify the staged JAR is a valid Minecraft mod archive before persisting into `mods/`.
+    let valid_mod = crate::content::open_archive(temp.path())
+        .map(|mut archive| {
+            [
+                "fabric.mod.json",
+                "quilt.mod.json",
+                "META-INF/mods.toml",
+                "META-INF/neoforge.mods.toml",
+            ]
+            .iter()
+            .any(|marker| archive.by_name(marker).is_ok())
+        })
+        .unwrap_or(false);
+    ensure!(
+        valid_mod,
+        "Received invalid mod JAR {filename} from friend."
+    );
     temp.persist_noclobber(destination)?;
     Ok(())
 }
@@ -1152,6 +1267,20 @@ async fn read_message(recv: &mut RecvStream) -> Result<FriendMsg> {
     let mut bytes = vec![0u8; len];
     recv.read_exact(&mut bytes).await?;
     Ok(postcard::from_bytes(&bytes)?)
+}
+
+fn is_valid_invite_meta(setup: &InviteSetupInfo) -> bool {
+    setup.mc_version.len() <= 64
+        && setup.loader.len() <= 32
+        && setup.loader_version.as_ref().is_none_or(|v| v.len() <= 64)
+        && setup.pack_name.as_ref().is_none_or(|n| n.len() <= 128)
+        && setup.pack_project_id.as_ref().is_none_or(|p| p.len() <= 32)
+        && setup.pack_version_id.as_ref().is_none_or(|v| v.len() <= 32)
+        && setup.mod_count <= 512
+        && setup
+            .setup_json
+            .as_ref()
+            .is_none_or(|j| j.len() <= 64 * 1024)
 }
 
 fn unix_now() -> u64 {
@@ -1543,8 +1672,16 @@ mod e2e_tests {
         let (alice, _alice_rx, _a) = local_service("Alice").await?;
         let (bob, _bob_rx, _b) = local_service("Bob").await?;
         let alice_mods = tempfile::tempdir()?;
-        let payload = vec![0x50u8, 0x4b, 0x03, 0x04, 1, 2, 3, 4];
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+            zip.write_all(br#"{"schemaVersion":1,"id":"custom","version":"1.0.0"}"#)?;
+            zip.finish()?;
+        }
+        let payload = cursor.into_inner();
         std::fs::write(alice_mods.path().join("custom-friend-mod.jar"), &payload)?;
+        std::fs::write(alice_mods.path().join("not-a-mod.jar"), b"not-a-zip")?;
         alice.set_active_mods_dir(Some(alice_mods.path().to_owned()));
 
         let mut alice_addr = alice.my_addr();
@@ -1576,6 +1713,20 @@ mod e2e_tests {
             data.add_friend(&bob.id_string(), "Bob", "BobMC", unix_now())?;
         }
         alice.set_invited_peers(&HashSet::from([bob.id_string()]));
+
+        // Non-mod files must be rejected before persisting to destination.
+        let bad_dest = bob_dest.path().join("not-a-mod.jar");
+        assert!(
+            download_mod_from_endpoint(
+                &bob.endpoint,
+                alice_addr.clone(),
+                "not-a-mod.jar",
+                &bad_dest
+            )
+            .await
+            .is_err()
+        );
+        assert!(!bad_dest.exists());
 
         let ok_dest = bob_dest.path().join("custom-friend-mod.jar");
         download_mod_from_endpoint(&bob.endpoint, alice_addr, "custom-friend-mod.jar", &ok_dest)

@@ -307,6 +307,10 @@ impl Guest {
     }
 
     async fn with_endpoint(endpoint: Endpoint, invite: Invite) -> Result<Self> {
+        ensure!(
+            invite.host.id != endpoint.id(),
+            "Cannot join your own world invite."
+        );
         let connection = timeout(CONNECT_TIMEOUT, endpoint.connect(invite.host, ALPN))
             .await
             .context("The host did not respond. Check that their world is still open.")?
@@ -453,8 +457,8 @@ async fn serve_guest(
     let username = match accept_stream(send, recv, address, &invites, &locked, false).await {
         Ok(Some(name)) => name,
         Ok(None) => {
-            // Keep the connection alive until the guest has received the rejection and left.
-            let _ = timeout(TIMEOUT, connection.closed()).await;
+            // Brief grace window for the guest to read REJECTED before freeing the slot.
+            let _ = timeout(Duration::from_millis(500), connection.closed()).await;
             return;
         }
         Err(_) => return,

@@ -6,7 +6,7 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"   # e.g. v0.1.0
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,6 +35,10 @@ jobs:
     name: Linux .deb + AppImage
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -42,6 +46,9 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Build release
+        env:
+          NEBULA_UPDATE_PUBKEY: ${{ vars.NEBULA_UPDATE_PUBKEY }}
+          RUSTFLAGS: "-C relocation-model=pic -C link-arg=-Wl,-z,relro -C link-arg=-Wl,-z,now"
         run: cargo build --release --locked
       - name: Version from Cargo.toml
         id: ver
@@ -76,6 +83,12 @@ jobs:
           V="${{ steps.ver.outputs.version }}"
           sha256sum "Nebula-${V}-x86_64.deb" "Nebula-${V}-x86_64.AppImage" > SHA256SUMS-linux.txt
           cat SHA256SUMS-linux.txt
+      - name: Attest Linux artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.deb
+            release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.AppImage
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -89,6 +102,10 @@ jobs:
     name: Windows NSIS installer
     needs: test
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,6 +115,8 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
       - name: Build release
+        env:
+          NEBULA_UPDATE_PUBKEY: ${{ vars.NEBULA_UPDATE_PUBKEY }}
         run: cargo build --release --locked
       - name: Version from Cargo.toml
         id: ver
@@ -123,6 +142,10 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
           "$hash  Nebula-Setup-$v-x64.exe" | Set-Content (Join-Path release-dist "SHA256SUMS-windows.txt")
           Get-Content (Join-Path release-dist "SHA256SUMS-windows.txt")
+      - name: Attest Windows installer
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-dist/Nebula-Setup-${{ steps.ver.outputs.version }}-x64.exe
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -135,6 +158,8 @@ jobs:
     name: Publish GitHub Release
     needs: [build-linux, build-windows]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -147,6 +172,21 @@ jobs:
           sed -i 's#  .*/#  #' SHA256SUMS.txt || true
           sort -u SHA256SUMS.txt -o SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        if: ${{ secrets.NEBULA_UPDATE_SIGNING_KEY != '' }}
+        env:
+          SIGNING_KEY: ${{ secrets.NEBULA_UPDATE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64, os, pathlib
+          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          raw = os.environ["SIGNING_KEY"].strip()
+          seed = bytes.fromhex(raw) if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw) else base64.b64decode(raw)
+          key = Ed25519PrivateKey.from_private_bytes(seed)
+          sig = key.sign(pathlib.Path("SHA256SUMS.txt").read_bytes())
+          pathlib.Path("SHA256SUMS.txt.sig").write_text(base64.b64encode(sig).decode() + "\n")
+          PY
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -159,3 +199,10 @@ jobs:
             artifacts/linux/Nebula-*.AppImage
             artifacts/windows/Nebula-Setup-*-x64.exe
             SHA256SUMS.txt
+      - name: Upload checksum signature if present
+        if: ${{ secrets.NEBULA_UPDATE_SIGNING_KEY != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          fail_on_unmatched_files: true
+          files: SHA256SUMS.txt.sig

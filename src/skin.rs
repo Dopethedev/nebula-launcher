@@ -80,8 +80,9 @@ pub fn validate_skin_png_bytes(bytes: &[u8]) -> Result<RgbaImage> {
     let mut reader =
         image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(128);
-    limits.max_image_height = Some(128);
+    limits.max_image_width = Some(64);
+    limits.max_image_height = Some(64);
+    limits.max_alloc = Some(8 * 1024 * 1024);
     reader.limits(limits);
     let img = reader.decode()?.into_rgba8();
     let (w, h) = img.dimensions();
@@ -117,8 +118,9 @@ pub fn load_skin_file(path: &Path) -> Result<(RgbaImage, RgbaImage)> {
         .with_guessed_format()
         .context("Unsupported skin image format.")?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(128);
-    limits.max_image_height = Some(128);
+    limits.max_image_width = Some(64);
+    limits.max_image_height = Some(64);
+    limits.max_alloc = Some(8 * 1024 * 1024);
     reader.limits(limits);
     let img = reader.decode()?.into_rgba8();
     let (w, h) = img.dimensions();

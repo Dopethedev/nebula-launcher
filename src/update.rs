@@ -2,17 +2,24 @@
 //!
 //! On start (and from Settings, if `check_for_updates`) query GitHub Releases
 //! for a newer version. Show **"Update available"** banner + release notes +
-//! one-click download. **Verify SHA-256 checksum before installing.** Never
-//! update silently. Offline/timeout/no-asset are non-fatal.
+//! one-click download. **Verify SHA-256 checksum (and Ed25519 signature when
+//! `NEBULA_UPDATE_PUBKEY` is configured) before installing.** Never update silently.
+//! Offline/timeout/no-asset are non-fatal.
 
-use std::time::Duration;
+use std::{io::Write as _, time::Duration};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use reqwest::{Url, redirect::Policy};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
+const SIG_ASSET: &str = "SHA256SUMS.txt.sig";
+const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
+const MAX_SIG_BYTES: usize = 4 * 1024;
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpdateInfo {
@@ -23,6 +30,7 @@ pub struct UpdateInfo {
     pub asset_name: String,
     pub download_url: String,
     pub checksums_url: String,
+    pub sig_url: String,
 }
 
 impl UpdateInfo {
@@ -36,13 +44,33 @@ pub fn repo() -> String {
     if let Ok(r) = std::env::var("NEBULA_REPOSITORY")
         && !r.trim().is_empty()
     {
-        return normalize_repo(&r);
+        let normalized = normalize_repo(&r);
+        if is_valid_repo_slug(&normalized) {
+            return normalized;
+        }
     }
     let pkg = env!("CARGO_PKG_REPOSITORY");
     if !pkg.is_empty() {
-        return normalize_repo(pkg);
+        let normalized = normalize_repo(pkg);
+        if is_valid_repo_slug(&normalized) {
+            return normalized;
+        }
     }
     "Dopethedev/nebula-launcher".to_owned()
+}
+
+fn is_valid_repo_slug(slug: &str) -> bool {
+    let Some((owner, name)) = slug.split_once('/') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && !matches!(part, "." | "..")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    valid_part(owner) && valid_part(name)
 }
 
 fn normalize_repo(repo: &str) -> String {
@@ -57,6 +85,51 @@ fn normalize_repo(repo: &str) -> String {
 
 fn latest_url() -> String {
     format!("https://api.github.com/repos/{}/releases/latest", repo())
+}
+
+pub fn allowed_update_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(
+            url.host_str(),
+            Some(
+                "api.github.com"
+                    | "github.com"
+                    | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com"
+                    | "github-releases.githubusercontent.com"
+            )
+        )
+}
+
+pub fn is_allowed_external_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.host_str(), Some("github.com"))
+}
+
+pub fn update_client() -> Result<reqwest::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() <= 5 && allowed_update_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("Blocked redirect to untrusted update host")
+            }
+        }))
+        .build()
+        .context("Could not create the update client.")
 }
 
 #[derive(Deserialize)]
@@ -83,6 +156,13 @@ pub async fn check_for_updates() -> Result<Option<UpdateInfo>> {
     let client = reqwest::Client::builder()
         .https_only(true)
         .timeout(Duration::from_secs(10))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() <= 5 && allowed_update_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("Blocked redirect to untrusted update host")
+            }
+        }))
         .build()
         .context("Could not create the update client.")?;
     let resp = client
@@ -106,10 +186,11 @@ pub async fn check_for_updates() -> Result<Option<UpdateInfo>> {
     } else {
         release.body.clone()
     };
-    let html_url = if release.html_url.is_empty() {
-        format!("https://github.com/{}/releases/tag/{}", repo(), tag)
-    } else {
+    let fallback_html = format!("https://github.com/{}/releases/tag/{}", repo(), tag);
+    let html_url = if is_allowed_external_url(&release.html_url) {
         release.html_url.clone()
+    } else {
+        fallback_html
     };
 
     // pick asset for current OS
@@ -123,6 +204,7 @@ pub async fn check_for_updates() -> Result<Option<UpdateInfo>> {
         .iter()
         .find(|a| a.name == CHECKSUMS_ASSET)
         .cloned();
+    let sig = release.assets.iter().find(|a| a.name == SIG_ASSET).cloned();
     let info = UpdateInfo {
         tag,
         version,
@@ -133,6 +215,7 @@ pub async fn check_for_updates() -> Result<Option<UpdateInfo>> {
         checksums_url: checksums
             .map(|a| a.browser_download_url)
             .unwrap_or_default(),
+        sig_url: sig.map(|a| a.browser_download_url).unwrap_or_default(),
     };
     if info.is_newer() {
         Ok(Some(info))
@@ -181,55 +264,169 @@ pub fn version_newer(a: &str, b: &str) -> bool {
     a > b
 }
 
-/// Download `download_url`, verify SHA-256 against `SHA256SUMS.txt` `checksums_url`,
-/// save into logs/downloads; **return path only if checksum matches. Never install silently.**
-pub async fn download_and_verify(
-    client: &reqwest::Client,
-    info: &UpdateInfo,
-) -> Result<std::path::PathBuf> {
-    if info.download_url.is_empty() {
-        bail!("No downloadable asset for this OS.");
+fn decode_key_32(raw: &str) -> Result<[u8; 32]> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes = hex::decode(trimmed).context("Invalid hex Ed25519 public key.")?;
+        return bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid Ed25519 public key length."));
     }
-    // fetch checksums
-    let checksums_text = if !info.checksums_url.is_empty() {
-        client
-            .get(&info.checksums_url)
-            .header(
-                "User-Agent",
-                concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")),
-            )
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?
-    } else {
-        bail!("No SHA256SUMS.txt; refusing to install unverified update.");
-    };
-    let expected = expected_sha256(&checksums_text, &info.asset_name)
-        .context("No matching SHA-256 in SHA256SUMS.txt; refusing to install unverified update.")?;
+    let bytes = BASE64
+        .decode(trimmed)
+        .context("Invalid base64 Ed25519 public key.")?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid Ed25519 public key length."))
+}
 
-    // download artifact
-    let bytes = client
-        .get(&info.download_url)
+fn decode_sig_64(raw: &str) -> Result<[u8; 64]> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 128 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes = hex::decode(trimmed).context("Invalid hex Ed25519 signature.")?;
+        return bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Invalid Ed25519 signature length."));
+    }
+    let bytes = BASE64
+        .decode(trimmed)
+        .context("Invalid base64 Ed25519 signature.")?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid Ed25519 signature length."))
+}
+
+fn configured_update_pubkey() -> Result<Option<[u8; 32]>> {
+    match option_env!("NEBULA_UPDATE_PUBKEY") {
+        Some(raw) if !raw.trim().is_empty() => Ok(Some(decode_key_32(raw)?)),
+        _ => Ok(None),
+    }
+}
+
+pub fn verify_ed25519_signature(
+    pubkey_bytes: &[u8; 32],
+    message: &[u8],
+    sig_text: &str,
+) -> Result<()> {
+    let pubkey = iroh::PublicKey::from_bytes(pubkey_bytes)
+        .map_err(|e| anyhow::anyhow!("Invalid update signing key: {e}"))?;
+    let sig_bytes = decode_sig_64(sig_text)?;
+    let signature = iroh::Signature::from_bytes(&sig_bytes);
+    pubkey
+        .verify(message, &signature)
+        .map_err(|_| anyhow::anyhow!("Update signature verification failed; refusing update."))
+}
+
+async fn fetch_bounded_bytes(
+    client: &reqwest::Client,
+    raw_url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    let url = Url::parse(raw_url).context("Invalid update asset URL.")?;
+    ensure!(
+        allowed_update_url(&url),
+        "Refusing update download from untrusted host."
+    );
+    let mut resp = client
+        .get(url)
         .header(
             "User-Agent",
             concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")),
         )
         .send()
         .await?
-        .error_for_status()?
-        .bytes()
-        .await?;
-    let actual = hex::encode(Sha256::digest(&bytes));
-    if !actual.eq_ignore_ascii_case(&expected) {
-        bail!("Update checksum mismatch.\nexpected {expected}\nactual   {actual}\nNot installing.");
+        .error_for_status()?;
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(
+            out.len().saturating_add(chunk.len()) <= max_bytes,
+            "Update metadata exceeded allowed size."
+        );
+        out.extend_from_slice(&chunk);
     }
+    Ok(out)
+}
+
+/// Download `download_url`, verify SHA-256 against `SHA256SUMS.txt` (and Ed25519
+/// signature in `SHA256SUMS.txt.sig` when `NEBULA_UPDATE_PUBKEY` is configured),
+/// save into cache/updates; **return path only if verification succeeds. Never install silently.**
+pub async fn download_and_verify(
+    client: &reqwest::Client,
+    info: &UpdateInfo,
+) -> Result<std::path::PathBuf> {
+    ensure!(
+        info.is_newer(),
+        "Refusing to install an update that is not newer than v{CURRENT_VERSION}."
+    );
+    if info.download_url.is_empty() {
+        bail!("No downloadable asset for this OS.");
+    }
+    let download_url = Url::parse(&info.download_url).context("Invalid update download URL.")?;
+    ensure!(
+        allowed_update_url(&download_url),
+        "Refusing update download from untrusted host."
+    );
+    if info.checksums_url.is_empty() {
+        bail!("No SHA256SUMS.txt; refusing to install unverified update.");
+    }
+
+    let checksums_bytes =
+        fetch_bounded_bytes(client, &info.checksums_url, MAX_CHECKSUMS_BYTES).await?;
+    if let Some(pubkey) = configured_update_pubkey()? {
+        if info.sig_url.is_empty() {
+            bail!("No SHA256SUMS.txt.sig; refusing unsigned update.");
+        }
+        let sig_bytes = fetch_bounded_bytes(client, &info.sig_url, MAX_SIG_BYTES).await?;
+        let sig_text =
+            std::str::from_utf8(&sig_bytes).context("Invalid UTF-8 in update signature.")?;
+        verify_ed25519_signature(&pubkey, &checksums_bytes, sig_text)?;
+    }
+
+    let checksums_text =
+        std::str::from_utf8(&checksums_bytes).context("Invalid UTF-8 in SHA256SUMS.txt.")?;
+    let expected = expected_sha256(checksums_text, &info.asset_name)
+        .context("No matching SHA-256 in SHA256SUMS.txt; refusing to install unverified update.")?;
 
     let dir = crate::paths::cache_dir().join("updates");
     std::fs::create_dir_all(&dir)?;
-    let dest = dir.join(sanitize_filename(&info.asset_name));
-    crate::setup::write_atomic(&dest, &bytes)?;
+    let safe_name = sanitize_filename(&info.asset_name);
+    ensure!(
+        !safe_name.is_empty() && !matches!(safe_name.as_str(), "." | ".."),
+        "Invalid update asset filename."
+    );
+    let dest = dir.join(safe_name);
+
+    let mut resp = client
+        .get(download_url)
+        .header(
+            "User-Agent",
+            concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+    let mut hasher = Sha256::new();
+    let mut total = 0u64;
+    while let Some(chunk) = resp.chunk().await? {
+        total = total.saturating_add(chunk.len() as u64);
+        ensure!(
+            total <= MAX_UPDATE_BYTES,
+            "Update asset exceeds maximum allowed size."
+        );
+        hasher.update(&chunk);
+        temp.as_file_mut().write_all(&chunk)?;
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(&expected) {
+        bail!("Update checksum mismatch.\nexpected {expected}\nactual   {actual}\nNot installing.");
+    }
+    temp.as_file_mut().flush()?;
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    temp.persist(&dest)
+        .map_err(|e| anyhow::anyhow!("Could not save verified update: {}", e.error))?;
     Ok(dest)
 }
 
@@ -335,6 +532,56 @@ mod tests {
         assert_eq!(normalize_repo("https://github.com/a/b.git"), "a/b");
         assert_eq!(normalize_repo("git@github.com:a/b.git"), "a/b");
         assert_eq!(normalize_repo("a/b/"), "a/b");
+        assert!(is_valid_repo_slug("Dopethedev/nebula-launcher"));
+        assert!(!is_valid_repo_slug("../evil/repo"));
+        assert!(!is_valid_repo_slug("a/b?foo=bar"));
+    }
+
+    #[test]
+    fn allowed_update_urls_rejects_untrusted_hosts() {
+        assert!(allowed_update_url(
+            &Url::parse("https://github.com/Dopethedev/nebula-launcher/releases").unwrap()
+        ));
+        assert!(allowed_update_url(
+            &Url::parse("https://objects.githubusercontent.com/some/asset").unwrap()
+        ));
+        assert!(!allowed_update_url(
+            &Url::parse("http://github.com/Dopethedev/nebula-launcher").unwrap()
+        ));
+        assert!(!allowed_update_url(
+            &Url::parse("https://evil.example/asset.exe").unwrap()
+        ));
+        assert!(!allowed_update_url(
+            &Url::parse("https://user@github.com/a/b").unwrap()
+        ));
+        assert!(is_allowed_external_url(
+            "https://github.com/Dopethedev/nebula-launcher/releases/tag/v0.1.11"
+        ));
+        assert!(!is_allowed_external_url("file:///etc/passwd"));
+        assert!(!is_allowed_external_url("https://evil.example/"));
+    }
+
+    #[test]
+    fn ed25519_signature_verifies_and_rejects_tampering() {
+        let sk = iroh::SecretKey::generate();
+        let pk = sk.public();
+        let msg = b"deadbeef  Nebula-0.1.12-x86_64.AppImage\n";
+        let sig = sk.sign(msg);
+
+        let sig_b64 = BASE64.encode(sig.to_bytes());
+        assert!(verify_ed25519_signature(pk.as_bytes(), msg, &sig_b64).is_ok());
+
+        let sig_hex = hex::encode(sig.to_bytes());
+        assert!(verify_ed25519_signature(pk.as_bytes(), msg, &sig_hex).is_ok());
+
+        // Tampered payload must fail.
+        assert!(
+            verify_ed25519_signature(pk.as_bytes(), b"cafebabe  Nebula.AppImage\n", &sig_b64)
+                .is_err()
+        );
+        // Wrong key must fail.
+        let other_pk = iroh::SecretKey::generate().public();
+        assert!(verify_ed25519_signature(other_pk.as_bytes(), msg, &sig_b64).is_err());
     }
 
     #[test]

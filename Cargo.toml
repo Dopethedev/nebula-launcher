@@ -1,6 +1,6 @@
 [package]
 name = "nebula-launcher"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 description = "A desktop launcher for Minecraft: Java Edition"
 repository = "https://github.com/Dopethedev/nebula-launcher"
@@ -68,3 +68,8 @@ installer-mode = "currentUser"
 
 [dev-dependencies]
 egui_kittest = "0.34.3"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+panic = "abort"
