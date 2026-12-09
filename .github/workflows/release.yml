@@ -86,9 +86,7 @@ jobs:
       - name: Attest Linux artifacts
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: |
-            release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.deb
-            release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.AppImage
+          subject-path: release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.*
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -173,11 +171,15 @@ jobs:
           sort -u SHA256SUMS.txt -o SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Sign SHA256SUMS.txt (Ed25519)
-        if: ${{ secrets.NEBULA_UPDATE_SIGNING_KEY != '' }}
+        id: sign
         env:
           SIGNING_KEY: ${{ secrets.NEBULA_UPDATE_SIGNING_KEY }}
         shell: bash
         run: |
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           python3 - <<'PY'
           import base64, os, pathlib
           from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -187,6 +189,7 @@ jobs:
           sig = key.sign(pathlib.Path("SHA256SUMS.txt").read_bytes())
           pathlib.Path("SHA256SUMS.txt.sig").write_text(base64.b64encode(sig).decode() + "\n")
           PY
+          echo "signed=true" >> "$GITHUB_OUTPUT"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -200,7 +203,7 @@ jobs:
             artifacts/windows/Nebula-Setup-*-x64.exe
             SHA256SUMS.txt
       - name: Upload checksum signature if present
-        if: ${{ secrets.NEBULA_UPDATE_SIGNING_KEY != '' }}
+        if: steps.sign.outputs.signed == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
