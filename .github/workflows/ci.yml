@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     strategy:
@@ -21,3 +24,41 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --locked --release
+
+  supply-chain:
+    name: Security & Reproducible JARs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run cargo-deny (RustSec advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: check
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: companion/*.gradle*
+      - name: Verify skin-agent JAR matches Java source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp skin-agent/dist/nebula-skin-agent.jar /tmp/orig-skin-agent.jar
+          TZ=UTC ./skin-agent/build.sh
+          cmp -s /tmp/orig-skin-agent.jar skin-agent/dist/nebula-skin-agent.jar || {
+            echo "ERROR: skin-agent/dist/nebula-skin-agent.jar does not match rebuilt output!"
+            sha256sum /tmp/orig-skin-agent.jar skin-agent/dist/nebula-skin-agent.jar
+            exit 1
+          }
+      - name: Verify companion JAR matches Java source
+        shell: bash
+        working-directory: companion
+        run: |
+          set -euo pipefail
+          TZ=UTC ./gradlew build --no-daemon
+          cmp -s dist/nebula-companion-0.1.0.jar build/libs/nebula-companion-0.1.0.jar || {
+            echo "ERROR: companion/dist/nebula-companion-0.1.0.jar does not match rebuilt output!"
+            sha256sum dist/nebula-companion-0.1.0.jar build/libs/nebula-companion-0.1.0.jar
+            exit 1
+          }

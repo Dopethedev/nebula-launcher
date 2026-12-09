@@ -24,5 +24,13 @@ cp "$BUILD/checker/com/mojang/authlib/yggdrasil/TextureUrlChecker.class" \
   "$BUILD/jar/dev/nebula/skinagent/TextureUrlChecker.class.bin"
 
 mkdir -p "$ROOT/dist"
-"$JDK_BIN/jar" cfm "$ROOT/dist/nebula-skin-agent.jar" "$ROOT/MANIFEST.MF" -C "$BUILD/jar" .
+if "$JDK_BIN/jar" --help 2>&1 | grep -q -- '--date'; then
+  "$JDK_BIN/jar" --create \
+    --file="$ROOT/dist/nebula-skin-agent.jar" \
+    --manifest="$ROOT/MANIFEST.MF" \
+    --date=2026-01-01T00:00:00Z \
+    -C "$BUILD/jar" .
+else
+  "$JDK_BIN/jar" cfm "$ROOT/dist/nebula-skin-agent.jar" "$ROOT/MANIFEST.MF" -C "$BUILD/jar" .
+fi
 ls -lh "$ROOT/dist/nebula-skin-agent.jar"
