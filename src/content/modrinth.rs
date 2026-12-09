@@ -759,10 +759,19 @@ pub async fn apply_mod_updates(
 
         let old_path = directory.join(&update.current_filename);
         let new_path = directory.join(&file.filename);
-        if old_path.is_file() {
-            fs::remove_file(&old_path)?;
+        let backup_path = if old_path.is_file() {
+            let backup = staging.path().join(".old-mod.bak");
+            fs::rename(&old_path, &backup)?;
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(err) = fs::rename(&staged, &new_path) {
+            if let Some(backup) = &backup_path {
+                let _ = fs::rename(backup, &old_path);
+            }
+            return Err(err.into());
         }
-        fs::rename(&staged, &new_path)?;
         index.insert(
             update.project_id.clone(),
             InstalledMod {
@@ -770,10 +779,10 @@ pub async fn apply_mod_updates(
                 filename: file.filename.clone(),
             },
         );
+        crate::setup::write_atomic(&game.join(MOD_INDEX), &serde_json::to_vec_pretty(&index)?)?;
         applied += 1;
     }
 
-    crate::setup::write_atomic(&game.join(MOD_INDEX), &serde_json::to_vec_pretty(&index)?)?;
     Ok(if applied == 1 {
         "Updated 1 mod.".to_owned()
     } else {
@@ -1032,10 +1041,18 @@ pub async fn import_file_content_local(
 
 pub async fn import_mod(source: PathBuf, game: PathBuf) -> Result<String> {
     tokio::task::spawn_blocking(move || {
-        let mut archive = open_archive(&source).context("Choose a valid Fabric mod JAR.")?;
+        let mut archive = open_archive(&source).context("Choose a valid mod JAR.")?;
+        let is_mod_jar = [
+            "fabric.mod.json",
+            "quilt.mod.json",
+            "META-INF/mods.toml",
+            "META-INF/neoforge.mods.toml",
+        ]
+        .iter()
+        .any(|marker| archive.by_name(marker).is_ok());
         ensure!(
-            archive.by_name("fabric.mod.json").is_ok(),
-            "This JAR does not declare a Fabric mod."
+            is_mod_jar,
+            "This JAR does not declare a Fabric, Quilt, Forge, or NeoForge mod."
         );
         let filename = source
             .file_name()

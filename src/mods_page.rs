@@ -228,6 +228,7 @@ pub struct ModsPage {
     picker: Option<(Kind, JoinHandle<Option<PathBuf>>)>,
     details_for: Option<String>,
     details_data: Option<content::ProjectDetails>,
+    details_error: Option<String>,
     details_task: Option<JoinHandle<Result<content::ProjectDetails>>>,
     details_shots: Vec<TextureHandle>,
     shots_task: Option<JoinHandle<Result<()>>>,
@@ -235,6 +236,7 @@ pub struct ModsPage {
     versions: Vec<String>,
     versions_task: Option<JoinHandle<Result<Vec<String>>>>,
     share_msg: Option<String>,
+    share_export_task: Option<JoinHandle<Result<Option<String>>>>,
     pending_import: Option<Box<share::ImportPlan>>,
     last_installed_pack: Option<(String, String)>,
 }
@@ -267,6 +269,7 @@ impl ModsPage {
             picker: None,
             details_for: None,
             details_data: None,
+            details_error: None,
             details_task: None,
             details_shots: Vec::new(),
             shots_task: None,
@@ -274,6 +277,7 @@ impl ModsPage {
             versions: Vec::new(),
             versions_task: None,
             share_msg: None,
+            share_export_task: None,
             pending_import: None,
             last_installed_pack: None,
         }
@@ -308,7 +312,7 @@ impl ModsPage {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.install.is_some() || self.picker.is_some()
+        self.install.is_some() || self.picker.is_some() || self.share_export_task.is_some()
     }
 
     pub fn progress(&self) -> Option<Progress> {
@@ -766,6 +770,8 @@ impl ModsPage {
                                         &entry.filename,
                                     ) {
                                         Ok(()) => {
+                                            self.mod_updates
+                                                .retain(|u| u.current_filename != entry.filename);
                                             self.update_status =
                                                 Some(format!("Removed {}.", entry.filename));
                                             reload_list = true;
@@ -786,6 +792,10 @@ impl ModsPage {
                                         &entry.filename,
                                     ) {
                                         Ok(renamed) => {
+                                            self.mod_updates.retain(|u| {
+                                                u.current_filename != entry.filename
+                                                    && u.current_filename != renamed
+                                            });
                                             self.update_status = Some(format!(
                                                 "{} {}.",
                                                 if entry.enabled { "Disabled" } else { "Enabled" },
@@ -840,7 +850,7 @@ impl ModsPage {
             }
 
             ui.add_space(13.0);
-            if show_installed_pack_card(
+            match show_installed_pack_card(
                 ui,
                 "Installed resource packs",
                 "Installed resource packs will appear here.",
@@ -850,11 +860,13 @@ impl ModsPage {
                 game,
                 can_install,
             ) {
-                reload_list = true;
+                Ok(true) => reload_list = true,
+                Ok(false) => {}
+                Err(err) => self.update_status = Some(format!("{err:#}")),
             }
 
             ui.add_space(13.0);
-            if show_installed_pack_card(
+            match show_installed_pack_card(
                 ui,
                 "Installed shader packs",
                 "Installed shader packs will appear here.",
@@ -864,7 +876,9 @@ impl ModsPage {
                 game,
                 can_install,
             ) {
-                reload_list = true;
+                Ok(true) => reload_list = true,
+                Ok(false) => {}
+                Err(err) => self.update_status = Some(format!("{err:#}")),
             }
             if reload_list {
                 self.refresh_mods(game);
@@ -1428,6 +1442,7 @@ impl ModsPage {
         self.shots_rx = None;
         self.details_for = Some(project.project_id.clone());
         self.details_data = None;
+        self.details_error = None;
         self.details_shots.clear();
         self.versions.clear();
         let id = project.project_id.clone();
@@ -1463,6 +1478,7 @@ impl ModsPage {
             let task = self.details_task.take().unwrap();
             match runtime.block_on(task) {
                 Ok(Ok(details)) => {
+                    self.details_error = None;
                     let urls: Vec<String> = details
                         .gallery
                         .iter()
@@ -1484,16 +1500,39 @@ impl ModsPage {
                     }
                     self.details_data = Some(details);
                 }
-                Ok(Err(_)) | Err(_) => self.details_data = None,
+                Ok(Err(err)) => {
+                    self.details_data = None;
+                    self.details_error = Some(format!("Could not load project details: {err:#}"));
+                }
+                Err(err) => {
+                    self.details_data = None;
+                    self.details_error = Some(format!("Could not load project details: {err}"));
+                }
             }
             ctx.request_repaint();
         }
-        if let Some(task) = &self.versions_task
-            && task.is_finished()
-        {
-            let task = self.versions_task.take().unwrap();
-            if let Ok(Ok(versions)) = runtime.block_on(task) {
-                self.versions = versions;
+        if let Some(task) = &self.versions_task {
+            if task.is_finished() {
+                let task = self.versions_task.take().unwrap();
+                if let Ok(Ok(versions)) = runtime.block_on(task) {
+                    self.versions = versions;
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+        if let Some(task) = &self.share_export_task {
+            if task.is_finished() {
+                let task = self.share_export_task.take().unwrap();
+                self.share_msg = match runtime.block_on(task) {
+                    Ok(Ok(msg)) => msg,
+                    Ok(Err(err)) => Some(format!("Could not export setup: {err:#}")),
+                    Err(err) => Some(format!("Could not export setup: {err}")),
+                };
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
             }
         }
         if let Some(rx) = &mut self.shots_rx {
@@ -1596,6 +1635,8 @@ impl ModsPage {
                             }
                         });
                     });
+                } else if let Some(err) = &self.details_error {
+                    ui.label(RichText::new(err).color(p.error));
                 } else {
                     ui.label(RichText::new("Loading…").color(p.muted));
                 }
@@ -1617,6 +1658,7 @@ impl ModsPage {
             self.shots_rx = None;
             self.details_for = None;
             self.details_data = None;
+            self.details_error = None;
             self.details_shots.clear();
         }
     }
@@ -1633,39 +1675,46 @@ impl ModsPage {
             ui.set_min_width(ui.available_width());
             ui.label(theme::heading("Share setup", 18.0));
             let Some(destination) = destination else {
-                ui.label(
-                    RichText::new("Select an offline Fabric setup for Minecraft 1.21.1 to share.")
-                        .color(p.muted),
-                );
+                ui.label(RichText::new("Select a modded offline setup to share.").color(p.muted));
                 return;
             };
             ui.label(theme::semibold(format!(
-                "Selected setup · {} · Fabric 1.21.1",
+                "Selected setup · {}",
                 destination.name
             )));
             ui.label(RichText::new(destination.game.display().to_string()).color(p.muted));
             ui.horizontal_wrapped(|ui| {
-                let available = enabled && self.pending_import.is_none();
+                let available = enabled && !self.is_busy() && self.pending_import.is_none();
                 if ui
                     .add_enabled(available, Button::new("Export setup…"))
                     .clicked()
-                    && let Some(mut path) = rfd::FileDialog::new()
-                        .add_filter("Nebula setup", &[share::SETUP_EXTENSION])
-                        .set_file_name("setup.nebula-setup")
-                        .save_file()
                 {
-                    if path
-                        .extension()
-                        .is_none_or(|ext| ext != share::SETUP_EXTENSION)
-                    {
-                        path.set_extension(share::SETUP_EXTENSION);
-                    }
-                    self.share_msg = Some(match share::export_manifest(destination, &path) {
-                        Ok(count) => {
-                            format!("Exported {count} mod listing(s) to {}.", path.display())
+                    let destination = destination.clone();
+                    self.share_msg = Some("Exporting setup…".to_owned());
+                    self.share_export_task = Some(runtime.spawn(async move {
+                        let Some(file) = rfd::AsyncFileDialog::new()
+                            .add_filter("Nebula setup", &[share::SETUP_EXTENSION])
+                            .set_file_name("setup.nebula-setup")
+                            .save_file()
+                            .await
+                        else {
+                            return Ok(None);
+                        };
+                        let mut path = file.path().to_owned();
+                        if path
+                            .extension()
+                            .is_none_or(|ext| ext != share::SETUP_EXTENSION)
+                        {
+                            path.set_extension(share::SETUP_EXTENSION);
                         }
-                        Err(error) => format!("Export failed: {error:#}"),
-                    });
+                        let msg = tokio::task::spawn_blocking(move || {
+                            share::export_manifest(&destination, &path).map(|count| {
+                                format!("Exported {count} mod listing(s) to {}.", path.display())
+                            })
+                        })
+                        .await??;
+                        Ok(Some(msg))
+                    }));
                 }
                 if ui
                     .add_enabled(available, Button::new("Import setup…"))
@@ -1773,9 +1822,10 @@ fn show_installed_pack_card(
     entries: &[InstalledEntry],
     game: Option<&Path>,
     can_install: bool,
-) -> bool {
+) -> Result<bool> {
     let p = theme::palette(ui.ctx());
     let mut reload = false;
+    let mut err: Option<anyhow::Error> = None;
     theme::glass_card(ui, |ui| {
         ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -1804,24 +1854,29 @@ fn show_installed_pack_card(
                         if ui
                             .add_enabled(can_install, Button::new("Remove").small())
                             .clicked()
-                            && content::remove_installed_file(game_dir, kind, &entry.filename)
-                                .is_ok()
                         {
-                            reload = true;
+                            match content::remove_installed_file(game_dir, kind, &entry.filename) {
+                                Ok(()) => reload = true,
+                                Err(e) => err = Some(e),
+                            }
                         }
                         let toggle_label = if entry.enabled { "Disable" } else { "Enable" };
                         if ui
                             .add_enabled(can_install, Button::new(toggle_label).small())
                             .clicked()
-                            && content::toggle_installed_file(game_dir, kind, &entry.filename)
-                                .is_ok()
                         {
-                            reload = true;
+                            match content::toggle_installed_file(game_dir, kind, &entry.filename) {
+                                Ok(_) => reload = true,
+                                Err(e) => err = Some(e),
+                            }
                         }
                     }
                 });
             });
         }
     });
-    reload
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(reload)
 }

@@ -14,16 +14,19 @@ use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
     Endpoint, EndpointAddr,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{
+        AckFrequencyConfig, Connection, QuicTransportConfig, RecvStream, SendStream, VarInt,
+        presets,
+    },
 };
 use minecraft::LOOPBACK;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    io::{self, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::{JoinHandle, JoinSet},
-    time::{interval, timeout},
+    time::timeout,
 };
 
 use crate::launcher::valid_username;
@@ -35,11 +38,43 @@ const JOIN_WORLD: u8 = 2;
 const ACCEPTED: u8 = 1;
 const REJECTED: u8 = 0;
 const TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WORLD_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const WORLD_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+const BRIDGE_BUF_SIZE: usize = 64 * 1024;
 const MAX_PEERS: usize = 16;
-const MAX_STREAMS: usize = 4;
+const MAX_STREAMS: usize = 16;
+
+/// QUIC transport configuration tuned for low-latency, jitter-resistant
+/// Minecraft co-op tunneling across different networks and NATs.
+fn world_transport_config() -> QuicTransportConfig {
+    let mut ack = AckFrequencyConfig::default();
+    // Acknowledge every other packet during bursts, within 3ms on sparse 20Hz game ticks,
+    // and immediately on out-of-order packets for fast loss recovery.
+    ack.ack_eliciting_threshold(VarInt::from_u32(1));
+    ack.max_ack_delay(Some(Duration::from_millis(3)));
+    ack.reordering_threshold(VarInt::from_u32(1));
+
+    QuicTransportConfig::builder()
+        .ack_frequency_config(Some(ack))
+        .initial_rtt(Duration::from_millis(80))
+        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024))
+        .send_window(16 * 1024 * 1024)
+        .keep_alive_interval(Duration::from_secs(4))
+        .default_path_keep_alive_interval(Duration::from_secs(4))
+        .default_path_max_idle_timeout(Duration::from_secs(15))
+        .send_observed_address_reports(true)
+        .receive_observed_address_reports(true)
+        .build()
+}
 type Token = [u8; 32];
-type Invites = Arc<RwLock<HashMap<Token, String>>>;
+struct InviteEntry {
+    name: String,
+    created: Instant,
+}
+type Invites = Arc<RwLock<HashMap<Token, InviteEntry>>>;
 type ActiveGuests = Arc<RwLock<HashMap<u64, ActiveGuestEntry>>>;
+const MAX_TOKENS_PER_NAME: usize = 4;
 
 struct ActiveGuestEntry {
     username: String,
@@ -107,6 +142,7 @@ impl Host {
         check_world(address).await?;
         let endpoint = Endpoint::builder(presets::N0)
             .alpns(vec![ALPN.to_vec()])
+            .transport_config(world_transport_config())
             .bind()
             .await
             .context("Could not start Nebula sharing.")?;
@@ -154,8 +190,29 @@ impl Host {
         .encode()?;
 
         let mut invites = self.invites.write().expect("invite list poisoned");
-        invites.retain(|_, invited| !invited.eq_ignore_ascii_case(name));
-        invites.insert(token, name.to_owned());
+        // Keep up to MAX_TOKENS_PER_NAME recent tokens for this username so re-inviting
+        // doesn't break an in-flight connection holding the previous invite code.
+        let mut same_user: Vec<(Token, Instant)> = invites
+            .iter()
+            .filter(|(_, entry)| entry.name.eq_ignore_ascii_case(name))
+            .map(|(tok, entry)| (*tok, entry.created))
+            .collect();
+        if same_user.len() >= MAX_TOKENS_PER_NAME {
+            same_user.sort_by_key(|(_, created)| *created);
+            for (old_tok, _) in same_user
+                .iter()
+                .take(same_user.len() - (MAX_TOKENS_PER_NAME - 1))
+            {
+                invites.remove(old_tok);
+            }
+        }
+        invites.insert(
+            token,
+            InviteEntry {
+                name: name.to_owned(),
+                created: Instant::now(),
+            },
+        );
         Ok(code)
     }
 
@@ -163,7 +220,7 @@ impl Host {
         self.invites
             .write()
             .expect("invite list poisoned")
-            .retain(|_, invited| !invited.eq_ignore_ascii_case(name));
+            .retain(|_, entry| !entry.name.eq_ignore_ascii_case(name));
     }
 
     /// Disconnect any active tunnel connections for `name` and revoke their invite.
@@ -218,7 +275,7 @@ impl Host {
 
     pub fn invited_usernames(&self) -> Vec<String> {
         let invites = self.invites.read().expect("invite list poisoned");
-        let mut names: Vec<String> = invites.values().cloned().collect();
+        let mut names: Vec<String> = invites.values().map(|entry| entry.name.clone()).collect();
         names.sort_by_key(|name| name.to_lowercase());
         names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         names
@@ -238,14 +295,19 @@ pub struct Guest {
 
 impl Guest {
     pub async fn connect(invite: Invite) -> Result<Self> {
-        let endpoint = Endpoint::bind(presets::N0)
+        let endpoint = Endpoint::builder(presets::N0)
+            .transport_config(world_transport_config())
+            .bind()
             .await
             .context("Could not start Nebula networking.")?;
+        // Give relay & reflexive address discovery a brief warmup so WAN hole-punching
+        // starts with valid candidates instead of racing initial connect.
+        let _ = timeout(Duration::from_secs(2), endpoint.online()).await;
         Self::with_endpoint(endpoint, invite).await
     }
 
     async fn with_endpoint(endpoint: Endpoint, invite: Invite) -> Result<Self> {
-        let connection = timeout(TIMEOUT, endpoint.connect(invite.host, ALPN))
+        let connection = timeout(CONNECT_TIMEOUT, endpoint.connect(invite.host, ALPN))
             .await
             .context("The host did not respond. Check that their world is still open.")?
             .context("Could not reach the host.")?;
@@ -306,7 +368,7 @@ impl Drop for Guest {
 }
 
 async fn check_world(address: SocketAddr) -> Result<()> {
-    timeout(TIMEOUT, TcpStream::connect(address))
+    timeout(WORLD_CHECK_TIMEOUT, TcpStream::connect(address))
         .await
         .context("The world did not respond.")?
         .context("Open your world to LAN with Nebula Companion and check the port.")?;
@@ -337,13 +399,23 @@ async fn accept_guests(
     mut stopped: oneshot::Receiver<()>,
 ) {
     let mut peers = JoinSet::new();
-    let mut world_check = interval(Duration::from_secs(3));
+    let mut world_check = tokio::time::interval_at(
+        tokio::time::Instant::now() + WORLD_CHECK_INTERVAL,
+        WORLD_CHECK_INTERVAL,
+    );
+    // Avoid kicking all friends over a single transient JVM GC pause on the host.
+    let mut missed_checks: u8 = 0;
     loop {
         tokio::select! {
             _ = &mut stopped => break,
             _ = world_check.tick() => {
                 if check_world(address).await.is_err() {
-                    break;
+                    missed_checks = missed_checks.saturating_add(1);
+                    if missed_checks >= 2 {
+                        break;
+                    }
+                } else {
+                    missed_checks = 0;
                 }
             }
             incoming = endpoint.accept() => {
@@ -439,7 +511,7 @@ async fn accept_stream(
         .read()
         .expect("invite list poisoned")
         .get(token)
-        .cloned();
+        .map(|entry| entry.name.clone());
     let Some(name) = name else {
         send.write_all(&[REJECTED]).await?;
         send.finish()?;
@@ -462,6 +534,7 @@ async fn accept_stream(
             send.write_all(&[ACCEPTED]).await?;
             let prefix = timeout(TIMEOUT, minecraft::check_guest(&mut recv, &name)).await??;
             let mut game = timeout(TIMEOUT, TcpStream::connect(address)).await??;
+            let _ = game.set_nodelay(true);
             game.write_all(&prefix).await?;
             bridge(game, send, recv).await?;
             Ok(Some(name))
@@ -494,6 +567,7 @@ async fn serve_local_game(listener: TcpListener, connection: Connection, token: 
             _ = connection.closed() => break,
             local = listener.accept() => {
                 let Ok((game, _)) = local else { break };
+                let _ = game.set_nodelay(true);
                 if streams.len() >= MAX_STREAMS {
                     continue;
                 }
@@ -511,16 +585,31 @@ async fn serve_local_game(listener: TcpListener, connection: Connection, token: 
     }
 }
 
+async fn copy_buffered<R, W>(reader: &mut R, writer: &mut W) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; BRIDGE_BUF_SIZE];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        writer.write_all(&buf[..n]).await?;
+    }
+}
+
 async fn bridge(game: TcpStream, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
-    game.set_nodelay(true)?;
+    let _ = game.set_nodelay(true);
     let (mut game_read, mut game_write) = game.into_split();
     tokio::try_join!(
         async {
-            io::copy(&mut game_read, &mut send).await?;
+            copy_buffered(&mut game_read, &mut send).await?;
             AsyncWriteExt::shutdown(&mut send).await
         },
         async {
-            io::copy(&mut recv, &mut game_write).await?;
+            copy_buffered(&mut recv, &mut game_write).await?;
             game_write.shutdown().await
         }
     )?;

@@ -177,3 +177,65 @@ async fn host_controls_track_lock_and_kick_active_guests() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn world_transport_config_binds_and_bridges_large_chunk_bursts() -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        let backend = TcpListener::bind((LOOPBACK, 0)).await?;
+        let address = backend.local_addr()?;
+        let expected_login = minecraft_login("ChunkRunner");
+        let burst: Vec<u8> = (0..(192 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_burst = burst.clone();
+
+        let fake_server = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = backend.accept().await {
+                let mut login = vec![0; expected_login.len()];
+                if socket.read_exact(&mut login).await.is_ok() {
+                    let mut received = vec![0; expected_burst.len()];
+                    socket.read_exact(&mut received).await?;
+                    assert_eq!(received, expected_burst);
+                    socket.write_all(&expected_burst).await?;
+                    socket.shutdown().await?;
+                    return Ok::<_, std::io::Error>(());
+                }
+            }
+            unreachable!("fake server closed")
+        });
+
+        let host_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![ALPN.to_vec()])
+            .transport_config(world_transport_config())
+            .bind()
+            .await?;
+        let port = host_ep
+            .bound_sockets()
+            .into_iter()
+            .find(SocketAddr::is_ipv4)
+            .context("test host has no IPv4 socket")?
+            .port();
+        let host = Host::with_endpoint(host_ep, address);
+        let mut invite = Invite::parse(&host.make_invite("ChunkRunner")?)?;
+        invite.host = EndpointAddr::new(invite.host.id).with_ip_addr((LOOPBACK, port).into());
+
+        let guest_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(world_transport_config())
+            .bind()
+            .await?;
+        let guest = Guest::with_endpoint(guest_ep, invite).await?;
+
+        let mut client = TcpStream::connect(guest.address()).await?;
+        let _ = client.set_nodelay(true);
+        client.write_all(&minecraft_login("ChunkRunner")).await?;
+        client.write_all(&burst).await?;
+        client.shutdown().await?;
+
+        let mut echoed = Vec::new();
+        client.read_to_end(&mut echoed).await?;
+        assert_eq!(echoed, burst);
+        fake_server.await??;
+        Ok(())
+    })
+    .await?
+}

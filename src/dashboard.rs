@@ -121,7 +121,7 @@ impl Nebula {
         ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
             let width = ui.available_width();
             let response = ui.add_sized(
-                [width, 58.0],
+                [width, 54.0],
                 Button::new(
                     RichText::new(format!("{title}\n{detail}")).color(Color32::TRANSPARENT),
                 )
@@ -132,7 +132,7 @@ impl Nebula {
             let rect = response.rect;
             let center = egui::pos2(rect.left() + 23.0, rect.center().y);
             let avatar_rect = egui::Rect::from_center_size(center, vec2(28.0, 28.0));
-            let profile_painter = ui.painter().with_clip_rect(rect.shrink(7.0));
+            let profile_painter = ui.painter().with_clip_rect(rect.shrink2(vec2(6.0, 3.0)));
             if let Some(head) = &self.skin_preview.head {
                 profile_painter.add(
                     RectShape::filled(avatar_rect, 6, Color32::WHITE).with_texture(
@@ -162,14 +162,14 @@ impl Nebula {
                 );
             }
             profile_painter.text(
-                egui::pos2(rect.left() + 45.0, rect.center().y - 8.0),
+                egui::pos2(rect.left() + 45.0, rect.center().y - 7.0),
                 egui::Align2::LEFT_CENTER,
                 &title,
                 egui::FontId::new(13.0, egui::FontFamily::Name("semibold".into())),
                 p.text,
             );
             profile_painter.text(
-                egui::pos2(rect.left() + 45.0, rect.center().y + 10.0),
+                egui::pos2(rect.left() + 45.0, rect.center().y + 8.0),
                 egui::Align2::LEFT_CENTER,
                 detail,
                 egui::FontId::proportional(11.0),
@@ -186,16 +186,16 @@ impl Nebula {
                 self.account_switcher_menu(ui);
             });
             let _ = response.on_hover_text("Click to switch offline profile or open skin settings");
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             if let Some(identity) = &self.identity {
                 let id = identity.id_string();
-                let button = Button::new(RichText::new("Copy friend ID").color(p.text))
+                let button = Button::new(RichText::new("Copy Friend ID").small().color(p.muted))
                     .fill(p.panel)
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(8);
                 if ui
-                    .add_sized([width, 30.0], button)
-                    .on_hover_text(truncate_id(&id))
+                    .add_sized([width, 28.0], button)
+                    .on_hover_text(format!("Peer ID: {}", truncate_id(&id)))
                     .clicked()
                 {
                     ui.ctx().copy_text(id);
@@ -208,7 +208,14 @@ impl Nebula {
     pub(super) fn header(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
         ui.horizontal(|ui| {
-            ui.label(theme::heading(self.page.label(), 22.0).color(p.text));
+            ui.vertical(|ui| {
+                ui.label(theme::heading(self.page.label(), 22.0).color(p.text));
+                ui.label(
+                    RichText::new(self.page.subtitle())
+                        .size(12.5)
+                        .color(p.muted),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let width = 220.0;
                 ui.allocate_ui_with_layout(
@@ -428,7 +435,12 @@ impl Nebula {
         if self.page == Page::Play {
             let packs = self.mods.packs().to_vec();
             let artwork = self.artwork.as_ref();
-            let play_enabled = !self.mods.is_busy() && !self.instances.is_busy();
+            let play_enabled = self.child.is_none()
+                && !self.setup.is_busy()
+                && !self.mods.is_busy()
+                && !self.instances.is_busy()
+                && !self.worlds.is_busy()
+                && crate::launcher::valid_username(self.profile.offline.username.trim());
             let action = self.library.show(
                 ui,
                 &mut self.profile,
@@ -440,6 +452,7 @@ impl Nebula {
             );
             match action {
                 Some(LibraryAction::PlayMain) => {
+                    self.profile.mode = LaunchMode::Offline;
                     self.profile.active_instance = None;
                     self.profile.active_pack = None;
                     if self.can_launch() {
@@ -447,6 +460,7 @@ impl Nebula {
                     }
                 }
                 Some(LibraryAction::PlayPack(id)) => {
+                    self.profile.mode = LaunchMode::Offline;
                     self.profile.active_instance = None;
                     self.profile.active_pack = Some(id);
                     if self.can_launch() {
@@ -454,6 +468,7 @@ impl Nebula {
                     }
                 }
                 Some(LibraryAction::PlayInstance(id)) => {
+                    self.profile.mode = LaunchMode::Offline;
                     self.profile.active_pack = None;
                     self.profile.active_instance = Some(id);
                     if self.can_launch() {
@@ -739,6 +754,13 @@ impl Nebula {
                             {
                                 self.launch(None);
                             }
+                        } else if self.profile.mode == LaunchMode::Microsoft {
+                            if ui
+                                .add(primary_button("Configure Microsoft account"))
+                                .clicked()
+                            {
+                                self.navigate(Page::Settings);
+                            }
                         } else if ui.add(primary_button("Configure Prism")).clicked() {
                             self.navigate(Page::Settings);
                         }
@@ -760,7 +782,7 @@ impl Nebula {
         // Quick path into a world: Share World / Join Invite within easy reach.
         let detected_port = self.detected_lan_port().map(|(port, _)| port);
         let can_launch = self.can_launch();
-        let busy = self.setup.is_busy() || self.mods.is_busy();
+        let busy = self.setup.is_busy() || self.mods.is_busy() || self.worlds.is_busy();
         if let Some(action) = self.worlds.show_quick(
             ui,
             &self.runtime,

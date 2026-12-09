@@ -328,22 +328,19 @@ pub async fn install_pack_for(
         move || apply_overrides(&archive, &game)
     })
     .await??;
-    let (version_id, java) = setup::install_versioned(
+    let want_companion = matches!(loader_kind, LoaderKind::Fabric | LoaderKind::Quilt)
+        && mc_version == VANILLA_ID
+        && (loader_kind == LoaderKind::Quilt || loader.as_deref().is_some_and(supports_companion));
+    let (version_id, java) = setup::install_versioned_with_companion(
         &root,
         &game,
         &mc_version,
         loader_kind,
         loader.as_deref(),
+        want_companion,
         &progress,
     )
     .await?;
-    if matches!(loader_kind, LoaderKind::Fabric | LoaderKind::Quilt)
-        && mc_version == VANILLA_ID
-        && (loader_kind == LoaderKind::Quilt || loader.as_deref().is_some_and(supports_companion))
-        && !game.join("mods").join(setup::COMPANION_NAME).exists()
-    {
-        setup::install_companion(&game)?;
-    }
     let pack = Pack {
         id,
         name: manifest.name,

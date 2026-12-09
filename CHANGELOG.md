@@ -5,6 +5,17 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.10] - 2026-12-09
+
+### Changed
+- **Redesigned Friends UI** (`src/friends_page.rs`, `src/dashboard.rs`, `src/world_page.rs`): two-column layout with clear Friend Card (`Copy Friend Code`, inline rename, copy ID), unified single-field Add a Friend with optional Minecraft username override, clearer Friend Requests and Friend rows (inline MC edit, Chat, Invite, 2-step Remove), right-side live Chat & 3-step onboarding guide, contextual world status strip, page header subtitles, and cleaner bottom-left profile card spacing.
+- **Cross-Network P2P Multiplayer Optimizations** (`src/worlds/mod.rs`, `src/friends/protocol.rs`, `src/main.rs`): tuned QUIC transport (3ms max ACK delay, 80ms initial RTT, 4 MiB stream receive / 16 MiB send windows, 4s keepalives), 2s `endpoint.online()` warmup + 15s connect timeout, 64 KiB buffered TCP/QUIC bridge copies, early `TCP_NODELAY`, concurrent P2P stream cap of 16, debounced LAN world health checks, concurrent friend presence checks, and Tokio worker pool scaling (`4..=8`).
+
+### Fixed
+- **Friends, Invites & World Session Safety** (`src/friends/model.rs`, `src/friends/protocol.rs`, `src/world_page.rs`, `src/invites_page.rs`, `src/skin_server.rs`, `src/main.rs`): enforced peer authorization on chat/invites/accept/presence/skin messages, serialized atomic persistence for friends & chat histories, checked modpack MC version/loader on invites, fixed Invite Switch & Launch mode ordering, cleared stale session state and superseded join/host tasks, normalized skin server UUID lookups & stale self-skin cleanup, and fixed `query_param` edge cases.
+- **Launcher, Console, Content & Updates** (`src/console.rs`, `src/instances.rs`, `src/offline.rs`, `src/setup/loaders.rs`, `src/content/`, `src/mods_page.rs`, `src/update.rs`, `src/first_run.rs`, `src/setup_page.rs`, `src/setup/mod.rs`): lossy UTF-8 console log reading (prevents pipe deadlocks), Java PATH detection & persistent resolution inputs in Instances, IPv6 legacy server address parsing & Quick Play version guard, atomic backup/rollback on mod updates, Quilt/Forge/NeoForge local `.jar` mod imports, strict `SHA256SUMS.txt` matching & HTTP update timeouts, and First-Run custom game dir persistence.
+- **Website Download Links** (`website/index.html`): updated download links and copy snippets to `v0.1.10`.
+
 ## [0.1.9] - 2026-12-08
 
 ### Added

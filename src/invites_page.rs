@@ -43,7 +43,7 @@ pub struct InvitesView<'a> {
     pub active_loader: &'a str,
     pub active_pack_project_id: Option<&'a str>,
     pub available_setups: &'a [(String, String)],
-    pub installed_pack_projects: &'a [String],
+    pub installed_pack_projects: &'a [(String, String, String)],
     pub can_launch: bool,
     pub busy: bool,
     pub is_joining: bool,
@@ -177,8 +177,16 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
             .setup
             .as_ref()
             .and_then(|s| s.pack_project_id.as_deref());
-        let pack_installed =
-            invite_pack_pid.is_some_and(|pid| installed_pack_projects.iter().any(|p| p == pid));
+        let pack_installed = invite_pack_pid.is_some_and(|pid| {
+            let setup_ref = invite.setup.as_ref();
+            installed_pack_projects.iter().any(|(p, mc, loader)| {
+                p == pid
+                    && setup_ref.is_none_or(|s| {
+                        mc.eq_ignore_ascii_case(&s.mc_version)
+                            && loader.eq_ignore_ascii_case(&s.loader)
+                    })
+            })
+        });
         let pack_mismatch = invite_pack_pid.is_some_and(|pid| active_pack_project_id != Some(pid));
         let setup_mismatch = invite.setup.as_ref().is_some_and(|s| {
             !s.mc_version.eq_ignore_ascii_case(active_mc_version)

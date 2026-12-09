@@ -5,7 +5,10 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,7 +23,7 @@ use tokio::sync::mpsc;
 use super::model::{FriendsData, Presence};
 
 pub const FRIEND_ALPN: &[u8] = b"nebula-friends/1";
-const MAX_MESSAGE: usize = 64 * 1024;
+const MAX_MESSAGE: usize = 72 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -161,17 +164,20 @@ impl ChatStore {
         store
     }
 
-    fn persist(&self, directory: &std::path::Path, peer: &str) {
+    fn persist_peer(directory: &std::path::Path, peer: &str, messages: &[ChatMessage]) {
+        static CHAT_LOCK: Mutex<()> = Mutex::new(());
+        static CHAT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let _guard = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let chats_dir = directory.join("chats");
         let _ = std::fs::create_dir_all(&chats_dir);
-        let Some(messages) = self.messages.get(peer) else {
-            return;
-        };
         if let Ok(json) = serde_json::to_string_pretty(messages) {
-            let _ = std::fs::write(
-                chats_dir.join(format!("{}.json", safe_peer_file(peer))),
-                json,
-            );
+            let seq = CHAT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let safe = safe_peer_file(peer);
+            let tmp = chats_dir.join(format!(".{safe}.{}.{seq}.tmp", std::process::id()));
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, chats_dir.join(format!("{safe}.json")));
+            }
         }
     }
 }
@@ -196,6 +202,9 @@ pub struct FriendsService {
     directory: PathBuf,
     own_name: Arc<RwLock<String>>,
     in_game: Arc<RwLock<bool>>,
+    persist_lock: Arc<Mutex<()>>,
+    invite_send_lock: Arc<tokio::sync::Mutex<()>>,
+    shutdown: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     presence: tokio::task::JoinHandle<()>,
 }
@@ -223,6 +232,8 @@ impl FriendsService {
     ) -> Result<(Self, mpsc::UnboundedReceiver<FriendEvent>)> {
         let data = Arc::new(RwLock::new(FriendsData::load(&directory)));
         let (events, receiver) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let persist_lock = Arc::new(Mutex::new(()));
         let service_state = ServiceState {
             endpoint: endpoint.clone(),
             data: data.clone(),
@@ -230,6 +241,8 @@ impl FriendsService {
             directory: directory.clone(),
             own_name: Arc::new(RwLock::new(own_name.clone())),
             in_game: Arc::new(RwLock::new(false)),
+            persist_lock: persist_lock.clone(),
+            shutdown: shutdown_rx.clone(),
             events: events.clone(),
         };
         let state_for_task = service_state.clone();
@@ -237,6 +250,8 @@ impl FriendsService {
         let presence = tokio::spawn(presence_loop(
             endpoint.clone(),
             data.clone(),
+            service_state.in_game.clone(),
+            shutdown_rx,
             events.clone(),
         ));
         let service = Self {
@@ -246,6 +261,9 @@ impl FriendsService {
             directory,
             own_name: service_state.own_name.clone(),
             in_game: service_state.in_game.clone(),
+            persist_lock,
+            invite_send_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutdown,
             task,
             presence,
         };
@@ -269,6 +287,7 @@ impl FriendsService {
     }
 
     fn persist(&self) {
+        let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data.read().expect("friends poisoned").clone();
         let _ = data.save(&self.directory);
     }
@@ -286,25 +305,37 @@ impl FriendsService {
     pub async fn add_friend(&self, id: &str, name: &str, mc_username: &str) -> Result<()> {
         let invite = super::invite::FriendInvite::parse(id)?;
         let id_string = invite.id_string();
-        let display = if invite.name == "Friend" {
-            name.to_owned()
-        } else {
-            invite.name.clone()
-        };
+        if id_string == self.id_string() {
+            anyhow::bail!("You cannot add yourself as a friend.");
+        }
         let mc = if mc_username.trim().is_empty() {
-            display.clone()
+            if invite.name == "Friend" {
+                String::new()
+            } else {
+                invite.name.clone()
+            }
         } else {
             mc_username.trim().to_owned()
+        };
+        let display = if invite.name != "Friend" {
+            invite.name.clone()
+        } else if !name.trim().is_empty() && name.trim() != "Friend" {
+            name.trim().to_owned()
+        } else if !mc.is_empty() {
+            mc.clone()
+        } else {
+            crate::truncate_id(&id_string)
         };
         let now = unix_now();
         {
             let mut data = self.data.write().expect("friends poisoned");
             let _ = data.add_friend(&id_string, &display, &mc, now);
+            data.add_outgoing(&id_string, &display, &mc);
         }
         self.persist();
         // best-effort send request; if offline, friend still added locally
         let my_name = self.own_name.read().expect("name poisoned").clone();
-        let my_mc = self.own_name.read().expect("name poisoned").clone();
+        let my_mc = my_name.clone();
         let _ = send_to(
             &self.endpoint,
             invite.host,
@@ -409,9 +440,9 @@ impl FriendsService {
             *chats.unread.entry(peer.to_owned()).or_default() += 1;
         }
         let peer_key = peer.to_owned();
-        let snapshot = chats.clone();
+        let peer_messages = chats.messages.get(&peer_key).cloned().unwrap_or_default();
         drop(chats);
-        snapshot.persist(&self.directory, &peer_key);
+        ChatStore::persist_peer(&self.directory, &peer_key, &peer_messages);
         message
     }
 
@@ -461,6 +492,7 @@ impl FriendsService {
         world: &str,
         meta: Option<InviteSetupInfo>,
     ) -> Result<()> {
+        let _guard = self.invite_send_lock.lock().await;
         let parsed = id
             .parse::<iroh::EndpointId>()
             .context("Invalid friend id.")?;
@@ -524,8 +556,15 @@ impl FriendsService {
 
 impl Drop for FriendsService {
     fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
         self.task.abort();
         self.presence.abort();
+        let endpoint = self.endpoint.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                endpoint.close().await;
+            });
+        }
     }
 }
 
@@ -537,29 +576,52 @@ struct ServiceState {
     directory: PathBuf,
     own_name: Arc<RwLock<String>>,
     in_game: Arc<RwLock<bool>>,
+    persist_lock: Arc<Mutex<()>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     events: mpsc::UnboundedSender<FriendEvent>,
 }
 
-async fn serve(state: ServiceState) {
-    while let Some(incoming) = state.endpoint.accept().await {
-        let state = state.clone();
-        tokio::spawn(async move {
-            if let Ok(Ok(connection)) = tokio::time::timeout(TIMEOUT, incoming).await {
-                let _ = handle_connection(connection, state).await;
+async fn serve(mut state: ServiceState) {
+    loop {
+        tokio::select! {
+            _ = state.shutdown.changed() => {
+                if *state.shutdown.borrow() {
+                    break;
+                }
             }
-        });
+            incoming = state.endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    if let Ok(Ok(connection)) = tokio::time::timeout(TIMEOUT, incoming).await {
+                        let _ = handle_connection(connection, state).await;
+                    }
+                });
+            }
+        }
     }
 }
 
-async fn handle_connection(connection: Connection, state: ServiceState) -> Result<()> {
+async fn handle_connection(connection: Connection, mut state: ServiceState) -> Result<()> {
     let peer_id = connection.remote_id().to_string();
-    // hold connection open, serve streams
-    while let Ok((send, recv)) = connection.accept_bi().await {
-        let state = state.clone();
-        let peer_id = peer_id.clone();
-        tokio::spawn(async move {
-            let _ = handle_stream(send, recv, state, peer_id).await;
-        });
+    // hold connection open, serve streams until closed or shutdown
+    loop {
+        tokio::select! {
+            _ = state.shutdown.changed() => {
+                if *state.shutdown.borrow() {
+                    connection.close(0u32.into(), b"Friends disabled");
+                    break;
+                }
+            }
+            stream = connection.accept_bi() => {
+                let Ok((send, recv)) = stream else { break };
+                let state = state.clone();
+                let peer_id = peer_id.clone();
+                tokio::spawn(async move {
+                    let _ = handle_stream(send, recv, state, peer_id).await;
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -580,108 +642,183 @@ async fn handle_stream(
     let response: Option<FriendMsg> = match message {
         FriendMsg::Request { name, mc_username } => {
             let added = {
-                let mut data = state.data.write().expect("friends poisoned");
-                let own = state.endpoint.id().to_string();
-                data.add_incoming(&peer_id, &name, &mc_username, &own)
+                let _persist = state.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let added = {
+                    let mut data = state.data.write().expect("friends poisoned");
+                    let own = state.endpoint.id().to_string();
+                    data.add_incoming(&peer_id, &name, &mc_username, &own)
+                };
+                if added {
+                    let snapshot = state.data.read().expect("friends poisoned").clone();
+                    let _ = snapshot.save(&state.directory);
+                }
+                added
             };
-            let _ = state
-                .data
-                .read()
-                .expect("friends poisoned")
-                .clone()
-                .save(&state.directory);
             if added {
                 let _ = state.events.send(FriendEvent::RequestAdded { name });
             }
             None
         }
         FriendMsg::Accept { name, mc_username } => {
-            {
+            let authorized = {
+                let _persist = state.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mut data = state.data.write().expect("friends poisoned");
-                let now = unix_now();
-                let _ = data.add_friend(&peer_id, &name, &mc_username, now);
+                let allowed = data.has_outgoing(&peer_id) || data.is_friend(&peer_id);
+                if allowed {
+                    let now = unix_now();
+                    let placeholder = crate::truncate_id(&peer_id);
+                    let mut changed = data
+                        .add_friend(&peer_id, &name, &mc_username, now)
+                        .unwrap_or(false);
+                    changed |=
+                        data.update_friend_identity(&peer_id, &name, &mc_username, &placeholder);
+                    if data.has_outgoing(&peer_id) {
+                        data.outgoing.retain(|r| r.id != peer_id);
+                        changed = true;
+                    }
+                    if changed {
+                        let snapshot = data.clone();
+                        drop(data);
+                        let _ = snapshot.save(&state.directory);
+                    }
+                }
+                allowed
+            };
+            if authorized {
+                let _ = state.events.send(FriendEvent::RequestAccepted { name });
             }
-            let _ = state
-                .data
-                .read()
-                .expect("friends poisoned")
-                .clone()
-                .save(&state.directory);
-            let _ = state.events.send(FriendEvent::RequestAccepted { name });
             None
         }
         FriendMsg::Decline => {
-            let _ = state.events.send(FriendEvent::RequestDeclined);
+            let authorized = {
+                let _persist = state.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut data = state.data.write().expect("friends poisoned");
+                let allowed = data.has_outgoing(&peer_id) || data.is_friend(&peer_id);
+                if allowed && data.has_outgoing(&peer_id) {
+                    data.outgoing.retain(|r| r.id != peer_id);
+                    let snapshot = data.clone();
+                    drop(data);
+                    let _ = snapshot.save(&state.directory);
+                }
+                allowed
+            };
+            if authorized {
+                let _ = state.events.send(FriendEvent::RequestDeclined);
+            }
             None
         }
         FriendMsg::PresenceQuery => {
-            let name = state.own_name.read().expect("name poisoned").clone();
-            let in_game = *state.in_game.read().expect("in_game poisoned");
-            Some(FriendMsg::Presence {
-                online: true,
-                in_game,
-                name,
-            })
+            let is_friend = state
+                .data
+                .read()
+                .expect("friends poisoned")
+                .is_friend(&peer_id);
+            if !is_friend {
+                None
+            } else {
+                let name = state.own_name.read().expect("name poisoned").clone();
+                let in_game = *state.in_game.read().expect("in_game poisoned");
+                Some(FriendMsg::Presence {
+                    online: true,
+                    in_game,
+                    name,
+                })
+            }
         }
         FriendMsg::Typing => {
-            let _ = state.events.send(FriendEvent::Typing {
-                peer: peer_id.clone(),
-            });
+            if state
+                .data
+                .read()
+                .expect("friends poisoned")
+                .is_friend(&peer_id)
+            {
+                let _ = state.events.send(FriendEvent::Typing {
+                    peer: peer_id.clone(),
+                });
+            }
             None
         }
         FriendMsg::Chat { text, unix } => {
-            // store + notify; ack
-            let mut chats = state.chats.write().expect("chats poisoned");
-            let id = chats.next_id;
-            chats.next_id += 1;
-            let message = ChatMessage {
-                id,
-                peer: peer_id.clone(),
-                from_me: false,
-                text: text.clone(),
-                unix,
-            };
-            chats
-                .messages
-                .entry(peer_id.clone())
-                .or_default()
-                .push(message.clone());
-            *chats.unread.entry(peer_id.clone()).or_default() += 1;
-            let snapshot = chats.clone();
-            drop(chats);
-            snapshot.persist(&state.directory, &peer_id);
-            let _ = state.events.send(FriendEvent::Chat {
-                peer: peer_id.clone(),
-                message,
-            });
-            Some(FriendMsg::ChatAck { unix })
+            if !state
+                .data
+                .read()
+                .expect("friends poisoned")
+                .is_friend(&peer_id)
+            {
+                None
+            } else {
+                // store + notify; ack
+                let mut chats = state.chats.write().expect("chats poisoned");
+                let id = chats.next_id;
+                chats.next_id += 1;
+                let message = ChatMessage {
+                    id,
+                    peer: peer_id.clone(),
+                    from_me: false,
+                    text: text.clone(),
+                    unix,
+                };
+                let peer_messages = {
+                    let entry = chats.messages.entry(peer_id.clone()).or_default();
+                    entry.push(message.clone());
+                    entry.clone()
+                };
+                *chats.unread.entry(peer_id.clone()).or_default() += 1;
+                drop(chats);
+                ChatStore::persist_peer(&state.directory, &peer_id, &peer_messages);
+                let _ = state.events.send(FriendEvent::Chat {
+                    peer: peer_id.clone(),
+                    message,
+                });
+                Some(FriendMsg::ChatAck { unix })
+            }
         }
         FriendMsg::WorldInvite { code, name, world } => {
-            if let Ok(mut data) = state.data.write()
-                && let Some(friend) = data.friends.iter_mut().find(|f| f.id == peer_id)
-            {
-                friend.presence = Presence::InGame;
+            let is_friend = {
+                let mut data = state.data.write().expect("friends poisoned");
+                if let Some(friend) = data.friends.iter_mut().find(|f| f.id == peer_id) {
+                    friend.presence = Presence::InGame;
+                    true
+                } else {
+                    false
+                }
+            };
+            if is_friend {
+                let _ = state.events.send(FriendEvent::WorldInvite {
+                    peer: peer_id,
+                    name,
+                    world,
+                    code,
+                    unix: unix_now(),
+                });
             }
-            let _ = state.events.send(FriendEvent::WorldInvite {
-                peer: peer_id,
-                name,
-                world,
-                code,
-                unix: unix_now(),
-            });
             None
         }
         FriendMsg::WorldInviteRevoked => {
-            let _ = state
-                .events
-                .send(FriendEvent::WorldInviteRevoked { peer: peer_id });
+            if state
+                .data
+                .read()
+                .expect("friends poisoned")
+                .is_friend(&peer_id)
+            {
+                let _ = state
+                    .events
+                    .send(FriendEvent::WorldInviteRevoked { peer: peer_id });
+            }
             None
         }
         FriendMsg::WorldInviteMeta(setup) => {
-            let _ = state.events.send(FriendEvent::WorldInviteMeta {
-                peer: peer_id,
-                setup,
-            });
+            if state
+                .data
+                .read()
+                .expect("friends poisoned")
+                .is_friend(&peer_id)
+            {
+                let _ = state.events.send(FriendEvent::WorldInviteMeta {
+                    peer: peer_id,
+                    setup,
+                });
+            }
             None
         }
         FriendMsg::ProfileSkin {
@@ -689,8 +826,22 @@ async fn handle_stream(
             slim,
             png_bytes,
         } => {
-            if png_bytes.len() <= crate::skin::MAX_SHARED_SKIN_BYTES
-                && crate::launcher::valid_username(mc_username.trim())
+            let trimmed_mc = mc_username.trim();
+            let own_name = state.own_name.read().expect("name poisoned").clone();
+            let allowed_user = {
+                let data = state.data.read().expect("friends poisoned");
+                data.is_friend(&peer_id)
+                    && !trimmed_mc.is_empty()
+                    && !trimmed_mc.eq_ignore_ascii_case(own_name.trim())
+                    && !data.friends.iter().any(|f| {
+                        f.id != peer_id
+                            && !f.mc_username.trim().is_empty()
+                            && f.mc_username.trim().eq_ignore_ascii_case(trimmed_mc)
+                    })
+            };
+            if allowed_user
+                && png_bytes.len() <= crate::skin::MAX_SHARED_SKIN_BYTES
+                && crate::launcher::valid_username(trimmed_mc)
                 && crate::skin::validate_skin_png_bytes(&png_bytes).is_ok()
             {
                 let _ = state.events.send(FriendEvent::SkinReceived {
@@ -771,12 +922,17 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+const PRESENCE_TIMEOUT: Duration = Duration::from_secs(4);
+const PRESENCE_IDLE_INTERVAL: Duration = Duration::from_secs(15);
+const PRESENCE_IN_GAME_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_CONCURRENT_PRESENCE_PROBES: usize = 6;
+
 async fn presence_of(endpoint: &Endpoint, id: &str) -> Presence {
     let Ok(parsed) = id.parse::<iroh::EndpointId>() else {
         return Presence::Offline;
     };
     match tokio::time::timeout(
-        TIMEOUT,
+        PRESENCE_TIMEOUT,
         send_to(
             endpoint,
             EndpointAddr::new(parsed),
@@ -801,11 +957,25 @@ async fn presence_of(endpoint: &Endpoint, id: &str) -> Presence {
 async fn presence_loop(
     endpoint: Endpoint,
     data: Arc<RwLock<FriendsData>>,
+    in_game: Arc<RwLock<bool>>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
     events: mpsc::UnboundedSender<FriendEvent>,
 ) {
-    let mut tick = tokio::time::interval(Duration::from_secs(10));
     loop {
-        tick.tick().await;
+        let interval = if *in_game.read().expect("in_game poisoned") {
+            PRESENCE_IN_GAME_INTERVAL
+        } else {
+            PRESENCE_IDLE_INTERVAL
+        };
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(interval) => {}
+        }
+
         let ids: Vec<String> = data
             .read()
             .expect("friends poisoned")
@@ -813,15 +983,36 @@ async fn presence_loop(
             .iter()
             .map(|f| f.id.clone())
             .collect();
+        if ids.is_empty() {
+            continue;
+        }
+
         let mut changed = false;
-        for id in ids {
-            let presence = presence_of(&endpoint, &id).await;
-            let mut guard = data.write().expect("friends poisoned");
-            if let Some(friend) = guard.friends.iter_mut().find(|f| f.id == id)
-                && friend.presence != presence
-            {
-                friend.presence = presence;
-                changed = true;
+        let mut pending = ids.into_iter();
+        let mut probes = tokio::task::JoinSet::new();
+        for id in pending.by_ref().take(MAX_CONCURRENT_PRESENCE_PROBES) {
+            let ep = endpoint.clone();
+            probes.spawn(async move {
+                let presence = presence_of(&ep, &id).await;
+                (id, presence)
+            });
+        }
+        while let Some(res) = probes.join_next().await {
+            if let Ok((id, presence)) = res {
+                let mut guard = data.write().expect("friends poisoned");
+                if let Some(friend) = guard.friends.iter_mut().find(|f| f.id == id)
+                    && friend.presence != presence
+                {
+                    friend.presence = presence;
+                    changed = true;
+                }
+            }
+            if let Some(next_id) = pending.next() {
+                let ep = endpoint.clone();
+                probes.spawn(async move {
+                    let presence = presence_of(&ep, &next_id).await;
+                    (next_id, presence)
+                });
             }
         }
         if changed {
@@ -1055,6 +1246,56 @@ mod e2e_tests {
             _ => unreachable!(),
         }
         backend_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ignores_unsolicited_accept_and_chat_from_non_friends() -> Result<()> {
+        let (alice, _alice_rx, _a) = local_service("Alice").await?;
+        let (stranger, _stranger_rx, _s) = local_service("Stranger").await?;
+
+        let mut alice_addr = alice.my_addr();
+        if let Some(port) = alice
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(SocketAddr::is_ipv4)
+            .map(|a| a.port())
+        {
+            alice_addr = iroh::EndpointAddr::new(alice.endpoint.id())
+                .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        }
+
+        // Unsolicited Accept must not add Stranger to Alice's friends list.
+        let _ = send_to(
+            &stranger.endpoint,
+            alice_addr.clone(),
+            FriendMsg::Accept {
+                name: "Stranger".to_owned(),
+                mc_username: "StrangerMC".to_owned(),
+            },
+        )
+        .await;
+        // Unsolicited Chat must not be stored for non-friends.
+        let _ = send_to(
+            &stranger.endpoint,
+            alice_addr,
+            FriendMsg::Chat {
+                text: "spam".to_owned(),
+                unix: unix_now(),
+            },
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(
+            !alice
+                .data
+                .read()
+                .expect("poisoned")
+                .is_friend(&stranger.id_string())
+        );
+        assert!(alice.messages(&stranger.id_string()).is_empty());
         Ok(())
     }
 }

@@ -26,6 +26,7 @@ mod content;
 mod dashboard;
 mod first_run;
 mod friends;
+mod friends_page;
 mod i18n;
 mod instances;
 mod invites_page;
@@ -54,9 +55,8 @@ use eframe::egui::{
 use launcher::{LaunchMode, Profile, valid_address};
 use setup_page::{Event as SetupEvent, SetupPage};
 use tokio::{runtime::Runtime, sync::oneshot};
-use world_page::{Event as WorldEvent, QuickAction, WorldPage};
+use world_page::{Event as WorldEvent, WorldPage};
 
-const TEXT: Color32 = theme::TEXT;
 const MUTED: Color32 = theme::MUTED;
 const PRIMARY: Color32 = theme::ACCENT;
 const ERROR: Color32 = theme::ERROR;
@@ -192,11 +192,26 @@ impl Page {
         }
     }
 
+    /// Short 1-line subtitle under the page title so every page is self-explanatory.
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::Play => "Launch your setups, modpacks, and recent worlds",
+            Self::Mods => "Browse Modrinth and manage mods for your active setup",
+            Self::Worlds => "Host a private co-op world or join with an invite code",
+            Self::Invites => "Live world invites from your Nebula friends",
+            Self::Friends => {
+                "Connect with friends peer-to-peer to chat and 1-click invite to worlds"
+            }
+            Self::Console => "Live Minecraft output and crash diagnostics",
+            Self::Settings => "Appearance, profiles, skins, memory, and updates",
+        }
+    }
+
     /// Header search placeholder, matching the page.
     fn search_hint(self) -> &'static str {
         match self {
             Self::Play => "Find a world or setup",
-            Self::Mods => "Filter mods & modpacks",
+            Self::Mods => "Use Modrinth search below",
             Self::Worlds => "Find a world",
             Self::Invites => "Filter live invites",
             Self::Friends => "Search friends",
@@ -232,6 +247,9 @@ struct Nebula {
     friend_name: String,
     friend_add: String,
     friend_mc: String,
+    friends_page_state: friends_page::FriendsPageState,
+    friend_add_tx: tokio::sync::mpsc::UnboundedSender<Result<(), String>>,
+    friend_add_rx: tokio::sync::mpsc::UnboundedReceiver<Result<(), String>>,
     chat_open: Option<String>,
     chat_input: String,
     typing: std::collections::HashMap<String, std::time::Instant>,
@@ -293,9 +311,13 @@ impl Nebula {
         let friends_dir = paths::friends_dir();
         let identity = friends::identity::Identity::load_or_create(&friends_dir).ok();
 
-        // build tokio runtime, then start friends service
+        // Build tokio runtime with enough workers so P2P game tunnel traffic isn't
+        // starved by background downloads, friend presence probes, or skin sync.
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4);
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(worker_threads)
             .enable_all()
             .build()?;
         let own_name = profile.offline.username.trim().to_owned();
@@ -324,6 +346,7 @@ impl Nebula {
         }
 
         let (invite_send_tx, invite_send_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (friend_add_tx, friend_add_rx) = tokio::sync::mpsc::unbounded_channel();
         let start_page = match std::env::var("NEBULA_PAGE").ok().as_deref() {
             Some("worlds") => Page::Worlds,
             Some("invites") => Page::Invites,
@@ -357,6 +380,9 @@ impl Nebula {
             friend_name: String::new(),
             friend_add: String::new(),
             friend_mc: String::new(),
+            friends_page_state: friends_page::FriendsPageState::default(),
+            friend_add_tx,
+            friend_add_rx,
             chat_open: None,
             chat_input: String::new(),
             typing: std::collections::HashMap::new(),
@@ -423,7 +449,7 @@ impl Nebula {
                 let label = if self.editing.is_some() {
                     "Save address"
                 } else {
-                    "Add friend"
+                    "Save server"
                 };
                 if ui.add(primary_button(label)).clicked() {
                     self.save_friend();
@@ -515,13 +541,14 @@ impl Nebula {
         }
     }
 
-    /// Open the chat drawer with a friend (quick chat).
+    /// Open the chat panel with a friend on the Friends page.
     pub fn open_chat_with(&mut self, id: &str) {
         if let Some(service) = &self.friends_service {
             service.mark_read(id);
         }
         self.chat_open = Some(id.to_owned());
         self.chat_input.clear();
+        self.navigate(Page::Friends);
     }
 
     /// Send a world invite to a friend, reusing the private-world flow.
@@ -947,7 +974,40 @@ impl Nebula {
         else {
             return;
         };
-        // Prefer an exact pack/instance name match, then any matching MC version + loader.
+        self.profile.mode = LaunchMode::Offline;
+        // 1) If the invite specifies a Modrinth modpack project ID, prefer an installed matching pack.
+        if let Some(pid) = info.pack_project_id.as_deref()
+            && let Some(pack) = self
+                .mods
+                .packs()
+                .iter()
+                .filter(|p| {
+                    p.modrinth_project_id.as_deref() == Some(pid)
+                        && p.mc_version.eq_ignore_ascii_case(&info.mc_version)
+                        && p.effective_loader()
+                            .label()
+                            .eq_ignore_ascii_case(&info.loader)
+                })
+                .max_by_key(|p| {
+                    info.pack_name
+                        .as_deref()
+                        .is_some_and(|name| p.name.eq_ignore_ascii_case(name))
+                        as u8
+                })
+        {
+            self.profile.active_pack = Some(pack.id.clone());
+            self.profile.active_instance = None;
+            let msg = format!(
+                "Switched to {} ({} · {}).",
+                pack.name,
+                pack.mc_version,
+                pack.effective_loader().label()
+            );
+            self.set_message(msg.clone(), false);
+            self.toast(msg);
+            return;
+        }
+        // 2) Otherwise prefer an isolated instance matching MC version + loader (and pack name if given).
         if let Some(inst) = self
             .instances
             .instances
@@ -974,34 +1034,21 @@ impl Nebula {
             self.toast(msg);
             return;
         }
+        // 3) Otherwise check any installed modpack matching MC version + loader.
         if let Some(pack) = self
             .mods
             .packs()
             .iter()
             .filter(|p| {
-                let id_match = info
-                    .pack_project_id
-                    .as_deref()
-                    .is_some_and(|pid| p.modrinth_project_id.as_deref() == Some(pid));
-                id_match
-                    || (p.mc_version.eq_ignore_ascii_case(&info.mc_version)
-                        && p.effective_loader()
-                            .label()
-                            .eq_ignore_ascii_case(&info.loader))
+                p.mc_version.eq_ignore_ascii_case(&info.mc_version)
+                    && p.effective_loader()
+                        .label()
+                        .eq_ignore_ascii_case(&info.loader)
             })
             .max_by_key(|p| {
-                let id_score = info
-                    .pack_project_id
+                info.pack_name
                     .as_deref()
-                    .is_some_and(|pid| p.modrinth_project_id.as_deref() == Some(pid))
-                    as u8
-                    * 2;
-                let name_score = info
-                    .pack_name
-                    .as_deref()
-                    .is_some_and(|name| p.name.eq_ignore_ascii_case(name))
-                    as u8;
-                id_score + name_score
+                    .is_some_and(|name| p.name.eq_ignore_ascii_case(name)) as u8
             })
         {
             self.profile.active_pack = Some(pack.id.clone());
@@ -1049,12 +1096,14 @@ impl Nebula {
             );
             return;
         };
-        if let Some(existing) = self
-            .mods
-            .packs()
-            .iter()
-            .find(|p| p.modrinth_project_id.as_deref() == Some(project_id.as_str()))
-        {
+        if let Some(existing) = self.mods.packs().iter().find(|p| {
+            p.modrinth_project_id.as_deref() == Some(project_id.as_str())
+                && p.mc_version.eq_ignore_ascii_case(&info.mc_version)
+                && p.effective_loader()
+                    .label()
+                    .eq_ignore_ascii_case(&info.loader)
+        }) {
+            self.profile.mode = LaunchMode::Offline;
             self.profile.active_pack = Some(existing.id.clone());
             self.profile.active_instance = None;
             let msg = format!("Switched to installed modpack {}.", existing.name);
@@ -1115,369 +1164,249 @@ impl Nebula {
     }
 
     fn friends_page(&mut self, ui: &mut Ui) {
-        // Quick world actions are reachable from Friends too.
         let detected_port = self.detected_lan_port().map(|(port, _)| port);
-        let can_launch = self.can_launch();
-        let busy = self.setup.is_busy() || self.mods.is_busy();
-        if let Some(action) = self.worlds.show_quick(
-            ui,
-            &self.runtime,
-            &self.profile,
-            detected_port,
-            can_launch,
-            busy,
-        ) {
-            match action {
-                QuickAction::Share(port) => {
-                    self.worlds
-                        .share(&self.runtime, port, self.world_shelf.latest_name());
-                    self.set_message("Starting private sharing…".to_owned(), false);
-                }
-                QuickAction::FocusJoin => self.navigate(Page::Worlds),
+        let busy = self.setup.is_busy() || self.mods.is_busy() || self.worlds.is_busy();
+        let world_session_summary = self.worlds.session_summary();
+        let default_display_name = match self.profile.mode {
+            LaunchMode::Microsoft if !self.profile.microsoft_username.trim().is_empty() => {
+                self.profile.microsoft_username.trim().to_owned()
             }
-        }
-        ui.add_space(8.0);
-
-        let Some(service) = self.friends_service.clone() else {
-            theme::glass_card(ui, |ui| {
-                ui.label(RichText::new("Friends unavailable.").color(MUTED));
-            });
-            self.saved_addresses(ui);
-            return;
+            _ => self.profile.offline.username.trim().to_owned(),
         };
 
-        // own identity + invite
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Your profile").size(21.0).strong());
-            ui.label(
-                RichText::new("Share your friend ID or an invite to keep in touch.").color(MUTED),
-            );
-            ui.add_space(theme::SPACING);
-            ui.label(RichText::new("Your friend ID").color(MUTED));
-            ui.horizontal(|ui| {
-                let id = service.id_string();
-                ui.label(RichText::new(truncate_id(&id)).size(13.0));
-                if ui.button("Copy ID").clicked() {
-                    ui.ctx().copy_text(id);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.friend_name)
-                        .hint_text("Your name")
-                        .desired_width(160.0)
-                        .margin(Margin::symmetric(8, 6)),
-                );
-                if ui.button("Copy invite").clicked() {
-                    service.set_own_name(self.friend_name.trim());
-                    if let Ok(code) = service.friend_invite(self.friend_name.trim()) {
-                        ui.ctx().copy_text(code);
-                    }
-                }
-            });
-        });
-
-        ui.add_space(theme::SPACING * 2.0);
-
-        // add friend
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Add a friend").size(18.0).strong());
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.friend_add)
-                        .hint_text("Friend ID or nebula-friend1: invite")
-                        .desired_width(320.0)
-                        .margin(Margin::symmetric(8, 6))
-                        .char_limit(8300),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.friend_mc)
-                        .hint_text("Their Minecraft username")
-                        .desired_width(200.0)
-                        .margin(Margin::symmetric(8, 6))
-                        .char_limit(16),
-                );
-                let svc = service.clone();
-                let name = self.friend_name.clone();
-                let add = self.friend_add.trim().to_owned();
-                let mc = self.friend_mc.trim().to_owned();
-                if ui
-                    .add_enabled(!add.is_empty(), primary_button("Add friend"))
-                    .clicked()
-                {
-                    self.friend_add.clear();
-                    self.friend_mc.clear();
-                    self.runtime.spawn(async move {
-                        let _ = svc.add_friend(&add, &name, &mc).await;
-                    });
-                }
-            });
-        });
-
-        ui.add_space(theme::SPACING * 2.0);
-        self.friend_requests(ui, &service);
-        self.friends_list(ui, &service);
-
-        if let Some(peer) = self.chat_open.clone() {
-            self.chat_drawer(ui, &service, &peer);
-        }
-        self.saved_addresses(ui);
-    }
-
-    fn saved_addresses(&mut self, ui: &mut Ui) {
-        ui.add_space(10.0);
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            egui::CollapsingHeader::new("Saved world addresses").show(ui, |ui| {
-                self.friend_form(ui);
-                self.friend_list(ui);
-            });
-        });
-    }
-
-    fn friend_requests(
-        &mut self,
-        ui: &mut Ui,
-        service: &std::sync::Arc<friends::protocol::FriendsService>,
-    ) {
-        let incoming = {
-            service
-                .data
-                .read()
-                .expect("friends poisoned")
-                .incoming
-                .clone()
-        };
-        if incoming.is_empty() {
-            return;
-        }
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new("Friend requests").size(18.0).strong());
-            for request in incoming {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&request.name).strong());
-                    ui.label(
-                        RichText::new(truncate_id(&request.id))
-                            .color(MUTED)
-                            .size(12.0),
-                    );
-                    let svc = service.clone();
-                    let id = request.id.clone();
-                    if ui.add(primary_button("Accept")).clicked() {
-                        self.runtime.spawn(async move {
-                            let _ = svc.accept(&id).await;
-                        });
-                    }
-                    let svc = service.clone();
-                    let id = request.id.clone();
-                    if ui.button("Decline").clicked() {
-                        self.runtime.spawn(async move {
-                            let _ = svc.decline(&id).await;
-                        });
-                    }
-                });
-            }
-        });
-        ui.add_space(theme::SPACING * 2.0);
-    }
-
-    fn friends_list(
-        &mut self,
-        ui: &mut Ui,
-        service: &std::sync::Arc<friends::protocol::FriendsService>,
-    ) {
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Friends").size(18.0).strong());
-                let unread = service.total_unread();
-                if unread > 0 {
-                    ui.label(RichText::new(format!("{unread} unread")).color(theme::ACCENT_ICON));
-                }
-            });
-            let friends = {
-                let mut data = service.data.read().expect("friends poisoned").clone();
+        let service = self.friends_service.clone();
+        let (friend_id, incoming, friends, messages, unread_counts, total_unread) =
+            if let Some(svc) = &service {
+                let mut data = svc.data.read().expect("friends poisoned").clone();
                 data.online_first();
-                data.friends
+                let mut unread_counts = std::collections::HashMap::new();
+                for f in &data.friends {
+                    let count = svc.unread(&f.id);
+                    if count > 0 {
+                        unread_counts.insert(f.id.clone(), count);
+                    }
+                }
+                let messages = self
+                    .chat_open
+                    .as_deref()
+                    .map(|peer| svc.messages(peer))
+                    .unwrap_or_default();
+                (
+                    Some(svc.id_string()),
+                    data.incoming,
+                    data.friends,
+                    messages,
+                    unread_counts,
+                    svc.total_unread(),
+                )
+            } else {
+                (
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::HashMap::new(),
+                    0,
+                )
             };
-            let filter = self.world_search.trim().to_ascii_lowercase();
-            let friends: Vec<_> = friends
-                .into_iter()
-                .filter(|f| {
-                    filter.is_empty()
-                        || f.name.to_ascii_lowercase().contains(&filter)
-                        || f.mc_username.to_ascii_lowercase().contains(&filter)
-                })
-                .collect();
-            if friends.is_empty() {
-                ui.label(RichText::new("No friends yet. Add one above.").color(MUTED));
-            }
-            for friend in friends {
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    // presence dot
-                    let (dot, color) = match friend.presence {
-                        friends::model::Presence::InGame => ("●", Color32::from_rgb(120, 220, 160)),
-                        friends::model::Presence::Online => ("●", Color32::from_rgb(120, 200, 255)),
-                        friends::model::Presence::Offline => ("○", MUTED),
-                    };
-                    ui.label(RichText::new(dot).color(color));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&friend.name).strong());
-                        ui.label(
-                            RichText::new(friend.presence.label())
-                                .color(MUTED)
-                                .size(12.0),
-                        );
-                    });
-                    let unread = service.unread(&friend.id);
-                    if unread > 0 {
-                        ui.label(RichText::new(format!("{unread}")).color(theme::ACCENT_ICON));
-                    }
-                    let svc = service.clone();
-                    let id = friend.id.clone();
-                    if ui.button("Chat").clicked() {
-                        svc.mark_read(&id);
-                        self.chat_open = Some(id);
-                        self.chat_input.clear();
-                    }
-                    // Invite to my world: send a Nebula world invite to their invite box.
-                    let can_invite = self.worlds.is_sharing();
-                    let id = friend.id.clone();
-                    let mc_name = if friend.mc_username.trim().is_empty() {
-                        friend.name.clone()
-                    } else {
-                        friend.mc_username.clone()
-                    };
-                    let invite_ready = can_invite && launcher::valid_username(&mc_name);
-                    let already_invited = can_invite && self.invited_peers.contains_key(&friend.id);
-                    let invite_label = if already_invited {
-                        "Invite again"
-                    } else {
-                        "Invite to my world"
-                    };
-                    if ui
-                        .add_enabled(invite_ready, Button::new(invite_label))
-                        .on_disabled_hover_text(
-                            "Start hosting and check your friend's Minecraft username.",
-                        )
-                        .clicked()
-                    {
-                        self.invite_friend_to_world(&id);
-                    }
-                    let svc = service.clone();
-                    let id = friend.id.clone();
-                    if ui.button("Remove").clicked() {
-                        svc.data
-                            .write()
-                            .expect("friends poisoned")
-                            .remove_friend(&id);
-                        let _ = svc
-                            .data
-                            .read()
-                            .expect("friends poisoned")
-                            .clone()
-                            .save(&self.friends_dir);
-                    }
-                });
-            }
+
+        let left_w = friends_page::left_column_width(ui.available_width());
+        let action = friends_page::show(
+            ui,
+            &mut self.friends_page_state,
+            friends_page::FriendsView {
+                friend_id,
+                incoming: &incoming,
+                friends: &friends,
+                messages: &messages,
+                unread_counts: &unread_counts,
+                total_unread,
+                skin_head: self.skin_preview.head.as_ref(),
+                default_display_name: &default_display_name,
+                search: &self.world_search,
+                is_sharing: self.worlds.is_sharing(),
+                is_guest_connected: self.worlds.is_guest_connected(),
+                world_session_summary: &world_session_summary,
+                detected_lan_port: detected_port,
+                invited_peers: &self.invited_peers,
+                typing_peers: &self.typing,
+                live_invite_count: self.live_invites.len(),
+                busy,
+                friend_name: &mut self.friend_name,
+                friend_add: &mut self.friend_add,
+                friend_mc: &mut self.friend_mc,
+                chat_open: &mut self.chat_open,
+                chat_input: &mut self.chat_input,
+            },
+        );
+
+        if let Some(action) = action {
+            self.handle_friends_action(ui.ctx(), action, service);
+        }
+
+        ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_max_width(left_w);
+            ui.set_width(left_w);
+            self.saved_addresses(ui);
         });
     }
 
-    fn chat_drawer(
+    fn handle_friends_action(
         &mut self,
-        ui: &mut Ui,
-        service: &std::sync::Arc<friends::protocol::FriendsService>,
-        peer: &str,
+        ctx: &Context,
+        action: friends_page::FriendsAction,
+        service: Option<std::sync::Arc<friends::protocol::FriendsService>>,
     ) {
-        ui.add_space(theme::SPACING * 2.0);
-        theme::glass_card(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("Chat · {}", truncate_id(peer)))
-                        .size(16.0)
-                        .strong(),
-                );
-                if ui.button("Close").clicked() {
-                    self.chat_open = None;
+        use friends_page::FriendsAction::*;
+        match action {
+            CopyFriendCode(name) => {
+                if let Some(svc) = service {
+                    svc.set_own_name(name.trim());
+                    match svc.friend_invite(name.trim()) {
+                        Ok(code) => {
+                            ctx.copy_text(code);
+                            self.set_message(
+                                "Friend Code copied — send it to a friend to connect.".to_owned(),
+                                false,
+                            );
+                        }
+                        Err(err) => self.set_message(err.to_string(), true),
+                    }
                 }
-            });
-            ui.separator();
-            let messages = service.messages(peer);
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    for message in &messages {
-                        let (align, color) = if message.from_me {
-                            (egui::Align::Max, theme::GLASS_ELEVATED)
-                        } else {
-                            (egui::Align::Min, theme::GLASS)
-                        };
-                        ui.with_layout(egui::Layout::top_down(align), |ui| {
-                            egui::Frame::new()
-                                .fill(color)
-                                .corner_radius(12.0)
-                                .inner_margin(Margin::symmetric(8, 5))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(&message.text).color(TEXT));
-                                    ui.label(
-                                        RichText::new(friends::protocol::format_time(message.unix))
-                                            .color(MUTED)
-                                            .size(10.0),
-                                    );
-                                });
-                        });
-                    }
-                    if messages.is_empty() {
-                        ui.label(RichText::new("No messages yet.").color(MUTED));
-                    }
-                });
-            ui.separator();
-            let typing = self
-                .typing
-                .get(peer)
-                .map(|t| t.elapsed().as_secs() < 4)
-                .unwrap_or(false);
-            if typing {
-                ui.label(
-                    RichText::new(format!("{} is typing…", truncate_id(peer)))
-                        .color(MUTED)
-                        .size(12.0),
-                );
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(500));
             }
-            ui.horizontal(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.chat_input)
-                        .hint_text("Message…")
-                        .desired_width(280.0)
-                        .margin(Margin::symmetric(8, 6)),
-                );
-                if response.changed() && !self.chat_input.trim().is_empty() {
-                    let svc = service.clone();
-                    let peer = peer.to_owned();
+            CopyFriendId(id) => {
+                ctx.copy_text(id);
+                self.set_message("Friend ID copied.".to_owned(), false);
+            }
+            AddFriend {
+                code_or_id,
+                own_name,
+                mc_username,
+            } => {
+                if let Some(svc) = service {
+                    svc.set_own_name(own_name.trim());
+                    let tx = self.friend_add_tx.clone();
+                    let egui_ctx = self.egui_ctx.clone();
+                    self.set_message("Sending friend request…".to_owned(), false);
+                    self.runtime.spawn(async move {
+                        let res = svc
+                            .add_friend(&code_or_id, &own_name, &mc_username)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(res);
+                        if let Some(egui_ctx) = egui_ctx {
+                            egui_ctx.request_repaint();
+                        }
+                    });
+                }
+            }
+            AcceptRequest(id) => {
+                if let Some(svc) = service {
+                    self.runtime.spawn(async move {
+                        let _ = svc.accept(&id).await;
+                    });
+                }
+            }
+            DeclineRequest(id) => {
+                if let Some(svc) = service {
+                    self.runtime.spawn(async move {
+                        let _ = svc.decline(&id).await;
+                    });
+                }
+            }
+            OpenChat(id) => {
+                if let Some(svc) = service {
+                    svc.mark_read(&id);
+                }
+                self.chat_open = Some(id);
+                self.chat_input.clear();
+            }
+            CloseChat => {
+                self.chat_open = None;
+            }
+            SendTyping(peer) => {
+                if let Some(svc) = service {
                     self.runtime.spawn(async move {
                         svc.send_typing(&peer).await;
                     });
                 }
-                let send = ui.add(primary_button("Send")).clicked()
-                    || (response.lost_focus()
-                        && ui.ctx().input(|i| i.key_pressed(egui::Key::Enter)));
-                if send && !self.chat_input.trim().is_empty() {
-                    let text = self.chat_input.trim().to_owned();
-                    self.chat_input.clear();
-                    let svc = service.clone();
-                    let peer = peer.to_owned();
+            }
+            SendChat { peer, text } => {
+                if let Some(svc) = service {
                     self.runtime.spawn(async move {
                         let _ = svc.send_chat(&peer, &text).await;
                     });
                 }
+            }
+            InviteToWorld(id) => {
+                self.invite_friend_to_world(&id);
+            }
+            UpdateFriendMcName { peer, mc_username } => {
+                if let Some(svc) = service {
+                    {
+                        let mut data = svc.data.write().expect("friends poisoned");
+                        if let Some(friend) = data.friends.iter_mut().find(|f| f.id == peer) {
+                            friend.mc_username = mc_username.clone();
+                        }
+                    }
+                    let snapshot = svc.data.read().expect("friends poisoned").clone();
+                    let _ = snapshot.save(&self.friends_dir);
+                    self.set_message(
+                        format!("Updated Minecraft username to {mc_username}."),
+                        false,
+                    );
+                }
+            }
+            RemoveFriend(id) => {
+                if let Some(svc) = service {
+                    svc.data
+                        .write()
+                        .expect("friends poisoned")
+                        .remove_friend(&id);
+                    let _ = svc
+                        .data
+                        .read()
+                        .expect("friends poisoned")
+                        .clone()
+                        .save(&self.friends_dir);
+                    if self.chat_open.as_deref() == Some(id.as_str()) {
+                        self.chat_open = None;
+                    }
+                }
+            }
+            ShareLanWorld(port) => {
+                self.worlds
+                    .share(&self.runtime, port, self.world_shelf.latest_name());
+                self.set_message("Starting private sharing…".to_owned(), false);
+            }
+            StopSharing => {
+                self.worlds.stop_sharing();
+                self.set_message("Sharing stopped. All invite codes ended.".to_owned(), false);
+            }
+            DisconnectGuest => {
+                self.worlds.disconnect();
+                self.set_message("Disconnected from your friend.".to_owned(), false);
+            }
+            OpenWorlds => self.navigate(Page::Worlds),
+            OpenInvites => self.navigate(Page::Invites),
+        }
+    }
+
+    fn saved_addresses(&mut self, ui: &mut Ui) {
+        ui.add_space(12.0);
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::CollapsingHeader::new("Saved server addresses").show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Optional: save a regular multiplayer server IP (e.g. play.example.net:25565) for quick joining.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
+                ui.add_space(4.0);
+                self.friend_form(ui);
+                self.friend_list(ui);
             });
         });
     }
@@ -1704,12 +1633,25 @@ impl Nebula {
                             {
                                 let secret = identity.secret_key();
                                 let dir = self.friends_dir.clone();
-                                let own_name = self.profile.offline.username.trim().to_owned();
-                                if let Ok((service, receiver)) = self.runtime.block_on(
+                                let own_name = if !self.friend_name.trim().is_empty() {
+                                    self.friend_name.trim().to_owned()
+                                } else {
+                                    self.profile.offline.username.trim().to_owned()
+                                };
+                                match self.runtime.block_on(
                                     friends::protocol::FriendsService::start(secret, dir, own_name),
                                 ) {
-                                    self.friends_service = Some(std::sync::Arc::new(service));
-                                    self.friend_events = receiver;
+                                    Ok((service, receiver)) => {
+                                        self.friends_service = Some(std::sync::Arc::new(service));
+                                        self.friend_events = receiver;
+                                    }
+                                    Err(err) => {
+                                        self.profile.friends_enabled = false;
+                                        self.set_message(
+                                            format!("Could not start Nebula Friends: {err:#}"),
+                                            true,
+                                        );
+                                    }
                                 }
                             }
                         } else {
@@ -1888,7 +1830,12 @@ impl Nebula {
             return;
         };
         match receiver.try_recv() {
-            Ok(Ok(info)) => self.update_available = info,
+            Ok(Ok(info)) => {
+                if self.update_available.as_ref().map(|u| &u.tag) != info.as_ref().map(|u| &u.tag) {
+                    self.verified_update_path = None;
+                }
+                self.update_available = info;
+            }
             Ok(Err(error)) => tracing::debug!(%error, "Update check failed"),
             Err(oneshot::error::TryRecvError::Empty) => return,
             Err(oneshot::error::TryRecvError::Closed) => {}
@@ -1976,6 +1923,8 @@ impl Nebula {
         let client = match reqwest::Client::builder()
             .https_only(true)
             .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(180))
             .build()
         {
             Ok(c) => c,
@@ -2028,6 +1977,12 @@ impl Nebula {
             ..Default::default()
         };
         self.profile.first_run_complete = false;
+        self.first_run = first_run::FirstRun::new();
+        self.editing = None;
+        self.name.clear();
+        self.address.clear();
+        self.chat_open = None;
+        self.chat_input.clear();
         self.page = Page::Play;
         self.child = None;
         self.message = None;
@@ -2039,6 +1994,7 @@ impl Nebula {
             && !self.setup.is_busy()
             && !self.mods.is_busy()
             && !self.instances.is_busy()
+            && !self.worlds.is_busy()
             && if let Some(inst) = self.active_instance() {
                 launcher::valid_username(self.profile.offline.username.trim())
                     && !inst.needs_install(&self.instances.root)
@@ -2352,6 +2308,20 @@ impl Nebula {
             repaint = true;
             self.friend_event(event);
         }
+        while let Ok(result) = self.friend_add_rx.try_recv() {
+            repaint = true;
+            match result {
+                Ok(()) => {
+                    self.friends_page_state.add_error = None;
+                    self.message = Some(("Friend added & request sent!".to_owned(), false));
+                    self.toast("Friend added & request sent".to_owned());
+                }
+                Err(error) => {
+                    self.friends_page_state.add_error = Some(error.clone());
+                    self.message = Some((error, true));
+                }
+            }
+        }
         while let Ok((friend_name, result)) = self.invite_send_rx.try_recv() {
             repaint = true;
             match result {
@@ -2385,8 +2355,27 @@ impl Nebula {
             }
             Chat { peer, message } => {
                 if !message.from_me {
-                    let who = truncate_id(&peer);
-                    self.toast(format!("New message from {who}"));
+                    let chat_visible = self.page == Page::Friends
+                        && self.chat_open.as_deref() == Some(peer.as_str());
+                    if chat_visible {
+                        if let Some(svc) = &self.friends_service {
+                            svc.mark_read(&peer);
+                        }
+                    } else {
+                        let who = self
+                            .friends_service
+                            .as_ref()
+                            .and_then(|s| {
+                                s.data.read().ok().and_then(|d| {
+                                    d.friends
+                                        .iter()
+                                        .find(|f| f.id == peer)
+                                        .map(|f| f.name.clone())
+                                })
+                            })
+                            .unwrap_or_else(|| truncate_id(&peer));
+                        self.toast(format!("New message from {who}"));
+                    }
                 }
             }
             WorldInvite {
@@ -2490,7 +2479,10 @@ impl Nebula {
                 slim,
                 png_bytes,
             } => {
-                if let Some(server) = &self.skin_server {
+                let is_self_name = mc_username
+                    .trim()
+                    .eq_ignore_ascii_case(self.profile.offline.username.trim());
+                if !is_self_name && let Some(server) = &self.skin_server {
                     if let Err(err) = server.set_friend_skin(&mc_username, png_bytes, slim) {
                         tracing::warn!(peer = %peer, error = %err, "Ignored invalid friend skin");
                     } else {
@@ -2805,9 +2797,7 @@ impl Nebula {
                 self.child = None;
                 self.auto_hosted_port = None;
                 self.console_buf.clear_lan_port();
-                if self.profile.mode == LaunchMode::Offline || !status.success() {
-                    self.worlds.disconnect();
-                }
+                self.worlds.disconnect();
                 if !status.success() {
                     let exit_str = console::format_exit_code(status);
                     let snapshot = self.console_buf.snapshot();
@@ -2901,7 +2891,12 @@ impl eframe::App for Nebula {
             }
         }
         if let Some(service) = &self.friends_service {
-            let name = self.profile.offline.username.trim();
+            let custom = self.friend_name.trim();
+            let name = if !custom.is_empty() {
+                custom
+            } else {
+                self.profile.offline.username.trim()
+            };
             if !name.is_empty() {
                 service.set_own_name(name);
             }
@@ -3030,12 +3025,20 @@ impl eframe::App for Nebula {
                                             .active_pack()
                                             .and_then(|p| p.modrinth_project_id.clone());
                                         let available_setups = self.available_setup_tags();
-                                        let installed_pack_projects: Vec<String> = self
-                                            .mods
-                                            .packs()
-                                            .iter()
-                                            .filter_map(|p| p.modrinth_project_id.clone())
-                                            .collect();
+                                        let installed_pack_projects: Vec<(String, String, String)> =
+                                            self.mods
+                                                .packs()
+                                                .iter()
+                                                .filter_map(|p| {
+                                                    p.modrinth_project_id.clone().map(|pid| {
+                                                        (
+                                                            pid,
+                                                            p.mc_version.clone(),
+                                                            p.effective_loader().label().to_owned(),
+                                                        )
+                                                    })
+                                                })
+                                                .collect();
                                         if let Some(action) = invites_page::show(
                                             ui,
                                             invites_page::InvitesView {
@@ -3153,6 +3156,7 @@ impl eframe::App for Nebula {
                     if let Some((pack_id, pack_name)) = self.mods.take_last_installed_pack()
                         && let Some(peer) = self.pending_invite_pack_peer.take()
                     {
+                        self.profile.mode = LaunchMode::Offline;
                         self.profile.active_pack = Some(pack_id);
                         self.profile.active_instance = None;
                         self.navigate(Page::Invites);

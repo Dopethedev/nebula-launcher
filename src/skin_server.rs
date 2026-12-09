@@ -121,16 +121,22 @@ impl SkinServer {
             reg.by_name.remove(&key);
             return;
         }
-        if let Ok(png_bytes) = skin::read_validated_skin_png(Path::new(skin_path.trim())) {
-            reg.by_name.insert(key, uuid.clone());
-            reg.by_uuid.insert(
-                uuid,
-                StoredSkin {
-                    name: name.to_owned(),
-                    png_bytes,
-                    slim,
-                },
-            );
+        match skin::read_validated_skin_png(Path::new(skin_path.trim())) {
+            Ok(png_bytes) => {
+                reg.by_name.insert(key, uuid.clone());
+                reg.by_uuid.insert(
+                    uuid,
+                    StoredSkin {
+                        name: name.to_owned(),
+                        png_bytes,
+                        slim,
+                    },
+                );
+            }
+            Err(_) => {
+                reg.by_uuid.remove(&uuid);
+                reg.by_name.remove(&key);
+            }
         }
     }
 
@@ -266,7 +272,8 @@ async fn handle_connection(
         ("GET", p) if p.starts_with("/session/minecraft/profile/") => {
             let raw_uuid = p
                 .trim_start_matches("/session/minecraft/profile/")
-                .replace('-', "");
+                .replace('-', "")
+                .to_ascii_lowercase();
             if !is_hex_uuid(&raw_uuid) {
                 write_response(&mut stream, "204 No Content", "application/json", b"").await?;
                 return Ok(());
@@ -297,7 +304,7 @@ async fn handle_connection(
             let uuid = p
                 .trim_start_matches("/nebula-skin/")
                 .trim_end_matches(".png")
-                .to_owned();
+                .to_ascii_lowercase();
             let png = {
                 let reg = state.read().unwrap_or_else(PoisonError::into_inner);
                 reg.by_uuid.get(&uuid).map(|s| s.png_bytes.clone())
@@ -359,7 +366,9 @@ fn is_hex_uuid(s: &str) -> bool {
 
 fn query_param(query: &str, key: &str) -> Option<String> {
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == key {
             return Some(percent_decode(v));
         }
@@ -466,8 +475,47 @@ mod tests {
                 .send()
                 .await?;
             assert_eq!(denied.status().as_u16(), 204);
+
+            // Valueless query params before username= must not break parsing.
+            let joined_with_flag = client
+                .get(format!(
+                    "{base}/session/minecraft/hasJoined?flag&username=Alice&serverId=abc"
+                ))
+                .send()
+                .await?;
+            assert_eq!(joined_with_flag.status().as_u16(), 200);
+
+            // Uppercase UUID hex lookup must match lowercase stored entry.
+            let upper_uuid = uuid.to_ascii_uppercase();
+            let prof_upper = client
+                .get(format!("{base}/session/minecraft/profile/{upper_uuid}"))
+                .send()
+                .await?;
+            assert_eq!(prof_upper.status().as_u16(), 200);
             Ok::<_, anyhow::Error>(())
         })?;
+        // Setting an invalid/missing skin path clears a previously loaded self skin.
+        let dir = tempfile::tempdir()?;
+        let valid_path = dir.path().join("skin.png");
+        std::fs::write(&valid_path, &png)?;
+        server.set_self_skin("SelfUser", &valid_path.display().to_string(), false);
+        assert!(
+            server
+                .state
+                .read()
+                .unwrap()
+                .by_name
+                .contains_key("selfuser")
+        );
+        server.set_self_skin("SelfUser", "/nonexistent/skin.png", false);
+        assert!(
+            !server
+                .state
+                .read()
+                .unwrap()
+                .by_name
+                .contains_key("selfuser")
+        );
         Ok(())
     }
 }

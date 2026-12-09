@@ -143,8 +143,19 @@ struct Asset {
     size: u64,
 }
 
+#[cfg(test)]
 pub async fn install(
     root: PathBuf,
+    edition: Edition,
+    import: Option<ImportSource>,
+    progress: watch::Sender<Progress>,
+) -> Result<Installed> {
+    install_with_game_dir(root, None, edition, import, progress).await
+}
+
+pub async fn install_with_game_dir(
+    root: PathBuf,
+    custom_game_dir: Option<PathBuf>,
     edition: Edition,
     import: Option<ImportSource>,
     progress: watch::Sender<Progress>,
@@ -154,7 +165,10 @@ pub async fn install(
     let _lock = installation_lock(&root.join(".setup.lock"))?;
 
     let game_files = root.join("game-files");
-    let game_directory = root.join("instance");
+    let game_directory = match custom_game_dir {
+        Some(dir) if !dir.as_os_str().is_empty() && dir != root => dir,
+        _ => root.join("instance"),
+    };
     if let Some(source) = &import {
         ensure!(
             !source.game.starts_with(&root),
@@ -227,6 +241,31 @@ pub async fn install_versioned(
     loader_version: Option<&str>,
     progress: &watch::Sender<Progress>,
 ) -> Result<(String, PathBuf)> {
+    let want_companion = matches!(
+        loader,
+        loaders::LoaderKind::Fabric | loaders::LoaderKind::Quilt
+    ) && mc_version == VANILLA_ID;
+    install_versioned_with_companion(
+        root,
+        game_dir,
+        mc_version,
+        loader,
+        loader_version,
+        want_companion,
+        progress,
+    )
+    .await
+}
+
+pub async fn install_versioned_with_companion(
+    root: &Path,
+    game_dir: &Path,
+    mc_version: &str,
+    loader: loaders::LoaderKind,
+    loader_version: Option<&str>,
+    want_companion: bool,
+    progress: &watch::Sender<Progress>,
+) -> Result<(String, PathBuf)> {
     fs::create_dir_all(root).await?;
     let root = fs::canonicalize(root).await?;
     let _lock = installation_lock(&root.join(".setup.lock"))?;
@@ -249,10 +288,13 @@ pub async fn install_versioned(
     )
     .await?;
     fs::create_dir_all(game_dir).await?;
-    if matches!(
-        loader,
-        loaders::LoaderKind::Fabric | loaders::LoaderKind::Quilt
-    ) && mc_version == VANILLA_ID
+    if want_companion
+        && matches!(
+            loader,
+            loaders::LoaderKind::Fabric | loaders::LoaderKind::Quilt
+        )
+        && mc_version == VANILLA_ID
+        && !game_dir.join("mods").join(COMPANION_NAME).exists()
     {
         install_companion(game_dir)?;
     }

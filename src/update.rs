@@ -277,27 +277,27 @@ pub fn launch_verified_update(path: &std::path::Path) -> Result<()> {
 
 fn expected_sha256(sums: &str, asset_name: &str) -> Option<String> {
     for line in sums.lines() {
-        // `<hash>  <filename>` (sha256sum) or `<hash> <filename>`
-        let mut parts = line.split_whitespace();
-        // Skip blank lines instead of aborting the whole checksum scan.
-        let Some(hash) = parts.next() else {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // `<hash>  <filename>` (sha256sum) or `<hash> <filename>` (supports filenames with spaces)
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else {
             continue;
         };
-        let hash = hash.to_owned();
-        let name = parts
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('*')
-            .to_owned();
-        let base = std::path::Path::new(&name)
+        let name = rest.trim_start().trim_start_matches('*');
+        if name.is_empty() {
+            continue;
+        }
+        let base = std::path::Path::new(name)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or(&name);
-        if (name == asset_name || base == asset_name || name.is_empty())
+            .unwrap_or(name);
+        if (name == asset_name || base == asset_name)
             && hash.len() == 64
             && hash.chars().all(|c| c.is_ascii_hexdigit())
         {
-            return Some(hash);
+            return Some(hash.to_owned());
         }
     }
     None
@@ -353,6 +353,14 @@ mod tests {
         assert_eq!(
             expected_sha256(&with_blank, "Nebula-0.1.0-x86_64.AppImage").as_deref(),
             Some(h.as_str())
+        );
+        // Filename-less hashes must never match, and filenames with spaces must match.
+        let space_hash = "c".repeat(64);
+        let bare_and_space = format!("{}\n{space_hash}  Nebula Setup 0.1.9.exe\n", "d".repeat(64));
+        assert_eq!(expected_sha256(&bare_and_space, "other.AppImage"), None);
+        assert_eq!(
+            expected_sha256(&bare_and_space, "Nebula Setup 0.1.9.exe").as_deref(),
+            Some(space_hash.as_str())
         );
     }
 }

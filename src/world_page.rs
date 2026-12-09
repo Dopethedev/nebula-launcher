@@ -171,6 +171,9 @@ impl WorldPage {
         profile: &Profile,
     ) -> Result<(), String> {
         let invite = Self::check_invite(code, profile)?;
+        if let Some(work) = self.pending.take() {
+            work.cancel();
+        }
         self.invited = Some(invite.name().to_owned());
         self.recovery = None;
         self.pending = Some(Work::Joining(
@@ -191,6 +194,10 @@ impl WorldPage {
 
     /// Start hosting from a quick action (Play/Friends) with the world's name.
     pub fn share(&mut self, runtime: &Runtime, port: u16, world_name: Option<String>) {
+        if let Some(work) = self.pending.take() {
+            work.cancel();
+        }
+        self.invited = None;
         self.world_name = world_name;
         self.recovery = None;
         self.pending = Some(Work::Starting(runtime.spawn(Host::start(port))));
@@ -254,7 +261,7 @@ impl WorldPage {
         }
     }
 
-    /// Compact "Share World / Join Invite" strip used on Play and Friends.
+    /// Compact "Co-op World" card used on the Play right-rail.
     pub fn show_quick(
         &mut self,
         ui: &mut Ui,
@@ -264,18 +271,55 @@ impl WorldPage {
         can_launch: bool,
         busy: bool,
     ) -> Option<QuickAction> {
+        let p = theme::palette(ui.ctx());
         let mut action = None;
         crate::theme::glass_card(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("World session").strong());
-                ui.label(RichText::new(self.session_summary()).color(MUTED));
+            ui.horizontal(|ui| {
+                ui.label(theme::semibold("Co-op World").size(16.0));
+                if self.host.is_some() {
+                    theme::badge_pill(ui, "HOSTING", p.online);
+                } else if self.guest.is_some() {
+                    theme::badge_pill(ui, "CONNECTED", p.online);
+                } else if detected_port.is_some() {
+                    theme::badge_pill(ui, "LAN READY", p.accent_icon);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Worlds →").small().color(p.muted))
+                                .fill(p.elevated)
+                                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                                .corner_radius(7),
+                        )
+                        .clicked()
+                    {
+                        self.focus_join();
+                        action = Some(QuickAction::FocusJoin);
+                    }
+                });
             });
+            if self.host.is_some() || self.guest.is_some() {
+                ui.label(
+                    RichText::new(self.session_summary())
+                        .color(MUTED)
+                        .size(12.5),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Paste a world invite code to join, or open a world to LAN to host.",
+                    )
+                    .color(MUTED)
+                    .size(12.0),
+                );
+            }
             if let Some(hint) = &self.recovery {
                 ui.label(RichText::new(hint).color(theme::ERROR).size(12.0));
             }
-            ui.horizontal_wrapped(|ui| {
-                if self.host.is_some() {
+            if self.host.is_some() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Copy invite").clicked() {
                         if let Some(friend) = self
                             .invited
@@ -296,22 +340,21 @@ impl WorldPage {
                     if ui.button("Stop sharing").clicked() {
                         self.stop_sharing();
                     }
-                } else if detected_port.is_some()
-                    && ui
-                        .add_enabled(!busy, primary_button("Share World"))
-                        .on_disabled_hover_text(
-                            "Open a single-player world in Minecraft, Esc → Open to LAN → Start LAN World, then come back here.",
-                        )
-                        .clicked()
+                });
+            } else if detected_port.is_some() {
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(!busy, primary_button("Share World"))
+                    .on_disabled_hover_text(
+                        "Open a single-player world in Minecraft, Esc → Open to LAN → Start LAN World, then come back here.",
+                    )
+                    .clicked()
                 {
                     action = detected_port.map(QuickAction::Share);
                 }
-                if self.guest.is_none() && ui.button("Join Invite").clicked() {
-                    self.focus_join();
-                    action = Some(QuickAction::FocusJoin);
-                }
-            });
-            if self.guest.is_none() && !self.host.is_some() {
+            }
+            if self.guest.is_none() && self.host.is_none() {
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     let join_size = egui::vec2(64.0, 34.0);
                     let input_width =
@@ -319,7 +362,7 @@ impl WorldPage {
                             .clamp(120.0, 340.0);
                     ui.add(
                         TextEdit::singleline(&mut self.code)
-                            .hint_text("Paste invite code")
+                            .hint_text("Paste nebula1: invite code")
                             .desired_width(input_width)
                             .margin(Margin::symmetric(8, 6))
                             .char_limit(4110),
@@ -415,6 +458,12 @@ impl WorldPage {
                         .clicked()
                         && let Some(port) = port
                     {
+                        if let Some(work) = self.pending.take() {
+                            work.cancel();
+                        }
+                        self.world_name = None;
+                        self.invited = None;
+                        self.recovery = None;
                         self.pending = Some(Work::Starting(runtime.spawn(Host::start(port))));
                         event = Some(Event::Message(
                             "Starting private sharing…".to_owned(),
@@ -447,7 +496,7 @@ impl WorldPage {
                     )
                     .clicked()
                 {
-                    self.guest = None;
+                    self.disconnect();
                     event = Some(Event::Message(
                         "Disconnected from your friend.".to_owned(),
                         false,
@@ -597,7 +646,7 @@ impl WorldPage {
                 )
                 .clicked()
             {
-                self.host = None;
+                self.stop_sharing();
                 *event = Some(Event::Message(
                     "Sharing stopped. All invite codes ended.".to_owned(),
                     false,
@@ -839,17 +888,25 @@ impl WorldPage {
 
     pub fn disconnect(&mut self) {
         self.guest = None;
+        if self.host.is_none() {
+            self.world_name = None;
+            self.invited = None;
+        }
     }
 
     /// Stop hosting/sharing; ends all invite codes. (Stop button.)
     pub fn stop_sharing(&mut self) {
         self.host = None;
+        if self.guest.is_none() {
+            self.world_name = None;
+            self.invited = None;
+        }
     }
 
     pub fn poll(&mut self, ctx: &Context, runtime: &Runtime) -> Option<Event> {
         if let Some(host) = &self.host {
             if host.world_closed() {
-                self.host = None;
+                self.stop_sharing();
                 return Some(Event::Message(
                     "World closed. Sharing ended.".to_owned(),
                     false,
@@ -859,7 +916,7 @@ impl WorldPage {
         }
         if let Some(guest) = &self.guest {
             if guest.is_closed() {
-                self.guest = None;
+                self.disconnect();
                 return Some(Event::Message(
                     "Disconnected from the host.".to_owned(),
                     false,

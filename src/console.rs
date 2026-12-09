@@ -95,30 +95,39 @@ impl LogBuffer {
 
 /// Attach background reader threads to a spawned Minecraft process's piped stdout/stderr.
 pub fn attach_child_logs(child: &mut Child, buffer: &LogBuffer, ctx: Option<egui::Context>) {
-    if let Some(stdout) = child.stdout.take() {
-        let buf = buffer.clone();
-        let ctx_clone = ctx.clone();
+    fn pump_stream(
+        stream: impl std::io::Read + Send + 'static,
+        buffer: LogBuffer,
+        ctx: Option<egui::Context>,
+    ) {
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                buf.push_raw(&line);
-                if let Some(c) = &ctx_clone {
-                    c.request_repaint();
+            let mut reader = BufReader::new(stream);
+            let mut raw = Vec::with_capacity(512);
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        while matches!(raw.last(), Some(b'\n' | b'\r')) {
+                            raw.pop();
+                        }
+                        let line = String::from_utf8_lossy(&raw);
+                        buffer.push_raw(&line);
+                        if let Some(c) = &ctx {
+                            c.request_repaint();
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
         });
     }
+    if let Some(stdout) = child.stdout.take() {
+        pump_stream(stdout, buffer.clone(), ctx.clone());
+    }
     if let Some(stderr) = child.stderr.take() {
-        let buf = buffer.clone();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines().map_while(Result::ok) {
-                buf.push_raw(&line);
-                if let Some(c) = &ctx {
-                    c.request_repaint();
-                }
-            }
-        });
+        pump_stream(stderr, buffer.clone(), ctx);
     }
 }
 
@@ -331,13 +340,14 @@ impl ConsoleState {
                 if let Some(log) = latest_log
                     && ui.add(Button::new("Open latest.log")).clicked()
                 {
-                    let _ = std::process::Command::new(if cfg!(target_os = "windows") {
+                    let opener = if cfg!(target_os = "windows") {
                         "notepad"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
                     } else {
                         "xdg-open"
-                    })
-                    .arg(log)
-                    .spawn();
+                    };
+                    let _ = std::process::Command::new(opener).arg(log).spawn();
                 }
             });
 

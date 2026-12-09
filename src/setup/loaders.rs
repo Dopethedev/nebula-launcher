@@ -502,7 +502,12 @@ pub async fn install_installer_loader(
         }
         for coord in std::iter::once(&proc.jar).chain(proc.classpath.iter()) {
             let rel = PathBuf::from("libraries").join(maven_coord_to_relative(coord)?);
-            if !files.join(&rel).is_file() && !jobs.contains_key(&rel) {
+            let existing_ok = files
+                .join(&rel)
+                .metadata()
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false);
+            if !existing_ok && !jobs.contains_key(&rel) {
                 let job = resolve_maven_coord_job(client, coord, default_repo).await?;
                 jobs.insert(job.relative.clone(), job);
             }
@@ -820,7 +825,12 @@ fn extract_bundled_maven(archive: &mut ZipArchive<fs::File>, libraries: &Path) -
         let rel = Path::new(rel_str);
         checked_relative(rel)?;
         let dest = libraries.join(rel);
-        if dest.is_file() {
+        let expected_size = entry.size();
+        if dest
+            .metadata()
+            .map(|m| m.is_file() && m.len() > 0 && m.len() == expected_size)
+            .unwrap_or(false)
+        {
             continue;
         }
         if let Some(parent) = dest.parent() {

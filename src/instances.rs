@@ -146,10 +146,35 @@ impl InstanceConfig {
             &self.version_id
         };
         let ver_json = files.join("versions").join(vid).join(format!("{vid}.json"));
-        !base_jar.is_file()
-            || !ver_json.is_file()
-            || crate::setup::runtime::resolve_java_executable(&self.java_path).is_none()
+        let has_java = if self.java_path.trim().is_empty() {
+            crate::setup::runtime::resolve_java_executable("java").is_some()
+                || has_managed_java(&files.join("runtime"))
+        } else {
+            crate::setup::runtime::resolve_java_executable(&self.java_path).is_some()
+        };
+        !base_jar.is_file() || !ver_json.is_file() || !has_java
     }
+}
+
+fn has_managed_java(runtime_dir: &Path) -> bool {
+    let bin_name = crate::paths::exe_name("java");
+    let Ok(entries) = fs::read_dir(runtime_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.join("bin").join(&bin_name).is_file()
+            || path
+                .join("Contents")
+                .join("Home")
+                .join("bin")
+                .join(&bin_name)
+                .is_file()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn load_instances(root: &Path) -> Vec<InstanceConfig> {
@@ -240,6 +265,9 @@ pub struct InstanceManager {
     export_task: Option<JoinHandle<Result<Option<String>>>>,
     // Edit draft
     edit_draft: Option<InstanceConfig>,
+    edit_width_str: String,
+    edit_height_str: String,
+    pending_error: Option<String>,
 }
 
 impl InstanceManager {
@@ -267,6 +295,9 @@ impl InstanceManager {
             install: None,
             export_task: None,
             edit_draft: None,
+            edit_width_str: String::new(),
+            edit_height_str: String::new(),
+            pending_error: None,
         }
     }
 
@@ -298,6 +329,11 @@ impl InstanceManager {
 
     pub fn open_edit(&mut self, id: &str) {
         if let Some(inst) = self.instances.iter().find(|i| i.id == id).cloned() {
+            self.edit_width_str = inst.window_width.map(|v| v.to_string()).unwrap_or_default();
+            self.edit_height_str = inst
+                .window_height
+                .map(|v| v.to_string())
+                .unwrap_or_default();
             self.edit_id = Some(id.to_owned());
             self.edit_draft = Some(inst);
         }
@@ -468,6 +504,9 @@ impl InstanceManager {
     }
 
     pub fn poll(&mut self, ctx: &EguiContext, runtime: &Runtime) -> Option<InstanceEvent> {
+        if let Some(err) = self.pending_error.take() {
+            return Some(InstanceEvent::Error(err));
+        }
         if let Some(task) = &self.mc_task {
             if task.is_finished() {
                 let task = self.mc_task.take().unwrap();
@@ -835,28 +874,37 @@ impl InstanceManager {
                     ui.add_space(8.0);
                     ui.label(theme::semibold("Window Resolution (optional)"));
                     ui.horizontal(|ui| {
-                        let mut w_str = draft
-                            .window_width
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        let mut h_str = draft
-                            .window_height
-                            .map(|v| v.to_string())
-                            .unwrap_or_default();
-                        ui.add(
-                            TextEdit::singleline(&mut w_str)
-                                .hint_text("Width (e.g. 1280)")
-                                .desired_width(120.0),
-                        );
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut self.edit_width_str)
+                                    .hint_text("Width (e.g. 1280)")
+                                    .desired_width(120.0),
+                            )
+                            .changed()
+                        {
+                            draft.window_width = self
+                                .edit_width_str
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&v| v >= 320);
+                        }
                         ui.label("×");
-                        ui.add(
-                            TextEdit::singleline(&mut h_str)
-                                .hint_text("Height (e.g. 720)")
-                                .desired_width(120.0),
-                        );
-                        draft.window_width = w_str.trim().parse::<u32>().ok().filter(|&v| v >= 320);
-                        draft.window_height =
-                            h_str.trim().parse::<u32>().ok().filter(|&v| v >= 240);
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut self.edit_height_str)
+                                    .hint_text("Height (e.g. 720)")
+                                    .desired_width(120.0),
+                            )
+                            .changed()
+                        {
+                            draft.window_height = self
+                                .edit_height_str
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|&v| v >= 240);
+                        }
                     });
                     ui.horizontal_wrapped(|ui| {
                         for (label, w, h) in [
@@ -867,13 +915,20 @@ impl InstanceManager {
                             if ui.small_button(label).clicked() {
                                 draft.window_width = Some(w);
                                 draft.window_height = Some(h);
+                                self.edit_width_str = w.to_string();
+                                self.edit_height_str = h.to_string();
                             }
                         }
-                        if (draft.window_width.is_some() || draft.window_height.is_some())
+                        if (draft.window_width.is_some()
+                            || draft.window_height.is_some()
+                            || !self.edit_width_str.is_empty()
+                            || !self.edit_height_str.is_empty())
                             && ui.small_button("Clear").clicked()
                         {
                             draft.window_width = None;
                             draft.window_height = None;
+                            self.edit_width_str.clear();
+                            self.edit_height_str.clear();
                         }
                     });
 
@@ -914,14 +969,18 @@ impl InstanceManager {
                         {
                             repair = true;
                         }
-                        if ui.button("Duplicate").clicked() {
+                        if ui
+                            .add_enabled(!self.is_busy(), Button::new("Duplicate"))
+                            .clicked()
+                        {
                             dup = true;
                         }
                         if ui.button("Open folder").clicked() {
                             crate::open_folder(&draft.game_dir(&self.root));
                         }
                         if ui
-                            .add(
+                            .add_enabled(
+                                !self.is_busy(),
                                 Button::new(RichText::new("Delete").color(Color32::WHITE))
                                     .fill(p.error),
                             )
@@ -972,14 +1031,17 @@ impl InstanceManager {
                 self.edit_id = None;
             } else if dup {
                 let id = draft.id.clone();
-                let _ = self.duplicate(&id);
+                if let Err(err) = self.duplicate(&id) {
+                    self.pending_error = Some(format!("Could not duplicate instance: {err:#}"));
+                }
                 self.edit_id = None;
             } else if delete {
                 let id = draft.id.clone();
-                if active_instance.as_deref() == Some(&id) {
+                if let Err(err) = self.delete(&id) {
+                    self.pending_error = Some(format!("Could not delete instance: {err:#}"));
+                } else if active_instance.as_deref() == Some(&id) {
                     *active_instance = None;
                 }
-                let _ = self.delete(&id);
             } else if open {
                 self.edit_draft = Some(draft);
             } else {

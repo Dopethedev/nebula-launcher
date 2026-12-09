@@ -411,6 +411,7 @@ where
     let directory = staged.join("mods");
     fs::create_dir_all(&directory)?;
     let mut index = plan.before.index;
+    let mut removed_projects = Vec::new();
     for (project, item) in &plan.incoming {
         if let Some(old) = index.get(project)
             && shareable_jar(&old.filename)
@@ -424,7 +425,11 @@ where
                 old.filename
             );
             fs::remove_file(directory.join(&old.filename))?;
+            removed_projects.push(project.clone());
         }
+    }
+    for project in removed_projects {
+        index.remove(&project);
     }
     let retained_names: BTreeMap<_, _> = fs::read_dir(&directory)?
         .map(|entry| {

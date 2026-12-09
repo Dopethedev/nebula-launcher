@@ -44,6 +44,7 @@ pub struct SetupPage {
 struct RetryAction {
     edition: Edition,
     source: Option<ImportSource>,
+    game_dir: Option<PathBuf>,
 }
 
 impl SetupPage {
@@ -250,8 +251,12 @@ impl SetupPage {
                 Some(_) => ("Switch to Vanilla", true),
                 None => ("Install Minecraft 1.21.1", true),
             };
+            let custom_game_dir = (!profile.is_configured()
+                && !profile.game_directory.trim().is_empty())
+            .then(|| PathBuf::from(profile.game_directory.trim()));
             if show && ui.add_enabled(enabled, primary_button(label)).clicked() {
-                event = self.start(runtime, self.edition, None);
+                event =
+                    self.start_with_game_dir(runtime, self.edition, None, custom_game_dir.clone());
             }
             if ui
                 .add_enabled(enabled, Button::new("Import existing Minecraft"))
@@ -317,14 +322,31 @@ impl SetupPage {
         edition: Edition,
         source: Option<ImportSource>,
     ) -> Option<Event> {
+        self.start_with_game_dir(runtime, edition, source, None)
+    }
+
+    fn start_with_game_dir(
+        &mut self,
+        runtime: &Runtime,
+        edition: Edition,
+        source: Option<ImportSource>,
+        custom_game_dir: Option<PathBuf>,
+    ) -> Option<Event> {
         let minecraft = crate::paths::minecraft_dir();
         let (report, progress) = watch::channel(Progress::phase("Preparing installation"));
         self.retry_action = Some(RetryAction {
             edition,
             source: source.clone(),
+            game_dir: custom_game_dir.clone(),
         });
         self.task = Some(Installation {
-            task: runtime.spawn(setup::install(minecraft, edition, source, report)),
+            task: runtime.spawn(setup::install_with_game_dir(
+                minecraft,
+                custom_game_dir,
+                edition,
+                source,
+                report,
+            )),
             progress,
         });
         self.last_error = None;
@@ -342,7 +364,7 @@ impl SetupPage {
     /// Re-run the last installation; clears the prior error.
     pub fn retry(&mut self, runtime: &Runtime) -> Option<Event> {
         let action = self.retry_action.clone()?;
-        self.start(runtime, action.edition, action.source)
+        self.start_with_game_dir(runtime, action.edition, action.source, action.game_dir)
     }
 
     pub fn has_retry(&self) -> bool {

@@ -1,6 +1,13 @@
 //! Friend data model + local persistence. No server; stored as JSON locally.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use anyhow::{Context, Result};
 use iroh::EndpointId;
@@ -83,12 +90,60 @@ impl FriendsData {
     }
 
     pub fn save(&self, directory: &std::path::Path) -> Result<()> {
+        static SAVE_LOCK: Mutex<()> = Mutex::new(());
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(directory).context("Could not create friends folder.")?;
         let json = serde_json::to_string_pretty(self)?;
-        let temporary = directory.join(".friends.tmp");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temporary = directory.join(format!(".friends.{}.{seq}.tmp", std::process::id()));
         fs::write(&temporary, json)?;
         fs::rename(&temporary, Self::path(directory))?;
         Ok(())
+    }
+
+    pub fn has_outgoing(&self, id: &str) -> bool {
+        self.outgoing.iter().any(|request| request.id == id)
+    }
+
+    pub fn add_outgoing(&mut self, id: &str, name: &str, mc_username: &str) {
+        if let Ok(id) = normalize_id(id)
+            && !self.has_outgoing(&id)
+        {
+            self.outgoing.push(FriendRequest {
+                id,
+                name: clean_name(name),
+                mc_username: mc_username.trim().chars().take(32).collect(),
+                direction: Direction::Outgoing,
+            });
+        }
+    }
+
+    /// Update a placeholder name/mc_username when a peer accepts or replies.
+    pub fn update_friend_identity(
+        &mut self,
+        id: &str,
+        name: &str,
+        mc_username: &str,
+        placeholder_name: &str,
+    ) -> bool {
+        let Some(friend) = self.friends.iter_mut().find(|f| f.id == id) else {
+            return false;
+        };
+        let mut changed = false;
+        let clean_display = name.trim();
+        if !clean_display.is_empty() && (friend.name == "Friend" || friend.name == placeholder_name)
+        {
+            friend.name = clean_name(clean_display);
+            changed = true;
+        }
+        let clean_mc = mc_username.trim();
+        if !clean_mc.is_empty() && friend.mc_username.trim().is_empty() {
+            friend.mc_username = clean_mc.chars().take(32).collect();
+            changed = true;
+        }
+        changed
     }
 
     pub fn is_friend(&self, id: &str) -> bool {
@@ -111,10 +166,12 @@ impl FriendsData {
         // clear any matching pending requests
         self.incoming
             .retain(|request| normalize_id_or_self(&request.id, &id) != id);
+        self.outgoing
+            .retain(|request| normalize_id_or_self(&request.id, &id) != id);
         self.friends.push(Friend {
             id,
             name,
-            mc_username: clean_name(mc_username),
+            mc_username: mc_username.trim().chars().take(32).collect(),
             presence: Presence::Offline,
             added_unix,
         });

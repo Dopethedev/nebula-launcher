@@ -98,6 +98,7 @@ impl Step {
 pub struct FirstRun {
     step: Step,
     folder_picker: Option<tokio::task::JoinHandle<Option<std::path::PathBuf>>>,
+    gamedir_initialized: bool,
 }
 
 impl FirstRun {
@@ -105,6 +106,7 @@ impl FirstRun {
         Self {
             step: Step::Username,
             folder_picker: None,
+            gamedir_initialized: false,
         }
     }
 
@@ -158,9 +160,12 @@ impl FirstRun {
                 Step::GameDir => {
                     step_heading(ui, tr(&lang, "first_run.gamedir"));
                     ui.label(RichText::new(tr(&lang, "first_run.gamedir_hint")).color(MUTED));
-                    let default = crate::paths::minecraft_dir().display().to_string();
-                    if profile.offline.game_directory.trim().is_empty() {
-                        profile.offline.game_directory = default.clone();
+                    if !self.gamedir_initialized {
+                        self.gamedir_initialized = true;
+                        if profile.offline.game_directory.trim().is_empty() {
+                            profile.offline.game_directory =
+                                crate::paths::minecraft_dir().display().to_string();
+                        }
                     }
                     if let Some(picker) = &self.folder_picker {
                         if picker.is_finished() {

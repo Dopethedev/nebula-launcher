@@ -185,6 +185,11 @@ impl OfflineProfile {
             game.join("saves").join(world).join("level.dat").is_file(),
             "The Minecraft save no longer exists."
         );
+        let base_id = self.base_mc_version().trim().to_owned();
+        ensure!(
+            supports_quick_play(&base_id),
+            "Direct singleplayer world launch requires Minecraft 1.20 or newer."
+        );
         self.game_command(Some(QuickPlay::World(world)), Auth::Offline, skin_port)
     }
 
@@ -561,7 +566,7 @@ impl OfflineProfile {
         match quick_play {
             Some(QuickPlay::Server(server)) => {
                 if !supports_quick_play(&base_id) {
-                    let (host, port) = server.rsplit_once(':').unwrap_or((server, "25565"));
+                    let (host, port) = split_legacy_server_address(server);
                     command.args(["--server", host, "--port", port]);
                 } else if !has_game_args {
                     command.args(["--quickPlayMultiplayer", server]);
@@ -574,6 +579,29 @@ impl OfflineProfile {
         }
         Ok(command)
     }
+}
+
+fn split_legacy_server_address(server: &str) -> (&str, &str) {
+    let trimmed = server.trim();
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some((host, port)) = rest.split_once("]:")
+        {
+            return (host, port);
+        }
+        if let Some((host, port)) = trimmed.rsplit_once(':')
+            && matches!(sock, std::net::SocketAddr::V4(_))
+        {
+            return (host, port);
+        }
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return (trimmed, "25565");
+    }
+    if let Some(bare) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return (bare, "25565");
+    }
+    trimmed.rsplit_once(':').unwrap_or((trimmed, "25565"))
 }
 
 fn offline_uuid(username: &str) -> String {
@@ -1116,5 +1144,20 @@ mod launch_tests {
         assert_eq!(substitute_vars("${assets_root}", &vars), "/tmp/mc/assets");
         assert_eq!(substitute_vars("${assets_dir}", &vars), "/tmp/mc/assets");
         assert_eq!(substitute_vars("${assets_index_name}", &vars), "17");
+    }
+
+    #[test]
+    fn splits_legacy_ipv4_ipv6_and_host_addresses() {
+        assert_eq!(split_legacy_server_address("::1"), ("::1", "25565"));
+        assert_eq!(split_legacy_server_address("[::1]"), ("::1", "25565"));
+        assert_eq!(split_legacy_server_address("[::1]:25577"), ("::1", "25577"));
+        assert_eq!(
+            split_legacy_server_address("127.0.0.1:25566"),
+            ("127.0.0.1", "25566")
+        );
+        assert_eq!(
+            split_legacy_server_address("play.example.net"),
+            ("play.example.net", "25565")
+        );
     }
 }
