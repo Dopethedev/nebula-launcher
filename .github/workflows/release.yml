@@ -174,6 +174,7 @@ jobs:
         id: sign
         env:
           SIGNING_KEY: ${{ secrets.NEBULA_UPDATE_SIGNING_KEY }}
+          PUBKEY: ${{ vars.NEBULA_UPDATE_PUBKEY }}
         shell: bash
         run: |
           if [ -z "${SIGNING_KEY:-}" ]; then
@@ -181,13 +182,35 @@ jobs:
             exit 0
           fi
           python3 - <<'PY'
-          import base64, os, pathlib
-          from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+          import base64, os, pathlib, subprocess, tempfile
           raw = os.environ["SIGNING_KEY"].strip()
           seed = bytes.fromhex(raw) if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw) else base64.b64decode(raw)
-          key = Ed25519PrivateKey.from_private_bytes(seed)
-          sig = key.sign(pathlib.Path("SHA256SUMS.txt").read_bytes())
-          pathlib.Path("SHA256SUMS.txt.sig").write_text(base64.b64encode(sig).decode() + "\n")
+          if len(seed) != 32:
+              raise SystemExit(f"Expected 32-byte Ed25519 seed, got {len(seed)} bytes")
+          pkcs8_der = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20" + seed
+          pem = "-----BEGIN PRIVATE KEY-----\n" + base64.b64encode(pkcs8_der).decode() + "\n-----END PRIVATE KEY-----\n"
+          with tempfile.TemporaryDirectory() as d:
+              key_p = os.path.join(d, "signing.pem")
+              sig_p = os.path.join(d, "SHA256SUMS.txt.sig.bin")
+              pathlib.Path(key_p).write_text(pem)
+              os.chmod(key_p, 0o600)
+              subprocess.run(
+                  ["openssl", "pkeyutl", "-sign", "-rawin", "-inkey", key_p, "-in", "SHA256SUMS.txt", "-out", sig_p],
+                  check=True,
+              )
+              sig = pathlib.Path(sig_p).read_bytes()
+              pub_raw = os.environ.get("PUBKEY", "").strip()
+              if pub_raw:
+                  pub = bytes.fromhex(pub_raw) if len(pub_raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in pub_raw) else base64.b64decode(pub_raw)
+                  spki_der = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00" + pub
+                  pub_pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(spki_der).decode() + "\n-----END PUBLIC KEY-----\n"
+                  pub_p = os.path.join(d, "pub.pem")
+                  pathlib.Path(pub_p).write_text(pub_pem)
+                  subprocess.run(
+                      ["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pub_p, "-sigfile", sig_p, "-in", "SHA256SUMS.txt"],
+                      check=True,
+                  )
+              pathlib.Path("SHA256SUMS.txt.sig").write_text(base64.b64encode(sig).decode() + "\n")
           PY
           echo "signed=true" >> "$GITHUB_OUTPUT"
       - name: Create GitHub Release

@@ -15,6 +15,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const OFFICIAL_REPO: &str = "Dopethedev/nebula-launcher";
+const DEFAULT_OFFICIAL_UPDATE_PUBKEY: &str = "HFgr85YeMV/Kp3EHZGOj+GS0E/PH8b9cGWk+Sa450Wo=";
 const CHECKSUMS_ASSET: &str = "SHA256SUMS.txt";
 const SIG_ASSET: &str = "SHA256SUMS.txt.sig";
 const MAX_CHECKSUMS_BYTES: usize = 256 * 1024;
@@ -298,7 +300,11 @@ fn decode_sig_64(raw: &str) -> Result<[u8; 64]> {
 
 fn configured_update_pubkey() -> Result<Option<[u8; 32]>> {
     match option_env!("NEBULA_UPDATE_PUBKEY") {
+        Some(raw) if raw.trim().eq_ignore_ascii_case("none") => Ok(None),
         Some(raw) if !raw.trim().is_empty() => Ok(Some(decode_key_32(raw)?)),
+        _ if repo().eq_ignore_ascii_case(OFFICIAL_REPO) => {
+            Ok(Some(decode_key_32(DEFAULT_OFFICIAL_UPDATE_PUBKEY)?))
+        }
         _ => Ok(None),
     }
 }
@@ -582,6 +588,10 @@ mod tests {
         // Wrong key must fail.
         let other_pk = iroh::SecretKey::generate().public();
         assert!(verify_ed25519_signature(other_pk.as_bytes(), msg, &sig_b64).is_err());
+
+        // Official default key decodes cleanly as an Ed25519 public key.
+        let official = decode_key_32(DEFAULT_OFFICIAL_UPDATE_PUBKEY).unwrap();
+        assert!(iroh::PublicKey::from_bytes(&official).is_ok());
     }
 
     #[test]
