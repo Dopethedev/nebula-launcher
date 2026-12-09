@@ -404,7 +404,7 @@ fn validate_local_headers<'a>(lines: impl Iterator<Item = &'a str>, port: u16) -
     host_valid
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

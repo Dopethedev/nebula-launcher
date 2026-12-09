@@ -299,6 +299,7 @@ struct Nebula {
     last_shared_mods_dir: Option<std::path::PathBuf>,
     last_shared_invited_peers: HashSet<String>,
     last_overlay_state: Option<overlay::OverlayState>,
+    overlay_token: Option<String>,
     invited_peers: std::collections::HashMap<String, String>,
     pending_invite_meta: std::collections::HashMap<String, friends::protocol::InviteSetupInfo>,
     was_sharing: bool,
@@ -439,6 +440,7 @@ impl Nebula {
             last_shared_mods_dir: None,
             last_shared_invited_peers: HashSet::new(),
             last_overlay_state: None,
+            overlay_token: None,
             invited_peers: std::collections::HashMap::new(),
             pending_invite_meta: std::collections::HashMap::new(),
             was_sharing: false,
@@ -2986,13 +2988,21 @@ impl Nebula {
                 let _ = setup::sync_companion(&game_dir);
             }
         }
+        let overlay_token = overlay::generate_session_token().ok();
+        if let Some(dir) = self.active_game_dir() {
+            overlay::clear_state(&dir);
+        }
         let pack = self.pack_profile();
         let result = pack
             .as_ref()
             .map_err(|error| format!("{error:#}"))
-            .and_then(|pack| self.profile.launch(address, pack.as_ref(), skin_port));
+            .and_then(|pack| {
+                self.profile
+                    .launch(address, pack.as_ref(), skin_port, overlay_token.as_deref())
+            });
         match result {
             Ok(mut child) => {
+                self.overlay_token = overlay_token;
                 self.console_buf.clear();
                 self.console_state.last_crash = None;
                 self.console_buf.push_launcher("Launching Minecraft…");
@@ -3022,13 +3032,23 @@ impl Nebula {
         self.sync_skin_server();
         self.broadcast_skin_to_friends();
         let skin_port = self.skin_server.as_ref().map(skin_server::SkinServer::port);
+        let overlay_token = overlay::generate_session_token().ok();
+        if let Some(dir) = self.active_game_dir() {
+            overlay::clear_state(&dir);
+        }
         let command = self.pack_profile().and_then(|pack| {
             pack.as_ref()
                 .unwrap_or(&self.profile.offline)
                 .world_command(world, skin_port)
         });
-        match command.and_then(|mut command| Ok(command.spawn()?)) {
+        match command.and_then(|mut command| {
+            if let Some(token) = overlay_token.as_deref() {
+                command.env(overlay::OVERLAY_TOKEN_ENV, token);
+            }
+            Ok(command.spawn()?)
+        }) {
             Ok(mut child) => {
+                self.overlay_token = overlay_token;
                 self.console_buf.clear();
                 self.console_state.last_crash = None;
                 self.console_buf
@@ -3068,7 +3088,7 @@ impl Nebula {
         let Some(game_dir) = self.active_game_dir() else {
             return;
         };
-        for action in overlay::poll_actions(&game_dir) {
+        for action in overlay::poll_actions(&game_dir, self.overlay_token.as_deref()) {
             match action {
                 overlay::OverlayAction::InviteFriend { peer_id } => {
                     self.invite_friend_to_world(&peer_id);
@@ -3211,6 +3231,7 @@ impl Nebula {
                 self.child = None;
                 self.auto_hosted_port = None;
                 self.last_overlay_state = None;
+                self.overlay_token = None;
                 if let Some(dir) = self.active_game_dir() {
                     overlay::clear_state(&dir);
                 }

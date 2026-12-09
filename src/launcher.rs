@@ -261,6 +261,7 @@ impl Profile {
         address: Option<&str>,
         pack: Option<&OfflineProfile>,
         skin_port: Option<u16>,
+        overlay_token: Option<&str>,
     ) -> Result<Child, String> {
         match self.mode {
             LaunchMode::Offline => {
@@ -268,6 +269,9 @@ impl Profile {
                     .unwrap_or(&self.offline)
                     .command(address, skin_port)
                     .and_then(|mut command| {
+                        if let Some(token) = overlay_token {
+                            command.env(crate::overlay::OVERLAY_TOKEN_ENV, token);
+                        }
                         command
                             .spawn()
                             .map_err(|error| anyhow::anyhow!("Could not start Java. {error}"))
@@ -285,6 +289,9 @@ impl Profile {
                 return profile
                     .online_command(address, username, uuid, &token)
                     .and_then(|mut command| {
+                        if let Some(overlay_tok) = overlay_token {
+                            command.env(crate::overlay::OVERLAY_TOKEN_ENV, overlay_tok);
+                        }
                         command
                             .spawn()
                             .map_err(|error| anyhow::anyhow!("Could not start Java. {error}"))
@@ -303,6 +310,9 @@ impl Profile {
         command.arg(format!("--launch={instance}"));
         if let Some(address) = address {
             command.arg(format!("--server={address}"));
+        }
+        if let Some(token) = overlay_token {
+            command.env(crate::overlay::OVERLAY_TOKEN_ENV, token);
         }
 
         command.spawn().map_err(|error| match error.kind() {

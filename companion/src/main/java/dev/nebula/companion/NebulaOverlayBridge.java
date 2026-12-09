@@ -19,6 +19,7 @@ import net.minecraft.util.NetworkUtils;
 
 public final class NebulaOverlayBridge {
     private static final Gson GSON = new Gson();
+    private static final String SESSION_TOKEN = readSessionToken();
     private static final long POLL_INTERVAL_MS = 350L;
     private static final long TOAST_DURATION_MS = 5500L;
     private static final AtomicLong ACTION_SEQ = new AtomicLong(1);
@@ -132,14 +133,30 @@ public final class NebulaOverlayBridge {
         writeAction(payload);
     }
 
+    private static String readSessionToken() {
+        String token = System.getenv("NEBULA_OVERLAY_TOKEN");
+        return token == null ? "" : token.trim();
+    }
+
     private static Path overlayDir() {
         return MinecraftClient.getInstance().runDirectory.toPath().resolve(".nebula-overlay");
     }
 
     private static void writeAction(Map<String, Object> payload) {
+        if (SESSION_TOKEN.isEmpty()) {
+            return;
+        }
         try {
-            Path inbox = overlayDir().resolve("inbox");
+            Path dir = overlayDir();
+            if (Files.isSymbolicLink(dir)) {
+                return;
+            }
+            Path inbox = dir.resolve("inbox");
+            if (Files.isSymbolicLink(inbox)) {
+                return;
+            }
             Files.createDirectories(inbox);
+            payload.put("token", SESSION_TOKEN);
             long seq = ACTION_SEQ.getAndIncrement();
             long now = System.currentTimeMillis();
             Path temp = inbox.resolve("." + now + "-" + seq + ".tmp");

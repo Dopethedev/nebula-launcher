@@ -6,6 +6,9 @@ on:
     tags: ["v*"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   windows:
     if: github.event_name != 'workflow_dispatch' || !startsWith(github.ref, 'refs/heads/rc/')

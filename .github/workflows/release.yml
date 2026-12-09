@@ -172,6 +172,28 @@ jobs:
           if ($src) { Move-Item -Force $src.FullName (Join-Path release-dist "Nebula-Setup-$v-x64.exe") }
           $target = Join-Path release-dist "Nebula-Setup-$v-x64.exe"
           if (-not (Test-Path $target)) { throw "NSIS installer not produced: $target" }
+      - name: Sign Windows installer if Authenticode cert configured
+        env:
+          CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX }}
+          CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_PFX_B64)) {
+            Write-Host "No WINDOWS_CERT_PFX configured; skipping Authenticode signing."
+            exit 0
+          }
+          $v = "${{ steps.ver.outputs.version }}"
+          $exe = Join-Path release-dist "Nebula-Setup-$v-x64.exe"
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found on runner." }
+          $pfx = Join-Path $env:RUNNER_TEMP "nebula-codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_B64.Trim()))
+            & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfx
+          }
       - name: SHA-256 checksum (Windows)
         shell: pwsh
         run: |

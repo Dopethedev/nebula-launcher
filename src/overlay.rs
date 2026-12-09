@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::setup::write_atomic;
 
+pub const OVERLAY_TOKEN_ENV: &str = "NEBULA_OVERLAY_TOKEN";
 const OVERLAY_DIR: &str = ".nebula-overlay";
 const STATE_FILE: &str = "state.json";
 const INBOX_DIR: &str = "inbox";
@@ -75,6 +76,21 @@ pub enum OverlayAction {
     MarkChatRead { peer_id: String },
 }
 
+#[derive(Deserialize)]
+struct AuthenticatedAction {
+    #[serde(default)]
+    token: String,
+    #[serde(flatten)]
+    action: OverlayAction,
+}
+
+/// Generate a fresh 256-bit hex token scoped to one Minecraft child session.
+pub fn generate_session_token() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("CSPRNG failed: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
 pub fn overlay_dir(game_dir: &Path) -> PathBuf {
     game_dir.join(OVERLAY_DIR)
 }
@@ -131,7 +147,7 @@ pub fn clear_state(game_dir: &Path) {
     }
 }
 
-pub fn poll_actions(game_dir: &Path) -> Vec<OverlayAction> {
+pub fn poll_actions(game_dir: &Path, expected_token: Option<&str>) -> Vec<OverlayAction> {
     let dir = overlay_dir(game_dir);
     if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Vec::new();
@@ -160,9 +176,11 @@ pub fn poll_actions(game_dir: &Path) -> Vec<OverlayAction> {
         .collect();
     files.sort();
 
+    let expected = expected_token.filter(|t| !t.is_empty());
     let mut actions = Vec::new();
     for path in files.into_iter().take(MAX_ACTIONS_PER_TICK) {
-        if fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        if let Some(token) = expected
+            && fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
             && let Ok(file) = fs::File::open(&path)
         {
             let mut bytes = Vec::new();
@@ -171,10 +189,11 @@ pub fn poll_actions(game_dir: &Path) -> Vec<OverlayAction> {
                 .read_to_end(&mut bytes)
                 .is_ok()
                 && bytes.len() as u64 <= MAX_ACTION_BYTES
-                && let Ok(action) = serde_json::from_slice::<OverlayAction>(&bytes)
-                && is_valid_action(&action)
+                && let Ok(envelope) = serde_json::from_slice::<AuthenticatedAction>(&bytes)
+                && crate::skin_server::constant_time_eq(envelope.token.as_bytes(), token.as_bytes())
+                && is_valid_action(&envelope.action)
             {
-                actions.push(action);
+                actions.push(envelope.action);
             }
         }
         let _ = fs::remove_file(&path);
@@ -223,20 +242,42 @@ mod tests {
         assert_eq!(state_json["self_name"], "Dopeyt");
         assert_eq!(state_json["hosting"], true);
 
+        let token = generate_session_token().unwrap();
         let inbox = overlay_dir(dir.path()).join(INBOX_DIR);
         fs::write(
             inbox.join("001.json"),
-            br#"{"type":"invite_friend","peer_id":"peer-123"}"#,
+            serde_json::to_vec(&serde_json::json!({
+                "type": "invite_friend",
+                "peer_id": "peer-123",
+                "token": token,
+            }))
+            .unwrap(),
         )
         .unwrap();
         fs::write(
             inbox.join("002.json"),
-            br#"{"type":"send_chat","peer_id":"peer-123","text":"join now!"}"#,
+            serde_json::to_vec(&serde_json::json!({
+                "type": "send_chat",
+                "peer_id": "peer-123",
+                "text": "join now!",
+                "token": token,
+            }))
+            .unwrap(),
         )
         .unwrap();
-        fs::write(inbox.join("003.json"), b"not-valid-json").unwrap();
+        fs::write(
+            inbox.join("003.json"),
+            br#"{"type":"invite_friend","peer_id":"evil","token":"wrong-token"}"#,
+        )
+        .unwrap();
+        fs::write(
+            inbox.join("004.json"),
+            br#"{"type":"invite_friend","peer_id":"missing-token"}"#,
+        )
+        .unwrap();
+        fs::write(inbox.join("005.json"), b"not-valid-json").unwrap();
 
-        let actions = poll_actions(dir.path());
+        let actions = poll_actions(dir.path(), Some(&token));
         assert_eq!(
             actions,
             vec![
@@ -250,6 +291,20 @@ mod tests {
             ]
         );
         // Consumed and malformed files are cleaned up.
-        assert!(poll_actions(dir.path()).is_empty());
+        assert!(poll_actions(dir.path(), Some(&token)).is_empty());
+
+        // Polling without an active session token rejects even validly formatted actions.
+        fs::write(
+            inbox.join("006.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "type": "invite_friend",
+                "peer_id": "peer-123",
+                "token": token,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(poll_actions(dir.path(), None).is_empty());
+        assert!(!inbox.join("006.json").exists());
     }
 }
