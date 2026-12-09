@@ -30,5 +30,7 @@ jobs:
             exit 0
           fi
           SHORT_SHA=$(git rev-parse --short HEAD)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           COMMIT=$(git commit-tree "$TREE" -p "$PARENT" -m "Deploy website from main ($SHORT_SHA)")
           git push origin "$COMMIT:refs/heads/gh-pages"
