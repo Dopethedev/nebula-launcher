@@ -5,6 +5,15 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.14] - 2026-12-09
+
+### Security
+- **Overlay IPC Per-Session Authentication** (`src/overlay.rs`, `src/skin_server.rs`, `src/launcher.rs`, `src/main.rs`, `companion/`): generated a fresh 256-bit `NEBULA_OVERLAY_TOKEN` per Minecraft launch passed strictly via child environment variables, updated `NebulaOverlayBridge` (rebuilt `nebula-companion-0.1.0.jar`) to authenticate `.nebula-overlay/inbox/*.json` actions and reject symlinked overlay paths, and enforced constant-time token verification (`constant_time_eq`) when polling inbox actions.
+- **Workflow Permissions & Windows Authenticode Hook** (`.github/workflows/windows-build.yml`, `.github/workflows/release.yml`): added explicit read-only `permissions` on `windows-build.yml` and added an optional Authenticode `signtool` hook (`WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD`) before Windows checksum and provenance generation.
+
+### Changed
+- **Website Download Links & Pages Sync** (`website/index.html`, `.github/workflows/pages.yml`): updated download links and copy snippets to `v0.1.14` and configured git bot identity for automatic `gh-pages` deployments.
+
 ## [0.1.13] - 2026-12-09
 
 ### Security
