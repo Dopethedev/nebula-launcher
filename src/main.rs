@@ -35,6 +35,7 @@ mod library;
 mod logging;
 mod mods_page;
 mod offline;
+mod overlay;
 mod paths;
 mod regression_tests;
 mod setup;
@@ -43,10 +44,13 @@ mod skin;
 mod skin_server;
 mod theme;
 mod update;
+mod world_backup;
 mod world_page;
 mod worlds;
 
-use std::{path::Path, process::Child, time::Duration};
+use std::{collections::HashSet, path::Path, process::Child, time::Duration};
+
+use anyhow::Context as _;
 
 use eframe::egui::{
     self, Align, Button, Color32, Context, Frame, Layout, Margin, RichText, Stroke, TextEdit, Ui,
@@ -221,6 +225,29 @@ impl Page {
     }
 }
 
+enum PendingInviteSync {
+    WaitingInstance {
+        peer: String,
+        instance_id: String,
+        setup_json: Option<String>,
+    },
+    SyncingMods {
+        peer: String,
+        task: tokio::task::JoinHandle<anyhow::Result<content::setup_share::SyncSummary>>,
+        progress: tokio::sync::watch::Receiver<setup::Progress>,
+    },
+}
+
+fn parse_invite_loader(label: &str) -> setup::loaders::LoaderKind {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "fabric" => setup::loaders::LoaderKind::Fabric,
+        "quilt" => setup::loaders::LoaderKind::Quilt,
+        "forge" => setup::loaders::LoaderKind::Forge,
+        "neoforge" => setup::loaders::LoaderKind::NeoForge,
+        _ => setup::loaders::LoaderKind::Vanilla,
+    }
+}
+
 struct Nebula {
     profile: Profile,
     page: Page,
@@ -254,9 +281,14 @@ struct Nebula {
     chat_input: String,
     typing: std::collections::HashMap<String, std::time::Instant>,
     toasts: std::collections::VecDeque<Toast>,
+    toast_seq: u64,
     live_invites: Vec<invites_page::LiveInvite>,
     joining_invite_peer: Option<String>,
     pending_invite_pack_peer: Option<String>,
+    pending_invite_sync: Option<PendingInviteSync>,
+    last_shared_mods_dir: Option<std::path::PathBuf>,
+    last_shared_invited_peers: HashSet<String>,
+    last_overlay_state: Option<overlay::OverlayState>,
     invited_peers: std::collections::HashMap<String, String>,
     pending_invite_meta: std::collections::HashMap<String, friends::protocol::InviteSetupInfo>,
     was_sharing: bool,
@@ -266,6 +298,7 @@ struct Nebula {
     friends_dir: std::path::PathBuf,
     artwork: Option<egui::TextureHandle>,
     world_shelf: dashboard::WorldShelf,
+    world_backups: world_backup::WorldBackupManager,
     world_search: String,
     new_account_name: String,
     first_run: first_run::FirstRun,
@@ -387,9 +420,14 @@ impl Nebula {
             chat_input: String::new(),
             typing: std::collections::HashMap::new(),
             toasts: std::collections::VecDeque::new(),
+            toast_seq: 1,
             live_invites: Vec::new(),
             joining_invite_peer: None,
             pending_invite_pack_peer: None,
+            pending_invite_sync: None,
+            last_shared_mods_dir: None,
+            last_shared_invited_peers: HashSet::new(),
+            last_overlay_state: None,
             invited_peers: std::collections::HashMap::new(),
             pending_invite_meta: std::collections::HashMap::new(),
             was_sharing: false,
@@ -399,6 +437,7 @@ impl Nebula {
             friends_dir,
             artwork: background::load(&creation.egui_ctx),
             world_shelf: dashboard::WorldShelf::default(),
+            world_backups: world_backup::WorldBackupManager::default(),
             world_search: String::new(),
             new_account_name: String::new(),
             first_run: first_run::FirstRun::new(),
@@ -1712,6 +1751,7 @@ impl Nebula {
                                     changed |= field(ui, "Java executable", &mut offline.java, "java");
                                     changed |= field(ui, "Game directory (optional)", &mut offline.game_directory, "Uses the installation directory by default");
                                     let _ = field(ui, "Extra JVM arguments", &mut offline.jvm_args, "-XX:+UseG1GC");
+                                    let _ = field(ui, "Wrapper command", &mut offline.wrapper_command, "e.g. gamemoderun mangohud");
                                     if changed {
                                         offline.managed_edition = None;
                                     }
@@ -1994,7 +2034,9 @@ impl Nebula {
             && !self.setup.is_busy()
             && !self.mods.is_busy()
             && !self.instances.is_busy()
+            && !self.world_backups.is_busy()
             && !self.worlds.is_busy()
+            && self.pending_invite_sync.is_none()
             && if let Some(inst) = self.active_instance() {
                 launcher::valid_username(self.profile.offline.username.trim())
                     && !inst.needs_install(&self.instances.root)
@@ -2102,6 +2144,7 @@ impl Nebula {
                 {
                     profile.ram_mb = ram;
                 }
+                profile.wrapper_command = self.profile.offline.wrapper_command.clone();
                 Ok(profile)
             })
             .transpose()
@@ -2130,6 +2173,8 @@ impl Nebula {
             && !self.worlds.is_sharing()
             && !self.setup.is_busy()
             && !self.instances.is_busy()
+            && !self.world_backups.is_busy()
+            && self.pending_invite_sync.is_none()
     }
 
     fn mods_page(&mut self, ui: &mut Ui) {
@@ -2522,7 +2567,10 @@ impl Nebula {
     }
 
     fn toast(&mut self, text: String) {
+        let id = self.toast_seq;
+        self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toasts.push_back(Toast {
+            id,
             text,
             detail: None,
             created: std::time::Instant::now(),
@@ -2538,7 +2586,10 @@ impl Nebula {
         self.toasts.retain(
             |toast| !matches!(&toast.action, Some(ToastAction::JoinInvite(p)) if p == &peer),
         );
+        let id = self.toast_seq;
+        self.toast_seq = self.toast_seq.wrapping_add(1);
         self.toasts.push_back(Toast {
+            id,
             text: format!("{from_name} invited you to {world}"),
             detail: Some("Live in your Invite Box — click Join to enter.".to_owned()),
             created: std::time::Instant::now(),
@@ -2552,7 +2603,10 @@ impl Nebula {
 
     pub fn join_live_invite(&mut self, peer: &str) {
         if !self.can_launch() {
-            self.set_message("Close the running game before joining an invite.", true);
+            self.set_message(
+                "Finish the current task or close the game before joining an invite.".to_owned(),
+                true,
+            );
             return;
         }
         if self.worlds.is_busy() || self.worlds.is_guest_connected() {
@@ -2562,6 +2616,138 @@ impl Nebula {
             );
             return;
         }
+        let Some(invite) = self.live_invites.iter().find(|i| i.peer == peer).cloned() else {
+            return;
+        };
+
+        if let Some(info) = &invite.setup {
+            // 1) If host is running a Modrinth modpack, install or switch to it automatically.
+            if let Some(pid) = info.pack_project_id.as_deref() {
+                let active_pid = self
+                    .active_pack()
+                    .and_then(|p| p.modrinth_project_id.as_deref());
+                if active_pid != Some(pid) {
+                    self.switch_to_invite_setup(peer);
+                    let active_pid_after = self
+                        .active_pack()
+                        .and_then(|p| p.modrinth_project_id.as_deref());
+                    if active_pid_after != Some(pid) {
+                        self.install_invite_pack(peer);
+                        return;
+                    }
+                }
+            }
+
+            // 2) Ensure our active setup matches host's MC version and mod loader.
+            let host_loader = parse_invite_loader(&info.loader);
+            let (current_target, _, _) = self.active_modrinth_target();
+            if !current_target
+                .mc_version
+                .eq_ignore_ascii_case(&info.mc_version)
+                || current_target.loader != host_loader
+            {
+                self.switch_to_invite_setup(peer);
+            }
+            let (after_target, _, _) = self.active_modrinth_target();
+            if !after_target
+                .mc_version
+                .eq_ignore_ascii_case(&info.mc_version)
+                || after_target.loader != host_loader
+            {
+                let inst_name = format!(
+                    "{} ({} {})",
+                    invite.world.trim(),
+                    info.mc_version,
+                    host_loader.label()
+                );
+                match self.instances.create_and_install(
+                    &self.runtime,
+                    &inst_name,
+                    &info.mc_version,
+                    host_loader,
+                    info.loader_version.clone(),
+                ) {
+                    Ok(id) => {
+                        self.profile.mode = LaunchMode::Offline;
+                        self.profile.active_instance = Some(id.clone());
+                        self.profile.active_pack = None;
+                        self.pending_invite_sync = Some(PendingInviteSync::WaitingInstance {
+                            peer: peer.to_owned(),
+                            instance_id: id,
+                            setup_json: info.setup_json.clone(),
+                        });
+                        let msg = format!(
+                            "Setting up Minecraft {} ({}) and downloading host mods…",
+                            info.mc_version,
+                            host_loader.label()
+                        );
+                        self.set_message(msg.clone(), false);
+                        self.toast(msg);
+                        return;
+                    }
+                    Err(err) => {
+                        self.set_message(format!("Could not create host setup: {err:#}"), true);
+                        return;
+                    }
+                }
+            }
+
+            // 3) Auto-download any missing Modrinth mods or custom P2P JARs from host.
+            if let Some(json) = info.setup_json.as_deref()
+                && let Some(destination) = self.sharing_destination()
+                && !content::setup_share::mods_in_sync_with_bytes(
+                    json.as_bytes(),
+                    &destination.game,
+                )
+                .unwrap_or(false)
+            {
+                self.start_auto_sync_mods(peer, json.to_owned(), destination);
+                return;
+            }
+        }
+
+        self.connect_live_invite(peer);
+    }
+
+    fn start_auto_sync_mods(
+        &mut self,
+        peer: &str,
+        setup_json: String,
+        destination: content::setup_share::Destination,
+    ) {
+        let (tx, progress) =
+            tokio::sync::watch::channel(setup::Progress::phase("Downloading friend's mods"));
+        let service = self.friends_service.clone();
+        let peer_id = peer.to_owned();
+        let task = self.runtime.spawn(async move {
+            content::setup_share::auto_sync_bytes(
+                setup_json.as_bytes(),
+                destination,
+                move |filename, dest_path| {
+                    let service = service.clone();
+                    let peer_id = peer_id.clone();
+                    async move {
+                        let svc = service.as_ref().context(
+                            "Enable Friends in Settings to download custom mods from host.",
+                        )?;
+                        svc.request_mod_file(&peer_id, &filename, &dest_path).await
+                    }
+                },
+                tx,
+            )
+            .await
+        });
+        self.pending_invite_sync = Some(PendingInviteSync::SyncingMods {
+            peer: peer.to_owned(),
+            task,
+            progress,
+        });
+        let msg = "Downloading host mods before joining…".to_owned();
+        self.set_message(msg.clone(), false);
+        self.toast(msg);
+    }
+
+    fn connect_live_invite(&mut self, peer: &str) {
         let Some(invite) = self.live_invites.iter_mut().find(|i| i.peer == peer) else {
             return;
         };
@@ -2688,6 +2874,17 @@ impl Nebula {
         let skin_port = (self.profile.mode == LaunchMode::Offline)
             .then(|| self.skin_server.as_ref().map(skin_server::SkinServer::port))
             .flatten();
+        if self.profile.mode == LaunchMode::Offline {
+            let (target, _, game_dir) = self.active_modrinth_target();
+            if matches!(
+                target.loader,
+                setup::loaders::LoaderKind::Fabric | setup::loaders::LoaderKind::Quilt
+            ) && target.mc_version == offline::VANILLA_ID
+                && let Some(game_dir) = game_dir
+            {
+                let _ = setup::sync_companion(&game_dir);
+            }
+        }
         let pack = self.pack_profile();
         let result = pack
             .as_ref()
@@ -2766,11 +2963,127 @@ impl Nebula {
             .map(|port| (port, false))
     }
 
+    fn poll_overlay(&mut self) {
+        let Some(game_dir) = self.active_game_dir() else {
+            return;
+        };
+        for action in overlay::poll_actions(&game_dir) {
+            match action {
+                overlay::OverlayAction::InviteFriend { peer_id } => {
+                    self.invite_friend_to_world(&peer_id);
+                }
+                overlay::OverlayAction::SendChat { peer_id, text } => {
+                    let trimmed = text.trim();
+                    if let Some(svc) = self.friends_service.clone()
+                        && !trimmed.is_empty()
+                    {
+                        let body = trimmed.to_owned();
+                        self.runtime.spawn(async move {
+                            let _ = svc.send_chat(&peer_id, &body).await;
+                        });
+                    }
+                }
+                overlay::OverlayAction::DismissInvite { peer_id } => {
+                    self.live_invites.retain(|invite| invite.peer != peer_id);
+                }
+                overlay::OverlayAction::MarkChatRead { peer_id } => {
+                    if let Some(svc) = &self.friends_service {
+                        svc.mark_read(&peer_id);
+                    }
+                }
+            }
+        }
+
+        let self_name = match self.profile.mode {
+            LaunchMode::Microsoft if !self.profile.microsoft_username.trim().is_empty() => {
+                self.profile.microsoft_username.trim().to_owned()
+            }
+            _ => self.profile.offline.username.trim().to_owned(),
+        };
+        let mut friends = Vec::new();
+        if let Some(svc) = &self.friends_service
+            && let Ok(mut data) = svc.data.read().map(|d| d.clone())
+        {
+            data.online_first();
+            for f in data.friends {
+                let status = match f.presence {
+                    friends::model::Presence::InGame => "in_game",
+                    friends::model::Presence::Online => "online",
+                    friends::model::Presence::Offline => "offline",
+                }
+                .to_owned();
+                let last_messages = svc
+                    .messages(&f.id)
+                    .into_iter()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|m| overlay::OverlayChatLine {
+                        from_me: m.from_me,
+                        text: m.text,
+                        time_label: friends::protocol::format_time(m.unix),
+                    })
+                    .collect();
+                friends.push(overlay::OverlayFriend {
+                    invited: self.invited_peers.contains_key(&f.id),
+                    unread: svc.unread(&f.id),
+                    id: f.id,
+                    name: f.name,
+                    mc_username: f.mc_username,
+                    status,
+                    last_messages,
+                });
+            }
+        }
+        let invites = self
+            .live_invites
+            .iter()
+            .map(|invite| {
+                let summary = invite
+                    .setup
+                    .as_ref()
+                    .map(|s| format!("{} · {} ({} mods)", s.mc_version, s.loader, s.mod_count))
+                    .unwrap_or_else(|| "Co-op world".to_owned());
+                overlay::OverlayInvite {
+                    peer: invite.peer.clone(),
+                    from_name: invite.from_name.clone(),
+                    world: invite.world.clone(),
+                    summary,
+                }
+            })
+            .collect();
+        let toasts = self
+            .toasts
+            .iter()
+            .map(|t| overlay::OverlayToast {
+                id: t.id,
+                title: t.text.clone(),
+                detail: t.detail.clone().unwrap_or_default(),
+            })
+            .collect();
+        let state = overlay::OverlayState {
+            self_name,
+            hosting: self.worlds.is_sharing(),
+            guest_connected: self.worlds.is_guest_connected(),
+            session_summary: self.worlds.session_summary(),
+            friends,
+            invites,
+            toasts,
+        };
+        if self.last_overlay_state.as_ref() != Some(&state) {
+            self.last_overlay_state = Some(state.clone());
+            let _ = overlay::write_state(&game_dir, &state);
+        }
+    }
+
     fn poll_launcher(&mut self, ctx: &Context) {
         if self.child.is_none() {
             self.auto_hosted_port = None;
             return;
         }
+        self.poll_overlay();
         if self.profile.auto_host_lan
             && self.profile.friends_enabled
             && !self.worlds.is_sharing()
@@ -2792,10 +3105,14 @@ impl Nebula {
         };
 
         match child.try_wait() {
-            Ok(None) => ctx.request_repaint_after(Duration::from_secs(1)),
+            Ok(None) => ctx.request_repaint_after(Duration::from_millis(350)),
             Ok(Some(status)) => {
                 self.child = None;
                 self.auto_hosted_port = None;
+                self.last_overlay_state = None;
+                if let Some(dir) = self.active_game_dir() {
+                    overlay::clear_state(&dir);
+                }
                 self.console_buf.clear_lan_port();
                 self.worlds.disconnect();
                 if !status.success() {
@@ -2899,6 +3216,16 @@ impl eframe::App for Nebula {
             };
             if !name.is_empty() {
                 service.set_own_name(name);
+            }
+            let current_mods_dir = self.active_game_dir().map(|g| g.join("mods"));
+            if current_mods_dir != self.last_shared_mods_dir {
+                self.last_shared_mods_dir = current_mods_dir.clone();
+                service.set_active_mods_dir(current_mods_dir);
+            }
+            let peers: HashSet<String> = self.invited_peers.keys().cloned().collect();
+            if peers != self.last_shared_invited_peers {
+                self.last_shared_invited_peers = peers.clone();
+                service.set_invited_peers(&peers);
             }
         }
         self.show_update_banner(ui);
@@ -3016,7 +3343,8 @@ impl eframe::App for Nebula {
                                         let can_launch = self.can_launch();
                                         let busy = self.setup.is_busy()
                                             || self.mods.is_busy()
-                                            || self.worlds.is_busy();
+                                            || self.worlds.is_busy()
+                                            || self.pending_invite_sync.is_some();
                                         let is_joining = self.worlds.is_joining();
                                         let guest_status = self.worlds.guest_status();
                                         let (active_target, _, _) = self.active_modrinth_target();
@@ -3106,6 +3434,7 @@ impl eframe::App for Nebula {
                                         let log = self.game_log_path();
                                         self.console_state.show(
                                             ui,
+                                            &self.runtime,
                                             &self.console_buf,
                                             self.child.is_some(),
                                             log.as_deref(),
@@ -3119,10 +3448,125 @@ impl eframe::App for Nebula {
             });
         self.instances
             .show_modals(ui.ctx(), &self.runtime, &mut self.profile.active_instance);
+        let backup_game_dir = self.active_game_dir();
+        let can_modify_backups = self.child.is_none()
+            && !self.setup.is_busy()
+            && !self.mods.is_busy()
+            && !self.instances.is_busy()
+            && !self.worlds.is_busy();
+        self.world_backups.show_modal(
+            ui.ctx(),
+            &self.runtime,
+            backup_game_dir.as_deref(),
+            can_modify_backups,
+        );
+        if let Some(event) =
+            self.world_backups
+                .poll(ui.ctx(), &self.runtime, backup_game_dir.as_deref())
+        {
+            match event {
+                world_backup::BackupEvent::Created { world, filename } => {
+                    self.world_shelf = dashboard::WorldShelf::default();
+                    self.set_message(format!("Backed up '{world}' ({filename})."), false);
+                }
+                world_backup::BackupEvent::Restored { world, filename } => {
+                    self.world_shelf = dashboard::WorldShelf::default();
+                    self.set_message(format!("Restored '{world}' from {filename}."), false);
+                }
+                world_backup::BackupEvent::Error(err) => self.set_message(err, true),
+            }
+        }
         if let Some(event) = self.instances.poll(ui.ctx(), &self.runtime) {
             match event {
-                instances::InstanceEvent::Ready(msg) => self.set_message(msg, false),
-                instances::InstanceEvent::Error(err) => self.set_message(err, true),
+                instances::InstanceEvent::Ready(msg) => {
+                    if let Some(PendingInviteSync::WaitingInstance {
+                        peer,
+                        instance_id,
+                        setup_json,
+                    }) = self.pending_invite_sync.take()
+                    {
+                        self.profile.mode = LaunchMode::Offline;
+                        self.profile.active_instance = Some(instance_id);
+                        self.profile.active_pack = None;
+                        if let Some(json) = setup_json
+                            && let Some(destination) = self.sharing_destination()
+                        {
+                            self.start_auto_sync_mods(&peer, json, destination);
+                        } else {
+                            self.set_message(format!("{msg} Joining world…"), false);
+                            self.connect_live_invite(&peer);
+                        }
+                    } else {
+                        self.set_message(msg, false);
+                    }
+                }
+                instances::InstanceEvent::Error(err) => {
+                    if matches!(
+                        self.pending_invite_sync,
+                        Some(PendingInviteSync::WaitingInstance { .. })
+                    ) {
+                        self.pending_invite_sync = None;
+                    }
+                    self.set_message(err, true);
+                }
+            }
+        }
+        if matches!(
+            self.pending_invite_sync,
+            Some(PendingInviteSync::SyncingMods { .. })
+        ) {
+            let finished = matches!(
+                &self.pending_invite_sync,
+                Some(PendingInviteSync::SyncingMods { task, .. }) if task.is_finished()
+            );
+            if !finished {
+                if let Some(PendingInviteSync::SyncingMods { progress, .. }) =
+                    &self.pending_invite_sync
+                {
+                    let prog = *progress.borrow();
+                    let label = if prog.total > 0 {
+                        format!("{} ({}/{})…", prog.label, prog.done, prog.total)
+                    } else {
+                        format!("{}…", prog.label)
+                    };
+                    self.set_message(label, false);
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            } else if let Some(PendingInviteSync::SyncingMods { peer, task, .. }) =
+                self.pending_invite_sync.take()
+            {
+                match self.runtime.block_on(task) {
+                    Ok(Ok(summary)) => {
+                        if !summary.missing_local.is_empty() {
+                            self.set_message(
+                                format!(
+                                    "Downloaded {} mods, {} local mods, but host could not send: {}. Add those manually.",
+                                    summary.modrinth_mods,
+                                    summary.local_mods,
+                                    summary.missing_local.join(", ")
+                                ),
+                                true,
+                            );
+                        } else {
+                            let synced_total = summary.modrinth_mods + summary.local_mods;
+                            let note = if synced_total > 0 {
+                                format!("Synced {synced_total} host mod(s) — joining world…")
+                            } else {
+                                "Host mods are ready — joining world…".to_owned()
+                            };
+                            self.set_message(note.clone(), false);
+                            self.toast(note);
+                            self.connect_live_invite(&peer);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        self.set_message(format!("Auto-sync mods failed: {err:#}"), true);
+                    }
+                    Err(err) => {
+                        self.set_message(format!("Auto-sync stopped: {err}"), true);
+                    }
+                }
+                ui.ctx().request_repaint();
             }
         }
         self.poll_launcher(ui.ctx());
@@ -3232,6 +3676,7 @@ enum ToastAction {
 
 #[derive(Clone)]
 struct Toast {
+    id: u64,
     text: String,
     detail: Option<String>,
     created: std::time::Instant,

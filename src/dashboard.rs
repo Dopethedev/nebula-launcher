@@ -534,12 +534,22 @@ impl Nebula {
         let world_directory = self.active_game_dir();
         self.world_shelf
             .refresh(ui.ctx(), world_directory.as_deref());
+        self.world_backups
+            .refresh_counts(world_directory.as_deref());
         ui.ctx().request_repaint_after(Duration::from_secs(3));
-        if let Some(world) = self
-            .world_shelf
-            .show(ui, &self.world_search, self.can_launch())
-        {
-            self.launch_world(&world);
+        match self.world_shelf.show(
+            ui,
+            &self.world_search,
+            self.can_launch(),
+            &self.world_backups,
+        ) {
+            Some(WorldAction::Play(world)) => self.launch_world(&world),
+            Some(WorldAction::Backups(world)) => {
+                if let Some(dir) = world_directory.as_deref() {
+                    self.world_backups.open(dir, &world);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1001,6 +1011,11 @@ fn dashboard_column(parent: &mut Ui, id: &'static str, rect: egui::Rect) -> Ui {
     child
 }
 
+pub enum WorldAction {
+    Play(String),
+    Backups(String),
+}
+
 #[derive(Default)]
 pub struct WorldShelf {
     directory: Option<PathBuf>,
@@ -1074,7 +1089,13 @@ impl WorldShelf {
             .collect();
     }
 
-    pub fn show(&self, ui: &mut Ui, search: &str, can_play: bool) -> Option<String> {
+    pub fn show(
+        &self,
+        ui: &mut Ui,
+        search: &str,
+        can_play: bool,
+        backups: &crate::world_backup::WorldBackupManager,
+    ) -> Option<WorldAction> {
         let p = theme::palette(ui.ctx());
         ui.heading("Recent worlds");
         ui.add_space(4.0);
@@ -1106,7 +1127,7 @@ impl WorldShelf {
             return None;
         }
 
-        let mut selected = None;
+        let mut selected: Option<WorldAction> = None;
         let columns = if ui.available_width() >= 478.0 { 2 } else { 1 };
         for row in saves.chunks(columns) {
             let area = ui.available_rect_before_wrap();
@@ -1128,11 +1149,12 @@ impl WorldShelf {
                     },
                     rect,
                 );
-                if cell
-                    .push_id(&save.name, |ui| show_save(ui, save, can_play))
+                let backup_count = backups.count_for(&save.name);
+                if let Some(action) = cell
+                    .push_id(&save.name, |ui| show_save(ui, save, can_play, backup_count))
                     .inner
                 {
-                    selected = Some(save.name.clone());
+                    selected = Some(action);
                 }
                 bottom = bottom.max(cell.min_rect().bottom());
             }
@@ -1146,7 +1168,7 @@ impl WorldShelf {
     }
 }
 
-fn show_save(ui: &mut Ui, save: &Save, can_play: bool) -> bool {
+fn show_save(ui: &mut Ui, save: &Save, can_play: bool, backup_count: usize) -> Option<WorldAction> {
     let p = theme::palette(ui.ctx());
     theme::glass_for(ui.ctx())
         .inner_margin(Margin::same(12))
@@ -1162,8 +1184,17 @@ fn show_save(ui: &mut Ui, save: &Save, can_play: bool) -> bool {
                             .small()
                             .min_size(vec2(44.0, 29.0)),
                     );
-                    let clicked = control
+                    let play_clicked = control
                         .on_disabled_hover_text("Set up Minecraft or close the active game first.")
+                        .clicked();
+                    let backup_label = if backup_count > 0 {
+                        format!("Backups ({backup_count})")
+                    } else {
+                        "Backups".to_owned()
+                    };
+                    let backups_clicked = ui
+                        .add(Button::new(backup_label).small().min_size(vec2(56.0, 29.0)))
+                        .on_hover_text("Create, restore, or manage zip backups for this world.")
                         .clicked();
                     ui.with_layout(Layout::top_down(Align::Min), |ui| {
                         ui.add(egui::Label::new(theme::semibold(&save.name)).truncate());
@@ -1177,7 +1208,13 @@ fn show_save(ui: &mut Ui, save: &Save, can_play: bool) -> bool {
                             .truncate(),
                         );
                     });
-                    clicked
+                    if play_clicked {
+                        Some(WorldAction::Play(save.name.clone()))
+                    } else if backups_clicked {
+                        Some(WorldAction::Backups(save.name.clone()))
+                    } else {
+                        None
+                    }
                 })
                 .inner
             })

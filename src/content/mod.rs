@@ -1,3 +1,4 @@
+mod cache;
 mod modrinth;
 mod pack;
 pub mod setup_share;
@@ -15,15 +16,17 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use tokio::io::AsyncWriteExt;
 
+pub use cache::{CacheStats, cache_stats, clear_cache, default_cache_root};
 pub use modrinth::{
     InstalledEntry, Kind, ModUpdate, PAGE_SIZE, Project, ProjectDetails, SearchResults,
     Target as ModrinthTarget, apply_mod_updates, check_mod_updates, compatible_versions_for,
     import_file_content_local, import_mod, install_content_for, installed_entries,
-    installed_mod_entries, installed_mods, load_project_artwork, project_details,
+    installed_mod_entries, installed_mods, installed_worlds, load_project_artwork, project_details,
     remove_installed_file, search_for, toggle_installed_file,
 };
 pub use pack::{
-    Pack, PackSource, default_mrpack_filename, export_mrpack, install_pack_for, installed_packs,
+    Pack, PackSource, PackUpdate, check_pack_updates, default_mrpack_filename, export_mrpack,
+    install_pack_for, installed_packs, update_installed_pack,
 };
 
 const FILE_LIMIT: u64 = 512 * 1024 * 1024;
@@ -78,23 +81,15 @@ async fn download(
     size: u64,
     destination: &Path,
 ) -> Result<()> {
-    ensure!(
-        size <= FILE_LIMIT
-            && hashes.sha512.len() == 128
-            && hashes.sha512.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Invalid download size or SHA-512 checksum."
-    );
-    let parent = destination.parent().context("Missing download folder.")?;
-    tokio::fs::create_dir_all(parent).await?;
-    let mut last_error = None;
-    for url in urls.iter().take(8) {
-        match download_from(client, url, hashes, size, destination).await {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("The file has no download link.")))
-        .with_context(|| format!("Could not download {}.", destination.display()))
+    cache::download_cached(
+        client,
+        urls,
+        hashes,
+        size,
+        destination,
+        &default_cache_root(),
+    )
+    .await
 }
 
 async fn download_from(

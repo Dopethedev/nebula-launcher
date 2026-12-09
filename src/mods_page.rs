@@ -14,11 +14,11 @@ use tokio::{
 
 use crate::{
     content::{
-        self, InstalledEntry, Kind, ModUpdate, ModrinthTarget, Pack, PackSource, Project,
-        SearchResults, setup_share as share,
+        self, CacheStats, InstalledEntry, Kind, ModUpdate, ModrinthTarget, Pack, PackSource,
+        PackUpdate, Project, SearchResults, setup_share as share,
     },
     primary_button,
-    setup::Progress,
+    setup::{Progress, preflight::human},
     theme,
 };
 
@@ -39,6 +39,7 @@ enum Tab {
     Modpacks,
     ResourcePacks,
     Shaders,
+    DataPacks,
     Installed,
 }
 
@@ -49,6 +50,7 @@ impl Tab {
             Self::Modpacks => Some(Kind::Pack),
             Self::ResourcePacks => Some(Kind::ResourcePack),
             Self::Shaders => Some(Kind::Shader),
+            Self::DataPacks => Some(Kind::DataPack),
             Self::Installed => None,
         }
     }
@@ -59,6 +61,7 @@ impl Tab {
             Self::Modpacks => "Modpacks",
             Self::ResourcePacks => "Resource packs",
             Self::Shaders => "Shaders",
+            Self::DataPacks => "Data packs",
             Self::Installed => "Installed",
         }
     }
@@ -74,6 +77,7 @@ enum Completion {
     SharePreview(Option<Box<share::ImportPlan>>),
     Shared(String),
     Pack(Box<Pack>),
+    PackUpdated(Box<Pack>),
 }
 
 struct Install {
@@ -214,15 +218,23 @@ pub struct ModsPage {
     modpacks: Catalog,
     resourcepacks: Catalog,
     shaders: Catalog,
+    datapacks: Catalog,
     featured: Catalog,
     packs: Vec<Pack>,
     pack_all_versions: bool,
+    pack_updates: Vec<PackUpdate>,
+    pack_update_check_task: Option<JoinHandle<Result<Vec<PackUpdate>>>>,
+    pack_update_status: Option<String>,
     mods_list: Vec<InstalledEntry>,
     resource_packs_list: Vec<InstalledEntry>,
     shaders_list: Vec<InstalledEntry>,
+    worlds_list: Vec<String>,
+    selected_world: Option<String>,
+    datapacks_list: Vec<InstalledEntry>,
     mod_updates: Vec<ModUpdate>,
     update_check_task: Option<JoinHandle<Result<Vec<ModUpdate>>>>,
     update_status: Option<String>,
+    cache_stats: CacheStats,
     viewed_game: Option<PathBuf>,
     install: Option<Install>,
     picker: Option<(Kind, JoinHandle<Option<PathBuf>>)>,
@@ -255,15 +267,23 @@ impl ModsPage {
             modpacks: Catalog::default(),
             resourcepacks: Catalog::default(),
             shaders: Catalog::default(),
+            datapacks: Catalog::default(),
             featured: Catalog::default(),
             packs,
             pack_all_versions: true,
+            pack_updates: Vec::new(),
+            pack_update_check_task: None,
+            pack_update_status: None,
             mods_list: Vec::new(),
             resource_packs_list: Vec::new(),
             shaders_list: Vec::new(),
+            worlds_list: Vec::new(),
+            selected_world: None,
+            datapacks_list: Vec::new(),
             mod_updates: Vec::new(),
             update_check_task: None,
             update_status: None,
+            cache_stats: CacheStats::default(),
             viewed_game: None,
             install: None,
             picker: None,
@@ -388,6 +408,7 @@ impl ModsPage {
                 Tab::Modpacks,
                 Tab::ResourcePacks,
                 Tab::Shaders,
+                Tab::DataPacks,
                 Tab::Installed,
             ] {
                 let selected = self.tab == tab;
@@ -538,6 +559,71 @@ impl ModsPage {
                         });
                     }
                 }
+                Tab::DataPacks => {
+                    if self.viewed_game.as_deref() != game {
+                        self.refresh_mods(game);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::semibold(format!("Data Packs for {target_label}")));
+                        theme::badge_pill(ui, &target.mc_version, p.accent_icon);
+                    });
+                    ui.label(
+                        RichText::new(
+                            "Installed directly into the selected world's saves/<world>/datapacks folder.",
+                        )
+                        .color(p.muted),
+                    );
+                    if game.is_none() {
+                        ui.label(
+                            RichText::new("Install Minecraft first to add data packs.")
+                                .color(p.muted),
+                        );
+                    } else if self.worlds_list.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "Create a single-player world in Minecraft first, then pick it here to install data packs.",
+                            )
+                            .color(p.muted),
+                        );
+                    } else {
+                        let before_world = self.selected_world.clone();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("World:");
+                            let selected_label =
+                                self.selected_world.as_deref().unwrap_or("Select a world");
+                            egui::ComboBox::from_id_salt("mods_datapack_world_picker")
+                                .selected_text(selected_label)
+                                .show_ui(ui, |ui| {
+                                    for world in &self.worlds_list {
+                                        ui.selectable_value(
+                                            &mut self.selected_world,
+                                            Some(world.clone()),
+                                            world,
+                                        );
+                                    }
+                                });
+                            if ui
+                                .add_enabled(
+                                    can_install && self.selected_world.is_some(),
+                                    Button::new("Add local .zip"),
+                                )
+                                .clicked()
+                            {
+                                self.pick(runtime, Kind::DataPack);
+                            }
+                            if let Some(world_dir) = self.selected_world_dir(game)
+                                && ui.button("Open folder").clicked()
+                            {
+                                let dp_dir = world_dir.join("datapacks");
+                                let _ = std::fs::create_dir_all(&dp_dir);
+                                crate::launcher::open_folder(&dp_dir);
+                            }
+                        });
+                        if self.selected_world != before_world {
+                            self.refresh_datapacks(game);
+                        }
+                    }
+                }
                 Tab::Installed => {
                     ui.label(theme::semibold("Installed content"));
                     ui.horizontal_wrapped(|ui| {
@@ -605,6 +691,13 @@ impl ModsPage {
                     self.shaders
                         .show(ui, runtime, kind, target, can_install && game.is_some())
                 }
+                Kind::DataPack => self.datapacks.show(
+                    ui,
+                    runtime,
+                    kind,
+                    target,
+                    can_install && self.selected_world_dir(game).is_some(),
+                ),
             };
             if let Some(project) = install_project {
                 match kind {
@@ -619,6 +712,23 @@ impl ModsPage {
                                 .map(Completion::Imported)
                         });
                     }
+                    Kind::DataPack => {
+                        let Some(world_dir) = self.selected_world_dir(game) else {
+                            return action;
+                        };
+                        let target_owned = target.clone();
+                        self.start(runtime, move |report| async move {
+                            content::install_content_for(
+                                project,
+                                Kind::DataPack,
+                                target_owned,
+                                world_dir,
+                                report,
+                            )
+                            .await
+                            .map(Completion::Imported)
+                        });
+                    }
                     Kind::Pack => {
                         let preferred =
                             (!self.pack_all_versions).then(|| target.mc_version.clone());
@@ -627,16 +737,57 @@ impl ModsPage {
                 }
             }
         } else {
+            if !self.packs.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    let checking_packs = self.pack_update_check_task.is_some();
+                    if ui
+                        .add_enabled(
+                            can_install && !checking_packs && !self.is_busy(),
+                            Button::new(if checking_packs {
+                                "Checking modpacks…"
+                            } else {
+                                "Check modpack updates"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        let packs = self.packs.clone();
+                        self.pack_update_status =
+                            Some("Checking Modrinth for modpack updates…".to_owned());
+                        self.pack_update_check_task =
+                            Some(runtime.spawn(content::check_pack_updates(packs)));
+                    }
+                    if let Some(status) = &self.pack_update_status {
+                        ui.label(RichText::new(status).color(p.accent_icon).size(12.0));
+                    }
+                });
+                ui.add_space(6.0);
+            }
             if self.packs.is_empty() {
                 ui.label(
                     RichText::new("Browse or import a modpack to add it here.").color(p.muted),
                 );
             }
             let mut export_pack: Option<Pack> = None;
+            let mut update_pack: Option<(Pack, PackUpdate)> = None;
             for pack in &self.packs {
+                let pack_upd = self
+                    .pack_updates
+                    .iter()
+                    .find(|u| u.pack_id == pack.id)
+                    .cloned();
                 theme::glass_card(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(theme::heading(&pack.name, 18.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(theme::heading(&pack.name, 18.0));
+                        if let Some(upd) = &pack_upd {
+                            theme::badge_pill(
+                                ui,
+                                &format!("Update -> {}", upd.new_release),
+                                p.online,
+                            );
+                        }
+                    });
                     ui.label(
                         RichText::new(format!(
                             "{}  ·  Minecraft {}  ·  {}",
@@ -659,6 +810,16 @@ impl ModsPage {
                         {
                             action = Some(Action::SelectPack(Some(pack.id.clone())));
                         }
+                        if let Some(upd) = pack_upd
+                            && ui
+                                .add_enabled(
+                                    can_install && !self.is_busy(),
+                                    primary_button(&format!("Update to {}", upd.new_release)),
+                                )
+                                .clicked()
+                        {
+                            update_pack = Some((pack.clone(), upd));
+                        }
                         if ui
                             .add_enabled(
                                 can_install && !self.is_busy(),
@@ -673,6 +834,16 @@ impl ModsPage {
             }
             if let Some(pack) = export_pack {
                 self.start_export_mrpack(runtime, pack);
+            }
+            if let Some((pack, upd)) = update_pack
+                && let Some(root) = self.root.clone()
+            {
+                self.pack_updates.retain(|u| u.pack_id != pack.id);
+                self.start(runtime, move |report| async move {
+                    content::update_installed_pack(root, pack, upd.new_version_id, report)
+                        .await
+                        .map(|updated| Completion::PackUpdated(Box::new(updated)))
+                });
             }
             if self.viewed_game.as_deref() != game {
                 self.refresh_mods(game);
@@ -880,11 +1051,113 @@ impl ModsPage {
                 Ok(false) => {}
                 Err(err) => self.update_status = Some(format!("{err:#}")),
             }
+
+            if !self.worlds_list.is_empty() {
+                ui.add_space(13.0);
+                let before_world = self.selected_world.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::semibold("Data packs world:"));
+                    let label = self.selected_world.as_deref().unwrap_or("Select a world");
+                    egui::ComboBox::from_id_salt("installed_datapack_world_picker")
+                        .selected_text(label)
+                        .show_ui(ui, |ui| {
+                            for world in &self.worlds_list {
+                                ui.selectable_value(
+                                    &mut self.selected_world,
+                                    Some(world.clone()),
+                                    world,
+                                );
+                            }
+                        });
+                });
+                if self.selected_world != before_world {
+                    self.refresh_datapacks(game);
+                }
+                let world_dir = self.selected_world_dir(game);
+                let world_heading = match &self.selected_world {
+                    Some(w) => format!("Installed data packs · {w}"),
+                    None => "Installed data packs".to_owned(),
+                };
+                match show_installed_pack_card(
+                    ui,
+                    &world_heading,
+                    "Data packs installed in this world appear here.",
+                    "datapacks",
+                    Kind::DataPack,
+                    &self.datapacks_list,
+                    world_dir.as_deref(),
+                    can_install,
+                ) {
+                    Ok(true) => reload_list = true,
+                    Ok(false) => {}
+                    Err(err) => self.update_status = Some(format!("{err:#}")),
+                }
+            }
+
+            ui.add_space(13.0);
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::semibold("Shared mod cache (hardlinks)"));
+                    theme::badge_pill(
+                        ui,
+                        &format!(
+                            "{} files · {}",
+                            self.cache_stats.files,
+                            human(self.cache_stats.cache_bytes)
+                        ),
+                        p.accent_icon,
+                    );
+                    if self.cache_stats.saved_bytes > 0 {
+                        theme::badge_pill(
+                            ui,
+                            &format!("Saved {}", human(self.cache_stats.saved_bytes)),
+                            p.online,
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                can_install && self.cache_stats.files > 0 && !self.is_busy(),
+                                Button::new("Clear cache").small(),
+                            )
+                            .clicked()
+                        {
+                            match content::clear_cache(&content::default_cache_root()) {
+                                Ok(()) => {
+                                    self.cache_stats = CacheStats::default();
+                                    self.update_status =
+                                        Some("Cleared shared mod cache.".to_owned());
+                                }
+                                Err(err) => self.update_status = Some(format!("{err:#}")),
+                            }
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("Shared across packs and instances via hardlinks so duplicate mods use no extra disk space.")
+                        .small()
+                        .color(p.muted),
+                );
+            });
             if reload_list {
                 self.refresh_mods(game);
             }
         }
         action
+    }
+
+    fn selected_world_dir(&self, game: Option<&Path>) -> Option<PathBuf> {
+        let game = game?;
+        let world = self.selected_world.as_deref()?;
+        Some(game.join("saves").join(world))
+    }
+
+    fn refresh_datapacks(&mut self, game: Option<&Path>) {
+        self.datapacks_list = self
+            .selected_world_dir(game)
+            .map(|world| content::installed_entries(content::Kind::DataPack, &world))
+            .unwrap_or_default();
     }
 
     fn refresh_mods(&mut self, game: Option<&Path>) {
@@ -903,6 +1176,16 @@ impl ModsPage {
         self.shaders_list = game
             .map(|game| content::installed_entries(content::Kind::Shader, game))
             .unwrap_or_default();
+        self.worlds_list = game.map(content::installed_worlds).unwrap_or_default();
+        if self
+            .selected_world
+            .as_ref()
+            .is_none_or(|w| !self.worlds_list.contains(w))
+        {
+            self.selected_world = self.worlds_list.first().cloned();
+        }
+        self.refresh_datapacks(game);
+        self.cache_stats = content::cache_stats(&content::default_cache_root());
     }
 
     fn pick(&mut self, runtime: &Runtime, kind: Kind) {
@@ -911,6 +1194,7 @@ impl ModsPage {
             Kind::Pack => ("Modrinth modpack", "mrpack"),
             Kind::ResourcePack => ("Resource pack", "zip"),
             Kind::Shader => ("Shader pack", "zip"),
+            Kind::DataPack => ("Data pack", "zip"),
         };
         self.picker = Some((
             kind,
@@ -1035,7 +1319,39 @@ impl ModsPage {
         self.modpacks.poll(ctx, runtime);
         self.resourcepacks.poll(ctx, runtime);
         self.shaders.poll(ctx, runtime);
+        self.datapacks.poll(ctx, runtime);
         self.featured.poll(ctx, runtime);
+        if let Some(task) = &self.pack_update_check_task {
+            if !task.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else {
+                let task = self
+                    .pack_update_check_task
+                    .take()
+                    .expect("pack update check task");
+                match runtime.block_on(task) {
+                    Ok(Ok(updates)) => {
+                        self.pack_update_status = Some(if updates.is_empty() {
+                            "All catalog modpacks are up to date.".to_owned()
+                        } else if updates.len() == 1 {
+                            "1 modpack update available.".to_owned()
+                        } else {
+                            format!("{} modpack updates available.", updates.len())
+                        });
+                        self.pack_updates = updates;
+                    }
+                    Ok(Err(err)) => {
+                        self.pack_update_status =
+                            Some(format!("Modpack update check failed: {err:#}"));
+                    }
+                    Err(err) => {
+                        self.pack_update_status =
+                            Some(format!("Modpack update check stopped: {err}"));
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
         if let Some(task) = &self.update_check_task {
             if !task.is_finished() {
                 ctx.request_repaint_after(Duration::from_millis(120));
@@ -1095,6 +1411,15 @@ impl ModsPage {
                             });
                         }
                     }
+                    Kind::DataPack => {
+                        if let Some(world_dir) = self.selected_world_dir(game) {
+                            self.start(runtime, |_| async move {
+                                content::import_file_content_local(path, Kind::DataPack, world_dir)
+                                    .await
+                                    .map(Completion::Imported)
+                            });
+                        }
+                    }
                 },
                 Ok(None) => {}
                 Err(error) => {
@@ -1145,6 +1470,21 @@ impl ModsPage {
                         .cmp(&second.name)
                         .then(first.release.cmp(&second.release))
                 });
+                self.cache_stats = content::cache_stats(&content::default_cache_root());
+                message
+            }
+            Completion::PackUpdated(pack) => {
+                let pack = *pack;
+                let message = format!("Updated {} to {}.", pack.name, pack.release);
+                self.packs.retain(|existing| existing.id != pack.id);
+                self.packs.push(pack);
+                self.packs.sort_by(|first, second| {
+                    first
+                        .name
+                        .cmp(&second.name)
+                        .then(first.release.cmp(&second.release))
+                });
+                self.refresh_mods(game);
                 message
             }
         }))
@@ -1168,6 +1508,7 @@ impl Catalog {
             Kind::Pack => "Search Modrinth modpacks",
             Kind::ResourcePack => "Search Modrinth resource packs",
             Kind::Shader => "Search Modrinth shaders",
+            Kind::DataPack => "Search Modrinth data packs",
         };
         let mut submit = false;
         ui.horizontal_wrapped(|ui| {

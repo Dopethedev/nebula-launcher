@@ -27,6 +27,7 @@ pub enum Kind {
     Pack,
     ResourcePack,
     Shader,
+    DataPack,
 }
 
 impl Kind {
@@ -36,6 +37,7 @@ impl Kind {
             Self::Pack => "modpack",
             Self::ResourcePack => "resourcepack",
             Self::Shader => "shader",
+            Self::DataPack => "datapack",
         }
     }
 
@@ -45,6 +47,7 @@ impl Kind {
             Self::Pack => "packs",
             Self::ResourcePack => "resourcepacks",
             Self::Shader => "shaderpacks",
+            Self::DataPack => "datapacks",
         }
     }
 
@@ -54,6 +57,7 @@ impl Kind {
             Self::Pack => r#"["fabric","quilt","forge","neoforge","vanilla"]"#.to_owned(),
             Self::ResourcePack => r#"["minecraft"]"#.to_owned(),
             Self::Shader => r#"["iris","optifine","vanilla","minecraft"]"#.to_owned(),
+            Self::DataPack => r#"["datapack"]"#.to_owned(),
         }
     }
 
@@ -61,7 +65,7 @@ impl Kind {
         match self {
             Self::Mod => ".jar",
             Self::Pack => ".mrpack",
-            Self::ResourcePack | Self::Shader => ".zip",
+            Self::ResourcePack | Self::Shader | Self::DataPack => ".zip",
         }
     }
 }
@@ -142,7 +146,7 @@ pub async fn search_for(
                 "categories:vanilla".to_owned(),
             ]);
         }
-        Kind::ResourcePack | Kind::Shader => {}
+        Kind::ResourcePack | Kind::Shader | Kind::DataPack => {}
     }
     facet_groups.push(vec![
         "client_side:required".to_owned(),
@@ -293,7 +297,7 @@ impl Release {
                     "fabric" | "quilt" | "forge" | "neoforge" | "vanilla"
                 )
             }),
-            Kind::ResourcePack | Kind::Shader => true,
+            Kind::ResourcePack | Kind::Shader | Kind::DataPack => true,
         };
         mc_ok && loader_ok && self.file(kind).is_ok()
     }
@@ -376,7 +380,7 @@ pub async fn compatible_versions_for(
     let mut req = client
         .get(format!("{API}project/{id}/version"))
         .query(&[("game_versions", game_versions.as_str())]);
-    if matches!(kind, Kind::Mod | Kind::Pack) {
+    if matches!(kind, Kind::Mod | Kind::Pack | Kind::DataPack) {
         let loaders = kind.loaders(target.loader);
         req = req.query(&[("loaders", loaders.as_str())]);
     }
@@ -456,7 +460,7 @@ pub async fn best_release_for(
     let mut req = client
         .get(format!("{API}project/{id}/version"))
         .query(&[("game_versions", game_versions.as_str())]);
-    if matches!(kind, Kind::Mod | Kind::Pack) {
+    if matches!(kind, Kind::Mod | Kind::Pack | Kind::DataPack) {
         let loaders = kind.loaders(target.loader);
         req = req.query(&[("loaders", loaders.as_str())]);
     }
@@ -561,6 +565,28 @@ pub fn installed_mod_entries(game: &Path) -> Vec<InstalledEntry> {
         .collect();
     items.sort_by_key(|entry| entry.filename.to_lowercase());
     items
+}
+
+pub fn installed_worlds(game: &Path) -> Vec<String> {
+    let mut worlds: Vec<String> = fs::read_dir(game.join("saves"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let path = entry.path();
+            if entry.file_type().ok()?.is_dir()
+                && portable_name(&name)
+                && path.join("level.dat").is_file()
+            {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    worlds.sort_by_key(|name| name.to_lowercase());
+    worlds
 }
 
 pub fn installed_entries(kind: Kind, game: &Path) -> Vec<InstalledEntry> {

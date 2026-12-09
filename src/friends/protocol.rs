@@ -4,7 +4,9 @@
 //! invites travel directly between launchers (relay fallback via Iroh).
 
 use std::{
-    path::PathBuf,
+    collections::HashSet,
+    io::Write as _,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
@@ -12,12 +14,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, SecretKey,
     endpoint::{Connection, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha512};
 use tokio::sync::mpsc;
 
 use super::model::{FriendsData, Presence};
@@ -63,6 +66,16 @@ pub enum FriendMsg {
         mc_username: String,
         slim: bool,
         png_bytes: Vec<u8>,
+    },
+    /// Request a missing local non-Modrinth `.jar` mod from an inviting friend (`v0.1.11+`).
+    ModFileRequest { filename: String },
+    /// Chunked response for `ModFileRequest` (chunk size capped below `MAX_MESSAGE`).
+    ModFileChunk {
+        ok: bool,
+        sha512: String,
+        total_size: u64,
+        data: Vec<u8>,
+        error: String,
     },
 }
 
@@ -202,6 +215,8 @@ pub struct FriendsService {
     directory: PathBuf,
     own_name: Arc<RwLock<String>>,
     in_game: Arc<RwLock<bool>>,
+    active_mods_dir: Arc<RwLock<Option<PathBuf>>>,
+    invited_peers: Arc<RwLock<HashSet<String>>>,
     persist_lock: Arc<Mutex<()>>,
     invite_send_lock: Arc<tokio::sync::Mutex<()>>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -234,6 +249,8 @@ impl FriendsService {
         let (events, receiver) = mpsc::unbounded_channel();
         let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
         let persist_lock = Arc::new(Mutex::new(()));
+        let active_mods_dir = Arc::new(RwLock::new(None));
+        let invited_peers = Arc::new(RwLock::new(HashSet::new()));
         let service_state = ServiceState {
             endpoint: endpoint.clone(),
             data: data.clone(),
@@ -241,6 +258,8 @@ impl FriendsService {
             directory: directory.clone(),
             own_name: Arc::new(RwLock::new(own_name.clone())),
             in_game: Arc::new(RwLock::new(false)),
+            active_mods_dir: active_mods_dir.clone(),
+            invited_peers: invited_peers.clone(),
             persist_lock: persist_lock.clone(),
             shutdown: shutdown_rx.clone(),
             events: events.clone(),
@@ -261,6 +280,8 @@ impl FriendsService {
             directory,
             own_name: service_state.own_name.clone(),
             in_game: service_state.in_game.clone(),
+            active_mods_dir,
+            invited_peers,
             persist_lock,
             invite_send_lock: Arc::new(tokio::sync::Mutex::new(())),
             shutdown,
@@ -528,6 +549,36 @@ impl FriendsService {
         Ok(())
     }
 
+    /// Update the active setup's `mods/` directory so invited friends can
+    /// pull local non-Modrinth JARs over P2P.
+    pub fn set_active_mods_dir(&self, dir: Option<PathBuf>) {
+        *self.active_mods_dir.write().expect("mods_dir poisoned") = dir;
+    }
+
+    /// Update the set of peers currently holding an active world invite from us.
+    pub fn set_invited_peers(&self, peers: &HashSet<String>) {
+        *self.invited_peers.write().expect("invited_peers poisoned") = peers.clone();
+    }
+
+    /// Download a local non-Modrinth `.jar` mod directly from an inviting friend.
+    pub async fn request_mod_file(
+        &self,
+        peer_id: &str,
+        filename: &str,
+        destination: &Path,
+    ) -> Result<()> {
+        let parsed = peer_id
+            .parse::<iroh::EndpointId>()
+            .context("Invalid friend id.")?;
+        download_mod_from_endpoint(
+            &self.endpoint,
+            EndpointAddr::new(parsed),
+            filename,
+            destination,
+        )
+        .await
+    }
+
     /// Best-effort sync of our custom offline skin PNG to a friend.
     pub async fn send_profile_skin(
         &self,
@@ -576,6 +627,8 @@ struct ServiceState {
     directory: PathBuf,
     own_name: Arc<RwLock<String>>,
     in_game: Arc<RwLock<bool>>,
+    active_mods_dir: Arc<RwLock<Option<PathBuf>>>,
+    invited_peers: Arc<RwLock<HashSet<String>>>,
     persist_lock: Arc<Mutex<()>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     events: mpsc::UnboundedSender<FriendEvent>,
@@ -853,6 +906,11 @@ async fn handle_stream(
             }
             None
         }
+        FriendMsg::ModFileRequest { filename } => {
+            stream_local_mod(&mut send, &state, &peer_id, &filename).await?;
+            let _ = send.finish();
+            return Ok(());
+        }
         // responses arriving on a spawned stream are ignored here
         _ => None,
     };
@@ -893,6 +951,187 @@ async fn send_to_inner(
         .ok()
         .and_then(|result| result.ok());
     Ok(response)
+}
+
+const MAX_SHARED_MOD_JAR: u64 = 64 * 1024 * 1024;
+const MOD_CHUNK_BYTES: usize = 40 * 1024;
+
+async fn send_mod_error(send: &mut SendStream, message: &str) -> Result<()> {
+    write_message(
+        send,
+        &FriendMsg::ModFileChunk {
+            ok: false,
+            sha512: String::new(),
+            total_size: 0,
+            data: Vec::new(),
+            error: message.to_owned(),
+        },
+    )
+    .await
+}
+
+async fn stream_local_mod(
+    send: &mut SendStream,
+    state: &ServiceState,
+    peer_id: &str,
+    filename: &str,
+) -> Result<()> {
+    let is_authorized = {
+        let is_friend = state
+            .data
+            .read()
+            .expect("friends poisoned")
+            .is_friend(peer_id);
+        let is_invited = state
+            .invited_peers
+            .read()
+            .expect("invited_peers poisoned")
+            .contains(peer_id);
+        is_friend && is_invited
+    };
+    if !is_authorized {
+        return send_mod_error(send, "Not invited to download host mods.").await;
+    }
+    if !crate::content::setup_share::is_shareable_jar_name(filename) {
+        return send_mod_error(send, "Invalid mod filename.").await;
+    }
+    let Some(mods_dir) = state
+        .active_mods_dir
+        .read()
+        .expect("mods_dir poisoned")
+        .clone()
+    else {
+        return send_mod_error(send, "Host has no active mods folder.").await;
+    };
+    let path = mods_dir.join(filename);
+    let loaded = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
+        let meta = std::fs::symlink_metadata(&path).context("Mod file not found.")?;
+        ensure!(
+            meta.is_file() && meta.len() <= MAX_SHARED_MOD_JAR,
+            "Mod JAR exceeds 64 MiB limit."
+        );
+        let bytes = std::fs::read(&path)?;
+        let sha512 = hex::encode(Sha512::digest(&bytes));
+        Ok((bytes, sha512))
+    })
+    .await?;
+
+    let (bytes, sha512) = match loaded {
+        Ok(pair) => pair,
+        Err(err) => return send_mod_error(send, &err.to_string()).await,
+    };
+    let total_size = bytes.len() as u64;
+    if bytes.is_empty() {
+        write_message(
+            send,
+            &FriendMsg::ModFileChunk {
+                ok: true,
+                sha512,
+                total_size: 0,
+                data: Vec::new(),
+                error: String::new(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+    for chunk in bytes.chunks(MOD_CHUNK_BYTES) {
+        write_message(
+            send,
+            &FriendMsg::ModFileChunk {
+                ok: true,
+                sha512: sha512.clone(),
+                total_size,
+                data: chunk.to_vec(),
+                error: String::new(),
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn download_mod_from_endpoint(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    filename: &str,
+    destination: &Path,
+) -> Result<()> {
+    ensure!(
+        crate::content::setup_share::is_shareable_jar_name(filename),
+        "Invalid requested mod filename."
+    );
+    let parent = destination.parent().context("Missing mods folder.")?;
+    std::fs::create_dir_all(parent)?;
+
+    let connection = tokio::time::timeout(TIMEOUT, endpoint.connect(addr, FRIEND_ALPN))
+        .await
+        .context("Host friend did not respond.")?
+        .context("Could not reach host friend for mod download.")?;
+    let (mut send, mut recv) = connection.open_bi().await?;
+    write_message(
+        &mut send,
+        &FriendMsg::ModFileRequest {
+            filename: filename.to_owned(),
+        },
+    )
+    .await?;
+    let _ = send.finish();
+
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut hash = Sha512::new();
+    let mut expected_sha: Option<String> = None;
+    let mut expected_size: Option<u64> = None;
+    let mut written: u64 = 0;
+
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(20), read_message(&mut recv))
+            .await
+            .context("Timed out downloading mod from friend.")??;
+        let FriendMsg::ModFileChunk {
+            ok,
+            sha512,
+            total_size,
+            data,
+            error,
+        } = msg
+        else {
+            anyhow::bail!("Unexpected response while downloading {filename}.");
+        };
+        ensure!(ok, "Host declined {filename}: {error}");
+        ensure!(
+            total_size <= MAX_SHARED_MOD_JAR,
+            "Host mod {filename} exceeds 64 MiB limit."
+        );
+        if let Some(prev) = &expected_sha {
+            ensure!(prev == &sha512, "Inconsistent hash during P2P transfer.");
+        } else {
+            expected_sha = Some(sha512);
+        }
+        if let Some(prev) = expected_size {
+            ensure!(prev == total_size, "Inconsistent size during P2P transfer.");
+        } else {
+            expected_size = Some(total_size);
+        }
+        written = written.saturating_add(data.len() as u64);
+        ensure!(
+            written <= total_size,
+            "Mod download exceeded advertised size."
+        );
+        hash.update(&data);
+        temp.as_file_mut().write_all(&data)?;
+        if written >= total_size {
+            break;
+        }
+    }
+    let expected = expected_sha.context("Missing mod checksum.")?;
+    ensure!(
+        hex::encode(hash.finalize()).eq_ignore_ascii_case(&expected),
+        "Downloaded mod {filename} failed SHA-512 verification."
+    );
+    temp.as_file_mut().flush()?;
+    temp.persist_noclobber(destination)?;
+    Ok(())
 }
 
 async fn write_message(send: &mut SendStream, message: &FriendMsg) -> Result<()> {
@@ -1296,6 +1535,52 @@ mod e2e_tests {
                 .is_friend(&stranger.id_string())
         );
         assert!(alice.messages(&stranger.id_string()).is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streams_local_mod_jar_only_to_invited_friend() -> Result<()> {
+        let (alice, _alice_rx, _a) = local_service("Alice").await?;
+        let (bob, _bob_rx, _b) = local_service("Bob").await?;
+        let alice_mods = tempfile::tempdir()?;
+        let payload = vec![0x50u8, 0x4b, 0x03, 0x04, 1, 2, 3, 4];
+        std::fs::write(alice_mods.path().join("custom-friend-mod.jar"), &payload)?;
+        alice.set_active_mods_dir(Some(alice_mods.path().to_owned()));
+
+        let mut alice_addr = alice.my_addr();
+        if let Some(port) = alice
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(SocketAddr::is_ipv4)
+            .map(|a| a.port())
+        {
+            alice_addr = iroh::EndpointAddr::new(alice.endpoint.id())
+                .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        }
+
+        let bob_dest = tempfile::tempdir()?;
+        // Denied before Bob is an invited friend.
+        let denied = download_mod_from_endpoint(
+            &bob.endpoint,
+            alice_addr.clone(),
+            "custom-friend-mod.jar",
+            &bob_dest.path().join("denied.jar"),
+        )
+        .await;
+        assert!(denied.is_err());
+
+        // Make Bob a friend + mark invited.
+        {
+            let mut data = alice.data.write().expect("poisoned");
+            data.add_friend(&bob.id_string(), "Bob", "BobMC", unix_now())?;
+        }
+        alice.set_invited_peers(&HashSet::from([bob.id_string()]));
+
+        let ok_dest = bob_dest.path().join("custom-friend-mod.jar");
+        download_mod_from_endpoint(&bob.endpoint, alice_addr, "custom-friend-mod.jar", &ok_dest)
+            .await?;
+        assert_eq!(std::fs::read(&ok_dest)?, payload);
         Ok(())
     }
 }

@@ -52,7 +52,7 @@ pub async fn check_internet(client: &reqwest::Client, url: &str, timeout_secs: u
     }
 }
 
-fn human(bytes: u64) -> String {
+pub fn human(bytes: u64) -> String {
     const GB: u64 = 1_073_741_824;
     const MB: u64 = 1_048_576;
     if bytes >= GB {

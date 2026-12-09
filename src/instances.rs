@@ -46,6 +46,7 @@ pub struct InstanceConfig {
     pub java_path: String,
     pub ram_mb: Option<u32>,
     pub jvm_args: String,
+    pub wrapper_command: String,
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
     pub favorite: bool,
@@ -67,6 +68,7 @@ impl Default for InstanceConfig {
             java_path: String::new(),
             ram_mb: None,
             jvm_args: String::new(),
+            wrapper_command: String::new(),
             window_width: None,
             window_height: None,
             favorite: false,
@@ -123,6 +125,11 @@ impl InstanceConfig {
                 self.jvm_args.clone()
             } else {
                 base.jvm_args.clone()
+            },
+            wrapper_command: if !self.wrapper_command.trim().is_empty() {
+                self.wrapper_command.clone()
+            } else {
+                base.wrapper_command.clone()
             },
             window_width: self.window_width.or(base.window_width),
             window_height: self.window_height.or(base.window_height),
@@ -351,6 +358,34 @@ impl InstanceManager {
             inst.ram_mb = Some(ram_mb);
             let _ = inst.save(&self.root);
         }
+    }
+
+    pub fn create_and_install(
+        &mut self,
+        runtime: &Runtime,
+        name: &str,
+        mc_version: &str,
+        loader: LoaderKind,
+        loader_version: Option<String>,
+    ) -> Result<String> {
+        let trimmed_name = name.trim();
+        ensure!(!trimmed_name.is_empty(), "Instance name cannot be empty.");
+        let id = slugify_instance_id(trimmed_name, &self.instances);
+        let color = ICON_SWATCHES[self.instances.len() % ICON_SWATCHES.len()];
+        let inst = InstanceConfig {
+            id: id.clone(),
+            name: trimmed_name.to_owned(),
+            mc_version: mc_version.to_owned(),
+            loader,
+            loader_version: loader_version.clone(),
+            version_id: loaders::expected_version_id(mc_version, loader, loader_version.as_deref()),
+            icon_color: color,
+            ..Default::default()
+        };
+        inst.save(&self.root)?;
+        self.instances.push(inst);
+        self.start_install(runtime, &id);
+        Ok(id)
     }
 
     pub fn start_install(&mut self, runtime: &Runtime, id: &str) {
@@ -783,30 +818,17 @@ impl InstanceManager {
                                 primary_button("Create & Install"),
                             )
                             .clicked()
+                            && let Ok(id) = self.create_and_install(
+                                runtime,
+                                &self.draft_name.clone(),
+                                &self.draft_mc.clone(),
+                                self.draft_loader,
+                                self.draft_loader_ver.clone(),
+                            )
                         {
-                            let id = slugify_instance_id(&self.draft_name, &self.instances);
-                            let color = ICON_SWATCHES[self.instances.len() % ICON_SWATCHES.len()];
-                            let inst = InstanceConfig {
-                                id: id.clone(),
-                                name: self.draft_name.trim().to_owned(),
-                                mc_version: self.draft_mc.clone(),
-                                loader: self.draft_loader,
-                                loader_version: self.draft_loader_ver.clone(),
-                                version_id: loaders::expected_version_id(
-                                    &self.draft_mc,
-                                    self.draft_loader,
-                                    self.draft_loader_ver.as_deref(),
-                                ),
-                                icon_color: color,
-                                ..Default::default()
-                            };
-                            if inst.save(&self.root).is_ok() {
-                                self.instances.push(inst);
-                                *active_instance = Some(id.clone());
-                                self.start_install(runtime, &id);
-                                self.create_open = false;
-                                created_id = Some(id);
-                            }
+                            *active_instance = Some(id.clone());
+                            self.create_open = false;
+                            created_id = Some(id);
                         }
                         if ui.button("Cancel").clicked() {
                             self.create_open = false;
@@ -860,6 +882,14 @@ impl InstanceManager {
                     ui.add(
                         TextEdit::singleline(&mut draft.jvm_args)
                             .hint_text("-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions")
+                            .desired_width(ui.available_width()),
+                    );
+
+                    ui.add_space(8.0);
+                    ui.label(theme::semibold("Wrapper Command (optional)"));
+                    ui.add(
+                        TextEdit::singleline(&mut draft.wrapper_command)
+                            .hint_text("e.g. gamemoderun mangohud")
                             .desired_width(ui.available_width()),
                     );
 

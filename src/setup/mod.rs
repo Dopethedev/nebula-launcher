@@ -231,6 +231,20 @@ pub fn install_companion(game: &Path) -> Result<()> {
         .context("Could not install the Nebula companion mod.")
 }
 
+/// Ensure `mods/nebula-companion-0.1.0.jar` is present and matches the embedded
+/// build (unless the user explicitly disabled it via `.disabled`).
+pub fn sync_companion(game: &Path) -> Result<()> {
+    let mods = game.join("mods");
+    if mods.join(format!("{COMPANION_NAME}.disabled")).exists() {
+        return Ok(());
+    }
+    let dest = mods.join(COMPANION_NAME);
+    if std::fs::read(&dest).ok().as_deref() != Some(COMPANION) {
+        install_companion(game)?;
+    }
+    Ok(())
+}
+
 /// Install any Minecraft version + optional mod loader (`Vanilla`, `Fabric`, `Quilt`, `Forge`, `NeoForge`)
 /// into `root/game-files`, returning `(version_id, java_executable)`.
 pub async fn install_versioned(

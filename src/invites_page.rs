@@ -298,8 +298,13 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
                                         .as_deref()
                                         .map(|name| format!(" ({name})"))
                                         .unwrap_or_default();
+                                    let auto_hint = if info.setup_json.is_some() {
+                                        " Click Sync & Join to auto-download matching setup & mods."
+                                    } else {
+                                        ""
+                                    };
                                     format!(
-                                        "Setup mismatch: host uses {} {}{pack_hint}; you have {} {active_loader}.",
+                                        "Setup mismatch: host uses {} {}{pack_hint}; you have {} {active_loader}.{auto_hint}",
                                         info.mc_version, info.loader, active_mc_version
                                     )
                                 };
@@ -363,8 +368,16 @@ pub fn show(ui: &mut Ui, view: InvitesView<'_>) -> Option<InviteAction> {
                                 sync_clicked = true;
                             }
                         }
+                        let can_auto_sync_join = setup_mismatch
+                            && !can_install_pack
+                            && invite
+                                .setup
+                                .as_ref()
+                                .is_some_and(|s| s.setup_json.is_some());
                         let join_label = if is_this_joining {
                             "Joining…"
+                        } else if can_auto_sync_join {
+                            "Sync & Join"
                         } else {
                             "Join World"
                         };

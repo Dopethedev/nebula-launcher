@@ -148,6 +148,10 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 32 && id.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
+pub fn is_shareable_jar_name(name: &str) -> bool {
+    shareable_jar(name)
+}
+
 fn shareable_jar(name: &str) -> bool {
     portable_name(name)
         && name.len() <= 255
@@ -262,6 +266,124 @@ pub async fn plan_import(
 ) -> Result<ImportPlan> {
     let manifest = load_manifest(path)?;
     plan_manifest_import(manifest, destination, progress).await
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncSummary {
+    pub modrinth_mods: usize,
+    pub local_mods: usize,
+    pub missing_local: Vec<String>,
+}
+
+/// Fast local check: returns `true` when all Modrinth mods (matching version IDs)
+/// and local `.jar` filenames in `bytes` are already present in `game/mods`.
+pub fn mods_in_sync_with_bytes(bytes: &[u8], game: &Path) -> Result<bool> {
+    let manifest = load_manifest_bytes(bytes)?;
+    let before = Inventory::read(game)?;
+    for entry in &manifest.mods {
+        if entry.project_id.is_empty() {
+            if !before.jars.contains(&entry.filename) {
+                return Ok(false);
+            }
+        } else {
+            let Some(installed) = before.installed(&entry.project_id) else {
+                return Ok(false);
+            };
+            if !entry.version_id.is_empty() && installed.version != entry.version_id {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Synchronize all Modrinth mods and missing local `.jar` mods from an invite's
+/// `.nebula-setup` JSON payload into `destination`.
+pub async fn auto_sync_bytes<F, Fut>(
+    bytes: &[u8],
+    destination: Destination,
+    fetch_local: F,
+    progress: watch::Sender<Progress>,
+) -> Result<SyncSummary>
+where
+    F: Fn(String, PathBuf) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let game = destination.game.clone();
+    fs::create_dir_all(game.join("mods"))?;
+    let plan = plan_import_bytes(bytes, destination, progress.clone()).await?;
+    let modrinth_mods = plan
+        .incoming
+        .iter()
+        .filter(|(project, item)| {
+            !matches!(
+                plan.before.installed(project),
+                Some(entry) if entry.version == item.version && entry.filename == item.file.filename
+            )
+        })
+        .count();
+    let missing_local = plan.missing_local.clone();
+
+    if modrinth_mods > 0 {
+        let client = client()?;
+        apply_with(plan, progress.clone(), |file, path| {
+            let client = client.clone();
+            async move { file.download(&client, &path).await }
+        })
+        .await?;
+    }
+
+    let mut local_mods = 0usize;
+    let mut still_missing = Vec::new();
+    let mods_dir = game.join("mods");
+    let total_local = missing_local.len();
+    for (done, filename) in missing_local.into_iter().enumerate() {
+        ensure!(
+            shareable_jar(&filename),
+            "Invalid shared mod filename: {filename}."
+        );
+        progress.send_replace(Progress {
+            label: "Downloading custom mods from friend",
+            done,
+            total: total_local,
+        });
+        let dest = mods_dir.join(&filename);
+        if dest.is_file() {
+            continue;
+        }
+        match fetch_local(filename.clone(), dest.clone()).await {
+            Ok(()) => {
+                // Verify downloaded file is a valid zip/mod archive before accepting it.
+                let valid = super::open_archive(&dest)
+                    .map(|mut archive| {
+                        [
+                            "fabric.mod.json",
+                            "quilt.mod.json",
+                            "META-INF/mods.toml",
+                            "META-INF/neoforge.mods.toml",
+                        ]
+                        .iter()
+                        .any(|marker| archive.by_name(marker).is_ok())
+                    })
+                    .unwrap_or(false);
+                if !valid {
+                    let _ = fs::remove_file(&dest);
+                    anyhow::bail!("Received invalid mod JAR {filename} from friend.");
+                }
+                local_mods += 1;
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&dest);
+                still_missing.push(filename);
+            }
+        }
+    }
+
+    Ok(SyncSummary {
+        modrinth_mods,
+        local_mods,
+        missing_local: still_missing,
+    })
 }
 
 /// Reads metadata from an in-memory `.nebula-setup` JSON payload (e.g. received in a world invite).
@@ -935,6 +1057,48 @@ mod tests {
         eprintln!(
             "Exported Iris 1.8.7; applied its required Sodium 0.6.9 over 0.6.1; verified download failure, saves isolation, and restore."
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_sync_detects_missing_local_jar_and_fetches_valid_mod() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let receiver = destination(root.path(), "FriendNoMods");
+        let manifest = SetupManifest {
+            format: SETUP_FORMAT,
+            name: "HostSetup".to_owned(),
+            game_version: "1.21.1".to_owned(),
+            loader: Some("fabric".to_owned()),
+            mods: vec![SharedMod {
+                project_id: String::new(),
+                version_id: String::new(),
+                name: "cool-mod.jar".to_owned(),
+                filename: "cool-mod.jar".to_owned(),
+            }],
+            ram_mb: None,
+            created: String::new(),
+        };
+        let bytes = serde_json::to_vec(&manifest)?;
+        assert!(!mods_in_sync_with_bytes(&bytes, &receiver.game)?);
+
+        let summary = auto_sync_bytes(
+            &bytes,
+            receiver.clone(),
+            |_filename, dest| async move {
+                use std::io::Write as _;
+                let f = fs::File::create(&dest)?;
+                let mut zip = zip::ZipWriter::new(f);
+                zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+                zip.write_all(br#"{"schemaVersion":1,"id":"coolmod"}"#)?;
+                zip.finish()?;
+                Ok(())
+            },
+            progress(),
+        )
+        .await?;
+        assert_eq!(summary.local_mods, 1);
+        assert!(summary.missing_local.is_empty());
+        assert!(mods_in_sync_with_bytes(&bytes, &receiver.game)?);
         Ok(())
     }
 }

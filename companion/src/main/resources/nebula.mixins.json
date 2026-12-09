@@ -2,7 +2,13 @@
   "required": true,
   "package": "dev.nebula.companion.mixin",
   "compatibilityLevel": "JAVA_21",
-  "client": ["IntegratedServerMixin"],
+  "client": [
+    "GameMenuScreenMixin",
+    "InGameHudMixin",
+    "IntegratedServerMixin",
+    "KeyboardMixin",
+    "TitleScreenMixin"
+  ],
   "injectors": {
     "defaultRequire": 1
   }

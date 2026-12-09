@@ -5,6 +5,20 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.11] - 2026-12-09
+
+### Added
+- **Auto-Sync Host Setup & Mods on Friend Join** (`src/main.rs`, `src/invites_page.rs`, `src/instances.rs`, `src/content/setup_share.rs`, `src/friends/protocol.rs`): clicking **Sync & Join** (or **Join World**) on a friend's invite automatically installs/switches to a matching `.mrpack` modpack or creates and installs a matching Minecraft version + loader instance, downloads missing Modrinth mods, and securely streams non-Modrinth custom `.jar` mods directly P2P over Iroh from the host before connecting.
+- **Data Packs Manager & 1-Click `.mrpack` Updater** (`src/content/modrinth.rs`, `src/content/pack.rs`, `src/mods_page.rs`): browse, import, enable/disable, and remove world data packs (`saves/<world>/datapacks`) per world, plus check and apply catalog `.mrpack` modpack updates atomically while preserving saves, backups, screenshots, logs, and user settings.
+- **Shared Mod Cache with Hardlinks** (`src/content/cache.rs`, `src/content/mod.rs`, `src/mods_page.rs`): content-addressable SHA-512 blob cache (`mod-cache`) that hardlinks shared mods and assets across setups and modpacks without duplicate downloads, with live space-saved stats and **Clear cache**.
+- **In-Game Social Overlay** (`companion/`, `src/overlay.rs`, `src/setup/mod.rs`, `src/main.rs`): updated `nebula-companion-0.1.0.jar` for Fabric/Quilt `1.21.1` with **`F8`**, Pause & Title Screen **Nebula Social** panel (share local world, friend list, 1-click invites, live chat, invite inbox) and non-intrusive top-right HUD notifications, auto-synced before launch.
+- **World Save Backups & Restore** (`src/world_backup.rs`, `src/dashboard.rs`, `src/main.rs`): zip backups of `saves/<world>` with list, atomic swap restore, delete, and zip-slip/symlink protections.
+- **One-Click `mclo.gs` Log Upload** (`src/console.rs`): sensitive token redaction, 25,000-line / 9 MiB tail truncation, automatic clipboard copy, and inline link banner.
+- **Custom / Linux Wrapper Commands** (`src/offline.rs`, `src/instances.rs`, `src/main.rs`): wrap Minecraft Java launches per instance or globally with commands like `gamemoderun` or `mangohud`.
+
+### Changed
+- **Website Download Links** (`website/index.html`): updated download links and copy snippets to `v0.1.11`.
+
 ## [0.1.10] - 2026-12-09
 
 ### Changed

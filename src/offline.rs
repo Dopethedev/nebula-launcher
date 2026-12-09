@@ -40,6 +40,9 @@ pub struct OfflineProfile {
     /// Optional extra JVM arguments per setup.
     #[serde(default)]
     pub jvm_args: String,
+    /// Optional wrapper command prefix (e.g. `gamemoderun mangohud`).
+    #[serde(default)]
+    pub wrapper_command: String,
     /// Optional window resolution override.
     #[serde(default)]
     pub window_width: Option<u32>,
@@ -66,6 +69,7 @@ impl Default for OfflineProfile {
             skin_path: String::new(),
             skin_slim: false,
             jvm_args: String::new(),
+            wrapper_command: String::new(),
             window_width: None,
             window_height: None,
             loader: LoaderKind::Vanilla,
@@ -313,11 +317,12 @@ impl OfflineProfile {
         );
 
         let java = self.java.trim();
-        let mut command = Command::new(if java.is_empty() {
+        let java_bin = if java.is_empty() {
             crate::paths::exe_name("java")
         } else {
             java.to_owned()
-        });
+        };
+        let mut command = build_launch_command(&self.wrapper_command, &java_bin);
         // Prevent external JVM env overrides from leaking into Minecraft (matches SKLauncher 4.0).
         command
             .env_remove("JAVA_TOOL_OPTIONS")
@@ -578,6 +583,18 @@ impl OfflineProfile {
             Some(QuickPlay::World(_)) | None => {}
         }
         Ok(command)
+    }
+}
+
+fn build_launch_command(wrapper_command: &str, java_bin: &str) -> Command {
+    let wrapper_args = split_shell_args(wrapper_command);
+    if let Some((program, rest)) = wrapper_args.split_first() {
+        let mut command = Command::new(program);
+        command.args(rest);
+        command.arg(java_bin);
+        command
+    } else {
+        Command::new(java_bin)
     }
 }
 
@@ -1158,6 +1175,27 @@ mod launch_tests {
         assert_eq!(
             split_legacy_server_address("play.example.net"),
             ("play.example.net", "25565")
+        );
+    }
+
+    #[test]
+    fn wrapper_command_wraps_java_invocation() {
+        let direct = build_launch_command("   ", "/opt/jdk/bin/java");
+        assert_eq!(direct.get_program(), "/opt/jdk/bin/java");
+        assert_eq!(direct.get_args().count(), 0);
+
+        let wrapped = build_launch_command(
+            r#"gamemoderun env "MANGOHUD_CONFIG=fps_limit=60" mangohud"#,
+            "java",
+        );
+        assert_eq!(wrapped.get_program(), "gamemoderun");
+        let args: Vec<_> = wrapped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["env", "MANGOHUD_CONFIG=fps_limit=60", "mangohud", "java"]
         );
     }
 }

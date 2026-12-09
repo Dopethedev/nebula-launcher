@@ -7,13 +7,20 @@ use std::{
     path::Path,
     process::Child,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
+use anyhow::{Context, Result, bail, ensure};
 use eframe::egui::{self, Button, RichText, ScrollArea, TextEdit, Ui};
+use serde::Deserialize;
+use tokio::runtime::Runtime;
 
 use crate::theme;
 
 const MAX_LINES: usize = 5000;
+const MCLOGS_UPLOAD_URL: &str = "https://api.mclo.gs/1/log";
+const MCLOGS_MAX_LINES: usize = 25_000;
+const MCLOGS_MAX_BYTES: usize = 9 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
@@ -244,6 +251,9 @@ pub struct ConsoleState {
     show_debug: bool,
     auto_scroll: bool,
     pub last_crash: Option<(String, Vec<CrashDiagnosis>)>,
+    upload_task: Option<tokio::task::JoinHandle<Result<String>>>,
+    uploaded_url: Option<String>,
+    upload_error: Option<String>,
 }
 
 impl Default for ConsoleState {
@@ -256,18 +266,48 @@ impl Default for ConsoleState {
             show_debug: true,
             auto_scroll: true,
             last_crash: None,
+            upload_task: None,
+            uploaded_url: None,
+            upload_error: None,
         }
     }
 }
 
 impl ConsoleState {
+    fn poll_upload(&mut self, ui: &mut Ui, runtime: &Runtime) {
+        let Some(handle) = self.upload_task.as_ref() else {
+            return;
+        };
+        if !handle.is_finished() {
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+            return;
+        }
+        if let Some(handle) = self.upload_task.take() {
+            match runtime.block_on(handle) {
+                Ok(Ok(url)) => {
+                    ui.ctx().copy_text(url.clone());
+                    self.uploaded_url = Some(url);
+                    self.upload_error = None;
+                }
+                Ok(Err(err)) => {
+                    self.upload_error = Some(format!("{err:#}"));
+                }
+                Err(err) => {
+                    self.upload_error = Some(format!("Upload task failed: {err}"));
+                }
+            }
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
+        runtime: &Runtime,
         buffer: &LogBuffer,
         is_running: bool,
         latest_log: Option<&Path>,
     ) {
+        self.poll_upload(ui, runtime);
         let p = theme::palette(ui.ctx());
         let all_lines = buffer.snapshot();
 
@@ -329,13 +369,46 @@ impl ConsoleState {
             });
 
             ui.add_space(6.0);
+            let uploading = self.upload_task.is_some();
             ui.horizontal_wrapped(|ui| {
                 if ui.add(Button::new("Copy redacted log")).clicked() {
                     ui.ctx().copy_text(buffer.full_text());
                 }
+                let upload_label = if uploading {
+                    "Uploading to mclo.gs…"
+                } else {
+                    "Upload to mclo.gs"
+                };
+                if ui
+                    .add_enabled(!uploading, Button::new(upload_label))
+                    .on_hover_text(
+                        "Uploads the redacted console log (or latest.log) to mclo.gs and copies the link.",
+                    )
+                    .clicked()
+                {
+                    self.upload_error = None;
+                    let live_text = buffer.full_text();
+                    let fallback_path = latest_log.map(Path::to_path_buf);
+                    self.upload_task = Some(runtime.spawn(async move {
+                        let raw = if !live_text.trim().is_empty() {
+                            live_text
+                        } else if let Some(path) = fallback_path {
+                            let bytes = tokio::fs::read(&path)
+                                .await
+                                .context("Could not read latest.log.")?;
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        } else {
+                            String::new()
+                        };
+                        let content = prepare_mclogs_payload(&raw)?;
+                        upload_to_mclogs(content).await
+                    }));
+                }
                 if ui.add(Button::new("Clear")).clicked() {
                     buffer.clear();
                     self.last_crash = None;
+                    self.uploaded_url = None;
+                    self.upload_error = None;
                 }
                 if let Some(log) = latest_log
                     && ui.add(Button::new("Open latest.log")).clicked()
@@ -349,7 +422,35 @@ impl ConsoleState {
                     };
                     let _ = std::process::Command::new(opener).arg(log).spawn();
                 }
+                if uploading {
+                    ui.spinner();
+                }
             });
+
+            if let Some(url) = self.uploaded_url.clone() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Uploaded (copied):")
+                            .color(p.online)
+                            .size(12.5),
+                    );
+                    ui.hyperlink_to(RichText::new(&url).size(12.5), &url);
+                    if ui.small_button("Copy link").clicked() {
+                        ui.ctx().copy_text(url);
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        self.uploaded_url = None;
+                    }
+                });
+            } else if let Some(err) = &self.upload_error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("mclo.gs upload failed: {err}"))
+                        .color(p.error)
+                        .size(12.0),
+                );
+            }
 
             ui.add_space(8.0);
             let needle = self.search.trim().to_ascii_lowercase();
@@ -420,6 +521,73 @@ pub fn parse_lan_port(line: &str) -> Option<u16> {
     digits.parse::<u16>().ok().filter(|port| *port != 0)
 }
 
+pub fn prepare_mclogs_payload(raw: &str) -> Result<String> {
+    ensure!(
+        !raw.trim().is_empty(),
+        "No console output or log file to upload yet."
+    );
+    let masked: Vec<String> = raw.lines().map(mask_sensitive).collect();
+    let start_line = masked.len().saturating_sub(MCLOGS_MAX_LINES);
+    let mut kept_rev = Vec::new();
+    let mut total_bytes = 0usize;
+    for line in masked[start_line..].iter().rev() {
+        let added = line.len() + usize::from(!kept_rev.is_empty());
+        if total_bytes + added > MCLOGS_MAX_BYTES && !kept_rev.is_empty() {
+            break;
+        }
+        if line.len() > MCLOGS_MAX_BYTES {
+            let truncated: String = line.chars().take(16_384).collect();
+            kept_rev.push(truncated);
+            break;
+        }
+        total_bytes += added;
+        kept_rev.push(line.clone());
+    }
+    kept_rev.reverse();
+    let out = kept_rev.join("\n");
+    ensure!(!out.trim().is_empty(), "Log content is empty.");
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+struct MclogsResponse {
+    success: bool,
+    url: Option<String>,
+    error: Option<String>,
+}
+
+async fn upload_to_mclogs(content: String) -> Result<String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(25))
+        .build()?;
+    let resp = client
+        .post(MCLOGS_UPLOAD_URL)
+        .json(&serde_json::json!({ "content": content }))
+        .send()
+        .await?
+        .error_for_status()?;
+    let body: MclogsResponse = resp.json().await?;
+    if !body.success {
+        bail!(
+            "{}",
+            body.error
+                .unwrap_or_else(|| "mclo.gs rejected the log upload.".to_owned())
+        );
+    }
+    let url = body
+        .url
+        .context("mclo.gs response did not include a URL.")?;
+    ensure!(
+        url.starts_with("https://mclo.gs/"),
+        "Unexpected mclo.gs URL returned."
+    );
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,5 +618,21 @@ mod tests {
         assert_eq!(buf.detected_lan_port(), Some(45123));
         buf.push_raw("[14:25:00] [Server thread/INFO]: Stopping singleplayer server");
         assert_eq!(buf.detected_lan_port(), None);
+    }
+
+    #[test]
+    fn prepares_redacted_and_tail_truncated_mclogs_payload() {
+        assert!(prepare_mclogs_payload("   \n ").is_err());
+        let mut lines = Vec::with_capacity(MCLOGS_MAX_LINES + 50);
+        lines.push("earliest dropped line".to_owned());
+        for i in 0..MCLOGS_MAX_LINES + 48 {
+            lines.push(format!("line {i}"));
+        }
+        lines.push("final --accessToken secret_token_xyz crash".to_owned());
+        let prepared = prepare_mclogs_payload(&lines.join("\n")).unwrap();
+        assert!(!prepared.contains("earliest dropped line"));
+        assert!(!prepared.contains("secret_token_xyz"));
+        assert!(prepared.contains("--accessToken <redacted>"));
+        assert!(prepared.ends_with("crash"));
     }
 }

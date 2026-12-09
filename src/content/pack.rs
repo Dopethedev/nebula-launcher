@@ -130,7 +130,7 @@ struct Manifest {
     files: Vec<PackFile>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PackFile {
     path: String,
@@ -141,14 +141,14 @@ struct PackFile {
     env: Option<Environment>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Environment {
     client: ClientSupport,
     #[serde(skip_serializing_if = "Option::is_none")]
     server: Option<ClientSupport>,
 }
 
-#[derive(Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum ClientSupport {
     Required,
@@ -212,6 +212,284 @@ async fn download_catalog_pack(
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackUpdate {
+    pub pack_id: String,
+    pub pack_name: String,
+    pub project_id: String,
+    pub current_release: String,
+    pub new_version_id: String,
+    pub new_release: String,
+    pub mc_version: String,
+    pub loader_display: String,
+}
+
+pub async fn check_pack_updates(packs: Vec<Pack>) -> Result<Vec<PackUpdate>> {
+    let client = client()?;
+    let mut updates = Vec::new();
+    for pack in packs {
+        let Some(project_id) = pack.modrinth_project_id.clone() else {
+            continue;
+        };
+        let release =
+            match modrinth::best_pack_release(&client, &project_id, Some(&pack.mc_version)).await {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+        let is_same = pack
+            .modrinth_version_id
+            .as_deref()
+            .is_some_and(|vid| vid == release.id);
+        if is_same {
+            continue;
+        }
+        let Ok(archive_preview) = modrinth::pack_release(
+            &client,
+            &project_id,
+            Some(&release.id),
+            Some(&pack.mc_version),
+        )
+        .await
+        else {
+            continue;
+        };
+        updates.push(PackUpdate {
+            pack_id: pack.id.clone(),
+            pack_name: pack.name.clone(),
+            project_id,
+            current_release: pack.release.clone(),
+            new_version_id: archive_preview.id,
+            new_release: archive_preview.version_number,
+            mc_version: pack.mc_version.clone(),
+            loader_display: pack.loader_display(),
+        });
+    }
+    Ok(updates)
+}
+
+pub async fn update_installed_pack(
+    root: PathBuf,
+    existing: Pack,
+    new_version_id: String,
+    progress: watch::Sender<Progress>,
+) -> Result<Pack> {
+    let project_id = existing
+        .modrinth_project_id
+        .clone()
+        .context("Only Modrinth catalog modpacks support 1-click updates.")?;
+    let packs = root.join("packs");
+    fs::create_dir_all(&packs)?;
+    let _lock = setup::installation_lock(&packs.join(".nebula-content.lock"))?;
+    let root = fs::canonicalize(root)?;
+    let pack_dir = packs.join(&existing.id);
+    ensure!(
+        pack_dir.join("game").is_dir(),
+        "Installed modpack directory no longer exists."
+    );
+    let staging = tempfile::tempdir_in(&pack_dir)?;
+    let client = client()?;
+    let (archive, catalog_release, _, resolved_vid) = download_catalog_pack(
+        &client,
+        staging.path(),
+        project_id.clone(),
+        Some(&new_version_id),
+        Some(&existing.mc_version),
+        &progress,
+    )
+    .await?;
+    let prepared =
+        prepare_pack_game_dir(&client, &root, staging.path(), &archive, &progress).await?;
+
+    progress.send_replace(Progress::phase("Preserving worlds and updating modpack"));
+    let live_game = pack_dir.join("game");
+    let backup_game = staging.path().join("old-game");
+    fs::rename(&live_game, &backup_game)
+        .context("Close Minecraft and try updating the modpack again.")?;
+
+    let swap_result = (|| -> Result<()> {
+        preserve_user_pack_data(&backup_game, &prepared.game)?;
+        fs::rename(&prepared.game, &live_game)?;
+        Ok(())
+    })();
+    if let Err(err) = swap_result {
+        let _ = fs::remove_dir_all(&live_game);
+        let _ = fs::rename(&backup_game, &live_game);
+        return Err(err);
+    }
+
+    let updated = Pack {
+        id: existing.id.clone(),
+        name: prepared.manifest.name,
+        release: catalog_release.unwrap_or(prepared.manifest.version_id),
+        mc_version: prepared.mc_version,
+        loader: prepared.loader,
+        loader_kind: Some(prepared.loader_kind),
+        version_id: Some(prepared.version_id),
+        modrinth_project_id: Some(project_id),
+        modrinth_version_id: resolved_vid.or(Some(new_version_id)),
+        java: stored_java_path(&root, prepared.java),
+        root,
+    };
+    setup::write_atomic(
+        &pack_dir.join(PACK_METADATA),
+        &serde_json::to_vec_pretty(&updated)?,
+    )?;
+    Ok(updated)
+}
+
+fn preserve_user_pack_data(old_game: &Path, new_game: &Path) -> Result<()> {
+    for folder in ["saves", "nebula-backups", "screenshots", "logs"] {
+        let src = old_game.join(folder);
+        let dest = new_game.join(folder);
+        if src.is_dir() {
+            if dest.exists() {
+                fs::remove_dir_all(&dest)?;
+            }
+            fs::rename(&src, &dest)?;
+        }
+    }
+    for folder in ["resourcepacks", "shaderpacks"] {
+        let src = old_game.join(folder);
+        let dest = new_game.join(folder);
+        if !src.is_dir() {
+            continue;
+        }
+        fs::create_dir_all(&dest)?;
+        for entry in fs::read_dir(&src)?.flatten() {
+            let target = dest.join(entry.file_name());
+            if !target.exists() {
+                let _ = fs::rename(entry.path(), target);
+            }
+        }
+    }
+    for file in ["options.txt", "servers.dat"] {
+        let src = old_game.join(file);
+        let dest = new_game.join(file);
+        if src.is_file() && !dest.exists() {
+            let _ = fs::copy(&src, &dest);
+        }
+    }
+    Ok(())
+}
+
+struct PreparedPack {
+    manifest: Manifest,
+    digest: String,
+    mc_version: String,
+    loader_kind: LoaderKind,
+    loader: Option<String>,
+    version_id: String,
+    java: PathBuf,
+    game: PathBuf,
+}
+
+async fn prepare_pack_game_dir(
+    client: &reqwest::Client,
+    root: &Path,
+    staging_dir: &Path,
+    archive: &Path,
+    progress: &watch::Sender<Progress>,
+) -> Result<PreparedPack> {
+    progress.send_replace(Progress::phase("Reading modpack manifest"));
+    let (manifest, digest) = tokio::task::spawn_blocking({
+        let archive = archive.to_owned();
+        move || read_manifest(&archive)
+    })
+    .await??;
+    let (mc_version, loader_kind, loader) = parse_pack_dependencies(&manifest.dependencies)?;
+
+    let game = staging_dir.join("game");
+    fs::create_dir(&game)?;
+    let downloads: Vec<_> = manifest
+        .files
+        .iter()
+        .filter(|file| {
+            file.env
+                .as_ref()
+                .is_none_or(|env| env.client == ClientSupport::Required)
+        })
+        .cloned()
+        .collect();
+    let mut names = HashSet::new();
+    let mut size = 0u64;
+    for file in &downloads {
+        content_path(&file.path)?;
+        ensure!(
+            names.insert(file.path.to_lowercase()),
+            "The modpack lists the same file twice."
+        );
+        size = size.saturating_add(file.file_size);
+        ensure!(
+            file.file_size <= FILE_LIMIT && size <= PACK_LIMIT,
+            "Modpack downloads exceed the allowed size."
+        );
+    }
+    let total = downloads.len();
+    progress.send_replace(Progress {
+        label: "Downloading modpack files",
+        done: 0,
+        total,
+    });
+    {
+        let mut pending = stream::iter(downloads)
+            .map(|file| {
+                let game = &game;
+                async move {
+                    download(
+                        client,
+                        &file.downloads,
+                        &file.hashes,
+                        file.file_size,
+                        &game.join(&file.path),
+                    )
+                    .await
+                }
+            })
+            .buffer_unordered(8);
+        let mut done = 0;
+        while pending.try_next().await?.is_some() {
+            done += 1;
+            progress.send_replace(Progress {
+                label: "Downloading modpack files",
+                done,
+                total,
+            });
+        }
+    }
+
+    progress.send_replace(Progress::phase("Applying modpack settings"));
+    tokio::task::spawn_blocking({
+        let archive = archive.to_owned();
+        let game = game.clone();
+        move || apply_overrides(&archive, &game)
+    })
+    .await??;
+    let want_companion = matches!(loader_kind, LoaderKind::Fabric | LoaderKind::Quilt)
+        && mc_version == VANILLA_ID
+        && (loader_kind == LoaderKind::Quilt || loader.as_deref().is_some_and(supports_companion));
+    let (version_id, java) = setup::install_versioned_with_companion(
+        root,
+        &game,
+        &mc_version,
+        loader_kind,
+        loader.as_deref(),
+        want_companion,
+        progress,
+    )
+    .await?;
+
+    Ok(PreparedPack {
+        manifest,
+        digest,
+        mc_version,
+        loader_kind,
+        loader,
+        version_id,
+        java,
+        game,
+    })
+}
+
 pub async fn install_pack_for(
     root: PathBuf,
     source: PackSource,
@@ -252,106 +530,24 @@ pub async fn install_pack_for(
         }
         PackSource::Local(path) => (path, None, None, None),
     };
-    progress.send_replace(Progress::phase("Reading modpack manifest"));
-    let (manifest, id) = tokio::task::spawn_blocking({
-        let archive = archive.clone();
-        move || read_manifest(&archive)
-    })
-    .await??;
-    let (mc_version, loader_kind, loader) = parse_pack_dependencies(&manifest.dependencies)?;
-    let target = packs.join(&id);
+    let prepared =
+        prepare_pack_game_dir(&client, &root, staging.path(), &archive, &progress).await?;
+    let target = packs.join(&prepared.digest);
     ensure!(
         !target.exists(),
         "This modpack version is already installed. Open Installed to play it."
     );
-
-    let game = staging.path().join("game");
-    fs::create_dir(&game)?;
-    let downloads: Vec<_> = manifest
-        .files
-        .into_iter()
-        .filter(|file| {
-            file.env
-                .as_ref()
-                .is_none_or(|env| env.client == ClientSupport::Required)
-        })
-        .collect();
-    let mut names = HashSet::new();
-    let mut size = 0u64;
-    for file in &downloads {
-        content_path(&file.path)?;
-        ensure!(
-            names.insert(file.path.to_lowercase()),
-            "The modpack lists the same file twice."
-        );
-        size = size.saturating_add(file.file_size);
-        ensure!(
-            file.file_size <= FILE_LIMIT && size <= PACK_LIMIT,
-            "Modpack downloads exceed the allowed size."
-        );
-    }
-    let total = downloads.len();
-    progress.send_replace(Progress {
-        label: "Downloading modpack files",
-        done: 0,
-        total,
-    });
-    let mut pending = stream::iter(downloads)
-        .map(|file| {
-            let client = &client;
-            let game = &game;
-            async move {
-                download(
-                    client,
-                    &file.downloads,
-                    &file.hashes,
-                    file.file_size,
-                    &game.join(&file.path),
-                )
-                .await
-            }
-        })
-        .buffer_unordered(8);
-    let mut done = 0;
-    while pending.try_next().await?.is_some() {
-        done += 1;
-        progress.send_replace(Progress {
-            label: "Downloading modpack files",
-            done,
-            total,
-        });
-    }
-
-    progress.send_replace(Progress::phase("Applying modpack settings"));
-    tokio::task::spawn_blocking({
-        let game = game.clone();
-        move || apply_overrides(&archive, &game)
-    })
-    .await??;
-    let want_companion = matches!(loader_kind, LoaderKind::Fabric | LoaderKind::Quilt)
-        && mc_version == VANILLA_ID
-        && (loader_kind == LoaderKind::Quilt || loader.as_deref().is_some_and(supports_companion));
-    let (version_id, java) = setup::install_versioned_with_companion(
-        &root,
-        &game,
-        &mc_version,
-        loader_kind,
-        loader.as_deref(),
-        want_companion,
-        &progress,
-    )
-    .await?;
     let pack = Pack {
-        id,
-        name: manifest.name,
-        release: catalog_release.unwrap_or(manifest.version_id),
-        mc_version,
-        loader,
-        loader_kind: Some(loader_kind),
-        version_id: Some(version_id),
+        id: prepared.digest,
+        name: prepared.manifest.name,
+        release: catalog_release.unwrap_or(prepared.manifest.version_id),
+        mc_version: prepared.mc_version,
+        loader: prepared.loader,
+        loader_kind: Some(prepared.loader_kind),
+        version_id: Some(prepared.version_id),
         modrinth_project_id,
         modrinth_version_id,
-        java: stored_java_path(&root, java),
+        java: stored_java_path(&root, prepared.java),
         root,
     };
     progress.send_replace(Progress::phase("Finishing modpack setup"));
@@ -359,9 +555,9 @@ pub async fn install_pack_for(
         &staging.path().join(PACK_METADATA),
         &serde_json::to_vec_pretty(&pack)?,
     )?;
-    let download = staging.path().join("download.mrpack");
-    if download.exists() {
-        fs::remove_file(download)?;
+    let download_file = staging.path().join("download.mrpack");
+    if download_file.exists() {
+        fs::remove_file(download_file)?;
     }
     fs::rename(staging.path(), &target).context("Could not save the installed modpack.")?;
     Ok(pack)
@@ -1036,6 +1232,41 @@ mod real_pack_verify {
         // switching back = active id None; main install untouched
         let installed = super::installed_packs(root.path());
         assert!(installed.iter().any(|p| p.id == pack.id));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pack_update_tests {
+    use super::preserve_user_pack_data;
+    use std::fs;
+
+    #[test]
+    fn pack_update_preserves_saves_and_backups() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old_game = dir.path().join("old");
+        let new_game = dir.path().join("new");
+        fs::create_dir_all(old_game.join("saves/Survival"))?;
+        fs::create_dir_all(old_game.join("nebula-backups/Survival"))?;
+        fs::create_dir_all(&new_game)?;
+        fs::write(old_game.join("saves/Survival/level.dat"), b"world-data")?;
+        fs::write(
+            old_game.join("nebula-backups/Survival/snap.zip"),
+            b"backup-data",
+        )?;
+        fs::write(old_game.join("options.txt"), b"fov:90")?;
+
+        preserve_user_pack_data(&old_game, &new_game)?;
+
+        assert_eq!(
+            fs::read(new_game.join("saves/Survival/level.dat"))?,
+            b"world-data"
+        );
+        assert_eq!(
+            fs::read(new_game.join("nebula-backups/Survival/snap.zip"))?,
+            b"backup-data"
+        );
+        assert_eq!(fs::read(new_game.join("options.txt"))?, b"fov:90");
         Ok(())
     }
 }
