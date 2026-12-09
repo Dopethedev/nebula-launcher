@@ -30,10 +30,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Run cargo-deny (RustSec advisories, licenses, bans, sources)
-        uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
         with:
-          arguments: check
+          tool: cargo-deny
+      - name: Run cargo-deny (RustSec advisories, licenses, bans, sources)
+        run: cargo deny check
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
