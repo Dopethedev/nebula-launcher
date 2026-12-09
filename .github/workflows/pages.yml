@@ -1,0 +1,34 @@
+name: pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "website/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-gh-pages:
+    name: Deploy website to gh-pages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Update gh-pages from website/
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin gh-pages
+          TREE=$(git rev-parse HEAD:website)
+          PARENT=$(git rev-parse origin/gh-pages)
+          if [ "$TREE" = "$(git rev-parse origin/gh-pages^{tree})" ]; then
+            echo "gh-pages already up to date."
+            exit 0
+          fi
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          COMMIT=$(git commit-tree "$TREE" -p "$PARENT" -m "Deploy website from main ($SHORT_SHA)")
+          git push origin "$COMMIT:refs/heads/gh-pages"
