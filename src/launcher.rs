@@ -43,6 +43,9 @@ pub struct Profile {
     pub friends: Vec<Friend>,
     /// UI: disable animated background + transitions.
     pub reduce_motion: bool,
+    /// UI: show the cosmic opening animation when the launcher starts.
+    #[serde(default = "default_true")]
+    pub show_opening_animation: bool,
     /// First-run welcome wizard completed.
     #[serde(default)]
     pub first_run_complete: bool,
@@ -99,6 +102,7 @@ impl Default for Profile {
             microsoft_uuid: String::new(),
             friends: Vec::new(),
             reduce_motion: false,
+            show_opening_animation: true,
             first_run_complete: false,
             language: default_language(),
             check_for_updates: true,

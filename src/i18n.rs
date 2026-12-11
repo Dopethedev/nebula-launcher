@@ -29,6 +29,7 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         "first_run.back" => "Back",
         // settings
         "settings.reduce_motion" => "Reduce motion",
+        "settings.opening_animation" => "Show opening animation on startup",
         "settings.ram" => "RAM",
         "settings.java_path" => "Java path override",
         "settings.game_dir" => "Game directory",

@@ -42,6 +42,7 @@ mod setup;
 mod setup_page;
 mod skin;
 mod skin_server;
+mod splash;
 mod theme;
 mod update;
 mod world_backup;
@@ -257,6 +258,11 @@ fn parse_invite_loader(label: &str) -> setup::loaders::LoaderKind {
     }
 }
 
+type FriendsStartupResult = anyhow::Result<(
+    friends::protocol::FriendsService,
+    tokio::sync::mpsc::UnboundedReceiver<friends::protocol::FriendEvent>,
+)>;
+
 struct Nebula {
     profile: Profile,
     page: Page,
@@ -279,6 +285,7 @@ struct Nebula {
     /// Persistent Iroh identity for Friends (no accounts).
     identity: Option<friends::identity::Identity>,
     friends_service: Option<std::sync::Arc<friends::protocol::FriendsService>>,
+    friends_startup: Option<oneshot::Receiver<FriendsStartupResult>>,
     friend_events: tokio::sync::mpsc::UnboundedReceiver<friends::protocol::FriendEvent>,
     friend_name: String,
     friend_add: String,
@@ -322,6 +329,7 @@ struct Nebula {
     update_download: Option<tokio::task::JoinHandle<anyhow::Result<std::path::PathBuf>>>,
     verified_update_path: Option<std::path::PathBuf>,
     update_checked: bool,
+    splash: splash::SplashScreen,
     #[cfg(feature = "microsoft_login")]
     ms_signin: Option<tokio::task::JoinHandle<anyhow::Result<auth::MicrosoftAccount>>>,
 }
@@ -365,20 +373,24 @@ impl Nebula {
             .enable_all()
             .build()?;
         let own_name = profile.offline.username.trim().to_owned();
-        let (friends_service, friend_events) = if profile.friends_enabled
+        let (_, friend_events) = tokio::sync::mpsc::unbounded_channel();
+        let friends_startup = if profile.friends_enabled
             && let Some(identity) = &identity
         {
             let secret = identity.secret_key();
             let dir = friends_dir.clone();
-            match runtime.block_on(friends::protocol::FriendsService::start(
-                secret, dir, own_name,
-            )) {
-                Ok((service, receiver)) => (Some(std::sync::Arc::new(service)), receiver),
-                Err(_) => (None, tokio::sync::mpsc::unbounded_channel().1),
-            }
+            let (tx, rx) = oneshot::channel();
+            runtime.spawn(async move {
+                let res = friends::protocol::FriendsService::start(secret, dir, own_name).await;
+                let _ = tx.send(res);
+            });
+            Some(rx)
         } else {
-            (None, tokio::sync::mpsc::unbounded_channel().1)
+            None
         };
+        let splash_enabled = profile.show_opening_animation
+            && !profile.reduce_motion
+            && std::env::var_os("NEBULA_SKIP_SPLASH").is_none();
 
         let skin_server = skin_server::SkinServer::start(&runtime).ok();
         if let Some(server) = &skin_server {
@@ -419,7 +431,8 @@ impl Nebula {
             skin_server,
             egui_ctx: Some(creation.egui_ctx.clone()),
             identity,
-            friends_service,
+            friends_service: None,
+            friends_startup,
             friend_events,
             friend_name: String::new(),
             friend_add: String::new(),
@@ -461,6 +474,7 @@ impl Nebula {
             update_download: None,
             verified_update_path: None,
             update_checked: false,
+            splash: splash::SplashScreen::new(splash_enabled),
             #[cfg(feature = "microsoft_login")]
             ms_signin: None,
             runtime,
@@ -1525,6 +1539,19 @@ impl Nebula {
                     &mut self.profile.reduce_motion,
                     i18n::tr(&self.profile.language, "settings.reduce_motion"),
                 );
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.profile.show_opening_animation,
+                        i18n::tr(&self.profile.language, "settings.opening_animation"),
+                    );
+                    if ui
+                        .add_enabled(!self.profile.reduce_motion, Button::new("Replay intro"))
+                        .on_disabled_hover_text("Disabled while Reduce motion is enabled.")
+                        .clicked()
+                    {
+                        self.splash.restart();
+                    }
+                });
             });
             ui.add_space(10.0);
         }
@@ -1681,6 +1708,7 @@ impl Nebula {
                     {
                         if self.profile.friends_enabled {
                             if self.friends_service.is_none()
+                                && self.friends_startup.is_none()
                                 && let Some(identity) = &self.identity
                             {
                                 let secret = identity.secret_key();
@@ -1707,6 +1735,7 @@ impl Nebula {
                                 }
                             }
                         } else {
+                            self.friends_startup = None;
                             self.friends_service = None;
                             self.chat_open = None;
                         }
@@ -2403,6 +2432,41 @@ impl Nebula {
                 let _ = service.send_world_invite_revoked(&peer).await;
             }
         });
+    }
+
+    fn poll_friends_startup(&mut self) {
+        let Some(rx) = &mut self.friends_startup else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((service, receiver))) => {
+                self.friends_startup = None;
+                self.friends_service = Some(std::sync::Arc::new(service));
+                self.friend_events = receiver;
+            }
+            Ok(Err(err)) => {
+                self.friends_startup = None;
+                tracing::warn!("Could not start Nebula Friends: {err:#}");
+            }
+            Err(oneshot::error::TryRecvError::Closed) => {
+                self.friends_startup = None;
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn render_splash(&mut self, ctx: &Context) {
+        self.splash.show(
+            ctx,
+            splash::SplashStatus {
+                friends_ready: self.friends_service.is_some(),
+                friends_enabled: self.profile.friends_enabled,
+                skin_server_ready: self.skin_server.is_some(),
+                reduce_motion: self.profile.reduce_motion,
+                show_opening_animation: self.profile.show_opening_animation,
+                version: env!("CARGO_PKG_VERSION"),
+            },
+        );
     }
 
     fn poll_friend_events(&mut self, ctx: &Context) {
@@ -3280,6 +3344,11 @@ impl eframe::App for Nebula {
             self.profile.accent_preset,
             reduce_motion,
         );
+        self.poll_friends_startup();
+        if !self.splash.should_render_underlay() {
+            self.render_splash(ui.ctx());
+            return;
+        }
         let p = theme::palette(ui.ctx());
         self.skin_preview.ensure(
             ui.ctx(),
@@ -3394,6 +3463,7 @@ impl eframe::App for Nebula {
                         });
                     });
                 });
+            self.render_splash(ui.ctx());
             return;
         }
         egui::Panel::left("nebula_navigation")
@@ -3768,6 +3838,7 @@ impl eframe::App for Nebula {
         }
         self.poll_friend_events(ui.ctx());
         self.render_toasts(ui.ctx());
+        self.render_splash(ui.ctx());
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

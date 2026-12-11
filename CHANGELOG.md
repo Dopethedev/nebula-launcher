@@ -5,6 +5,11 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.15] - 2026-12-11
+
+### Added
+- **Cosmic Opening Animation & Async Startup** (`src/splash.rs`, `src/main.rs`, `src/launcher.rs`, `src/i18n.rs`): added a 2.25s animated opening splash screen (inward convergence streaks, ignition shockwaves, drifting nebula clouds, parallax starfield, dual counter-tilted accretion rings with orbiting motes, kinetic staggered `"Nebula"` wordmark with specular sheen, gradient progress capsule with live startup status, and smooth portal dissolve), moved initial `FriendsService::start` off the UI thread so the window opens immediately, added click/`Space`/`Enter`/`Esc` skip + `reduce_motion` auto-skip, and added **Show opening animation on startup** + **Replay intro** under **Settings → Appearance**.
+
 ## [0.1.14] - 2026-12-09
 
 ### Security
