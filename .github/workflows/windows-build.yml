@@ -25,7 +25,7 @@ jobs:
       - run: cargo build --release --locked
       - name: Package
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File build-windows.ps1
+        run: powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: nebula-launcher-windows-x86_64

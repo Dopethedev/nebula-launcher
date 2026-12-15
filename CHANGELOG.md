@@ -125,7 +125,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Release versions sort after their own prereleases when Nebula checks for updates.
 
 ### Candidate verification
-- The Linux suite passed 34 tests and all three live Modrinth checks passed. The two-profile check verified exact versions, checksum-failure rollback, and restore. The Linux AppImage passed its isolated X11 smoke test in extract-and-run mode. Windows CI produced the x64 NSIS installer and its checksum. Remaining platform checks are in the [QA checklist](QA_CHECKLIST.md). The prior v0.1.3 release covered live two-instance movement, chat, invite revocation, and host stop on one network. Candidate verification does not cover the new quick-action flows or cross-network relay.
+- The Linux suite passed 34 tests and all three live Modrinth checks passed. The two-profile check verified exact versions, checksum-failure rollback, and restore. The Linux AppImage passed its isolated X11 smoke test in extract-and-run mode. Windows CI produced the x64 NSIS installer and its checksum. Remaining platform checks are in the [QA checklist](docs/QA_CHECKLIST.md). The prior v0.1.3 release covered live two-instance movement, chat, invite revocation, and host stop on one network. Candidate verification does not cover the new quick-action flows or cross-network relay.
 
 ## [0.1.3] - 2026-12-04
 

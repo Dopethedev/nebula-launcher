@@ -1,6 +1,7 @@
 # Build Nebula Launcher for Windows (x86_64). Run on a Windows machine.
 # Requires Rust (MSVC toolchain) + "Desktop development with C++" (Visual Studio Build Tools).
 $ErrorActionPreference = "Stop"
+Set-Location (Resolve-Path (Join-Path $PSScriptRoot ".."))
 
 rustup target add x86_64-pc-windows-msvc
 cargo fmt --check

@@ -13,9 +13,9 @@ no Linux-only shells). You build a Windows `.exe` **on Windows** (or via CI).
    rustup target add x86_64-pc-windows-msvc
    ```
 3. ```powershell
-   powershell -ExecutionPolicy Bypass -File build-windows.ps1
+   powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
    ```
-   or double-click `build-windows.bat`, or:
+   or double-click `scripts/build-windows.bat`, or:
    ```powershell
    cargo build --release --locked --target x86_64-pc-windows-msvc
    ```

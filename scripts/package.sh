@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+cd "$(dirname "$0")/.."
 # Build Linux .deb + AppImage via cargo-packager (equivalent packaging).
 # Version from Cargo.toml only.
 VERSION=$(sed -n 's/^version = "\(.*\)".*/\1/p' Cargo.toml | head -1)

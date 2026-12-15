@@ -26,12 +26,12 @@ Install `cargo-packager` with `cargo install cargo-packager --locked`. Packaging
 
 | Platform | Command | Packages |
 | --- | --- | --- |
-| Linux | `sh package.sh` | x86-64 `.deb` and AppImage |
-| Windows | `powershell -ExecutionPolicy Bypass -File package.ps1` | x64 NSIS `.exe` installer |
+| Linux | `sh scripts/package.sh` | x86-64 `.deb` and AppImage |
+| Windows | `powershell -ExecutionPolicy Bypass -File scripts/package.ps1` | x64 NSIS `.exe` installer |
 
-Run `cargo build --release --locked` before invoking `cargo packager` directly. Select `-f deb` or `-f appimage` on Linux, or `-f nsis` on Windows. Add `-r -o dist` to package the release binary. Windows packaging requires NSIS, while WiX can build an optional MSI. See [Windows build notes](../WINDOWS.md) for toolchain setup.
+Run `cargo build --release --locked` before invoking `cargo packager` directly. Select `-f deb` or `-f appimage` on Linux, or `-f nsis` on Windows. Add `-r -o dist` to package the release binary. Windows packaging requires NSIS, while WiX can build an optional MSI. See [Windows build notes](WINDOWS.md) for toolchain setup.
 
-For a clean Linux package smoke test, set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to new temporary directories. The default Linux game directory is `$XDG_DATA_HOME/nebulalauncher/minecraft`, with `~/.local/share` used when `XDG_DATA_HOME` is unset. See the [QA checklist](../QA_CHECKLIST.md) for desktop and multiplayer testing.
+For a clean Linux package smoke test, set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` to new temporary directories. The default Linux game directory is `$XDG_DATA_HOME/nebulalauncher/minecraft`, with `~/.local/share` used when `XDG_DATA_HOME` is unset. See the [QA checklist](QA_CHECKLIST.md) for desktop and multiplayer testing.
 
 ## Publish a release
 
