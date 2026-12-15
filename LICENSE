@@ -19,13 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Nebula is not an official Minecraft product and is not approved by or
-associated with Mojang or Microsoft. "Minecraft" is a trademark of Mojang AB.
-Minecraft game files are downloaded at runtime from Mojang's official servers
-and are never bundled. No Mojang/Microsoft logos or assets are used. See
-THIRD_PARTY_LICENSES for bundled dependencies and embedded fonts. Nebula's
-Nebula Companion (Fabric) source/binary are Nebula's; Minecraft/Fabric remain
-their own projects. This license covers Nebula Launcher itself only.
