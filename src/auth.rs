@@ -56,6 +56,7 @@ pub struct DeviceCode {
     pub device_code: String,
     pub verification_uri: String,
     pub interval_secs: u64,
+    pub expires_in_secs: u64,
     pub message: String,
 }
 
@@ -126,11 +127,16 @@ pub async fn begin_device(client: &reqwest::Client) -> Result<DeviceCode> {
         verification_uri: String,
         #[serde(default = "one")]
         interval: u64,
+        #[serde(default = "default_expiry")]
+        expires_in: u64,
         #[serde(default)]
         message: String,
     }
     fn one() -> u64 {
         1
+    }
+    fn default_expiry() -> u64 {
+        900
     }
     let resp: DeviceResp = client
         .post(MS_DEVICE_CODE_URL)
@@ -145,6 +151,7 @@ pub async fn begin_device(client: &reqwest::Client) -> Result<DeviceCode> {
         device_code: resp.device_code,
         verification_uri: resp.verification_uri,
         interval_secs: resp.interval.max(1),
+        expires_in_secs: resp.expires_in.max(60),
         message: resp.message,
     })
 }
@@ -162,9 +169,14 @@ pub async fn complete_device(
         #[serde(default)]
         error: Option<String>,
     }
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(device.expires_in_secs.max(60));
     let access_token;
     let refresh_token;
     loop {
+        if std::time::Instant::now() >= deadline {
+            bail!("Microsoft sign-in code expired. Try signing in again.");
+        }
         let resp: TokenResp = client
             .post(MS_TOKEN_URL)
             .form(&[

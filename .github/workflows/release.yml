@@ -84,7 +84,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Build release
         env:
           NEBULA_UPDATE_PUBKEY: ${{ vars.NEBULA_UPDATE_PUBKEY }}
@@ -94,7 +94,12 @@ jobs:
         id: ver
         shell: bash
         run: |
+          set -euo pipefail
           V=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          if [[ "${GITHUB_REF_NAME:-}" == v* ]] && [ "v${V}" != "${GITHUB_REF_NAME}" ]; then
+            echo "ERROR: Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${V}." >&2
+            exit 1
+          fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
       - name: Package .deb + AppImage
         shell: bash
@@ -111,9 +116,10 @@ jobs:
             D=release-dist/.cargo-packager/appimage/nebula-launcher.AppDir
             chmod -R a+rX "$D" 2>/dev/null || true
             chmod a+x "$D/AppRun" 2>/dev/null || true
-            PLUG="$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-plugin-appimage.AppImage"
+            PLUG="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage/linuxdeploy-plugin-appimage.AppImage"
             SCRATCH=$(mktemp -d)
-            (cd "$SCRATCH" && "$PLUG" --appimage-extract >/dev/null 2>&1)
+            trap 'rm -rf "${SCRATCH:-}"' EXIT
+            (cd "$SCRATCH" && "$PLUG" --appimage-extract >/dev/null)
             "$SCRATCH/squashfs-root/usr/bin/appimagetool" --no-check-permissions "$D" "release-dist/Nebula-${V}-x86_64.AppImage"
           fi
       - name: SHA-256 checksums (Linux)
@@ -151,7 +157,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-packager
-        run: cargo install cargo-packager --locked
+        run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Build release
         env:
           NEBULA_UPDATE_PUBKEY: ${{ vars.NEBULA_UPDATE_PUBKEY }}
@@ -168,17 +174,19 @@ jobs:
           }
           $exe = "target\release\nebula-launcher.exe"
           if (-not (Test-Path $exe)) { throw "Release executable not found: $exe" }
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
           if (-not $signtool) { throw "signtool.exe not found on runner." }
           $pfx = Join-Path $env:RUNNER_TEMP "nebula-codesign.pfx"
           try {
             [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_B64.Trim()))
+            $passArgs = @()
+            if (-not [string]::IsNullOrEmpty($env:CERT_PASS)) { $passArgs = @("/p", $env:CERT_PASS) }
             $signed = $false
-            foreach ($ts in @("http://timestamp.digicert.com", "http://timestamp.sectigo.com")) {
-              & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr $ts /td SHA256 $exe
+            foreach ($ts in @("https://timestamp.digicert.com", "https://timestamp.sectigo.com")) {
+              & $signtool.FullName sign /f $pfx @passArgs /fd SHA256 /tr $ts /td SHA256 $exe
               if ($LASTEXITCODE -eq 0) { $signed = $true; break }
             }
-            if (-not $signed) { throw "signtool failed for $exe against all timestamp servers." }
+            if (-not $signed) { throw "signtool failed for $exe." }
             & $signtool.FullName verify /pa /v $exe
             if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe." }
           } finally {
@@ -189,6 +197,9 @@ jobs:
         shell: pwsh
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_NAME -like 'v*' -and "v$v" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $($env:GITHUB_REF_NAME) does not match Cargo.toml version v$v."
+          }
           "version=$v" | Out-File -Append -FilePath $env:GITHUB_OUTPUT
       - name: Package NSIS installer
         shell: pwsh
@@ -196,6 +207,7 @@ jobs:
           $v = "${{ steps.ver.outputs.version }}"
           New-Item -ItemType Directory -Path release-dist | Out-Null
           cargo packager -f nsis -r -o release-dist
+          if ($LASTEXITCODE -ne 0) { throw "cargo packager (nsis) failed with exit code $LASTEXITCODE." }
           $src = Get-ChildItem release-dist\*.exe | Where-Object { $_.Name -notmatch 'Nebula-Setup' } | Select-Object -First 1
           if ($src) { Move-Item -Force $src.FullName (Join-Path release-dist "Nebula-Setup-$v-x64.exe") }
           $target = Join-Path release-dist "Nebula-Setup-$v-x64.exe"
@@ -212,17 +224,19 @@ jobs:
           }
           $v = "${{ steps.ver.outputs.version }}"
           $exe = Join-Path release-dist "Nebula-Setup-$v-x64.exe"
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
           if (-not $signtool) { throw "signtool.exe not found on runner." }
           $pfx = Join-Path $env:RUNNER_TEMP "nebula-codesign.pfx"
           try {
             [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_B64.Trim()))
+            $passArgs = @()
+            if (-not [string]::IsNullOrEmpty($env:CERT_PASS)) { $passArgs = @("/p", $env:CERT_PASS) }
             $signed = $false
-            foreach ($ts in @("http://timestamp.digicert.com", "http://timestamp.sectigo.com")) {
-              & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr $ts /td SHA256 $exe
+            foreach ($ts in @("https://timestamp.digicert.com", "https://timestamp.sectigo.com")) {
+              & $signtool.FullName sign /f $pfx @passArgs /fd SHA256 /tr $ts /td SHA256 $exe
               if ($LASTEXITCODE -eq 0) { $signed = $true; break }
             }
-            if (-not $signed) { throw "signtool failed for $exe against all timestamp servers." }
+            if (-not $signed) { throw "signtool failed for $exe." }
             & $signtool.FullName verify /pa /v $exe
             if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe." }
           } finally {
@@ -261,10 +275,12 @@ jobs:
       - name: Combine SHA-256 checksums
         shell: bash
         run: |
-          find artifacts -name 'SHA256SUMS-*.txt' -exec cat {} + > SHA256SUMS.txt
+          set -euo pipefail
+          find artifacts -name 'SHA256SUMS-*.txt' -exec cat {} + | tr -d '\r' > SHA256SUMS.txt
           # strip any directory prefix from checksum lines
-          sed -i 's#  .*/#  #' SHA256SUMS.txt || true
+          sed -i 's#  .*/#  #' SHA256SUMS.txt
           sort -u SHA256SUMS.txt -o SHA256SUMS.txt
+          test -s SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Sign SHA256SUMS.txt (Ed25519)
         id: sign
@@ -280,7 +296,7 @@ jobs:
           python3 - <<'PY'
           import base64, os, pathlib, subprocess, tempfile
           raw = os.environ["SIGNING_KEY"].strip()
-          seed = bytes.fromhex(raw) if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw) else base64.b64decode(raw)
+          seed = bytes.fromhex(raw) if len(raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in raw) else base64.b64decode(raw, validate=True)
           if len(seed) != 32:
               raise SystemExit(f"Expected 32-byte Ed25519 seed, got {len(seed)} bytes")
           pkcs8_der = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20" + seed
@@ -297,7 +313,9 @@ jobs:
               sig = pathlib.Path(sig_p).read_bytes()
               pub_raw = os.environ.get("PUBKEY", "").strip()
               if pub_raw:
-                  pub = bytes.fromhex(pub_raw) if len(pub_raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in pub_raw) else base64.b64decode(pub_raw)
+                  pub = bytes.fromhex(pub_raw) if len(pub_raw) == 64 and all(c in "0123456789abcdefABCDEF" for c in pub_raw) else base64.b64decode(pub_raw, validate=True)
+                  if len(pub) != 32:
+                      raise SystemExit(f"Expected 32-byte Ed25519 public key, got {len(pub)} bytes")
                   spki_der = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00" + pub
                   pub_pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(spki_der).decode() + "\n-----END PUBLIC KEY-----\n"
                   pub_p = os.path.join(d, "pub.pem")

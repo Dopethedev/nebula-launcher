@@ -156,7 +156,8 @@ impl InstanceConfig {
         };
         let ver_json = files.join("versions").join(vid).join(format!("{vid}.json"));
         let has_java = if self.java_path.trim().is_empty() {
-            crate::setup::runtime::resolve_java_executable("java").is_some()
+            let java_bin = crate::paths::exe_name("java");
+            crate::setup::runtime::resolve_java_executable(&java_bin).is_some()
                 || has_managed_java(&files.join("runtime"))
         } else {
             crate::setup::runtime::resolve_java_executable(&self.java_path).is_some()
@@ -221,8 +222,38 @@ fn slugify_instance_id(name: &str, existing: &[InstanceConfig]) -> String {
     while base.contains("--") {
         base = base.replace("--", "-");
     }
-    let base = base.trim_matches('-').to_owned();
-    let base = if base.is_empty() {
+    let mut base = base.trim_matches('-').to_owned();
+    if base.len() > 64 {
+        base.truncate(64);
+        base = base.trim_matches('-').to_owned();
+    }
+    let upper = base.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let base = if base.is_empty() || reserved {
         "instance".to_owned()
     } else {
         base
@@ -443,6 +474,8 @@ impl InstanceManager {
         copy.id = new_id.clone();
         copy.name = new_name;
         copy.favorite = false;
+        copy.playtime_secs = 0;
+        copy.last_played_unix = None;
         copy.save(&self.root)?;
         // Copy mods/options/config if present (leave heavy saves untouched or copy? Copy mods & config!)
         let src_game = orig.game_dir(&self.root);
@@ -1218,8 +1251,20 @@ impl ScreenshotGallery {
                 ui.horizontal_wrapped(|ui| {
                     for (path, name) in &self.entries {
                         let tex = self.textures.entry(path.clone()).or_insert_with(|| {
+                            let meta = fs::metadata(path).ok()?;
+                            if !meta.is_file() || meta.len() > 24 * 1024 * 1024 {
+                                return None;
+                            }
                             let bytes = fs::read(path).ok()?;
-                            let img = image::load_from_memory(&bytes).ok()?;
+                            let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                                .with_guessed_format()
+                                .ok()?;
+                            let mut limits = image::Limits::default();
+                            limits.max_image_width = Some(8192);
+                            limits.max_image_height = Some(8192);
+                            limits.max_alloc = Some(128 * 1024 * 1024);
+                            reader.limits(limits);
+                            let img = reader.decode().ok()?;
                             let thumb = img.thumbnail(220, 130).to_rgba8();
                             let size = [thumb.width() as usize, thumb.height() as usize];
                             Some(ctx.load_texture(

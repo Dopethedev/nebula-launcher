@@ -7,10 +7,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -173,9 +170,13 @@ impl ChatStore {
                     .and_then(|s| s.to_str())
                     .unwrap_or_default()
                     .to_owned();
-                store.next_id = store
-                    .next_id
-                    .max(messages.iter().map(|m| m.id + 1).max().unwrap_or(0));
+                store.next_id = store.next_id.max(
+                    messages
+                        .iter()
+                        .map(|m| m.id.saturating_add(1))
+                        .max()
+                        .unwrap_or(0),
+                );
                 store.messages.insert(peer, messages);
             }
         }
@@ -184,22 +185,25 @@ impl ChatStore {
 
     fn persist_peer(directory: &std::path::Path, peer: &str, messages: &[ChatMessage]) {
         static CHAT_LOCK: Mutex<()> = Mutex::new(());
-        static CHAT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
         let _guard = CHAT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let chats_dir = directory.join("chats");
         let _ = std::fs::create_dir_all(&chats_dir);
         if let Ok(json) = serde_json::to_string_pretty(messages) {
-            let seq = CHAT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let safe = safe_peer_file(peer);
-            let tmp = chats_dir.join(format!(".{safe}.{}.{seq}.tmp", std::process::id()));
-            if std::fs::write(&tmp, json).is_ok() {
+            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&chats_dir)
+                && std::io::Write::write_all(&mut tmp, json.as_bytes()).is_ok()
+                && std::io::Write::flush(&mut tmp).is_ok()
+            {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                    let _ = std::fs::set_permissions(
+                        tmp.path(),
+                        std::fs::Permissions::from_mode(0o600),
+                    );
                 }
-                let _ = std::fs::rename(&tmp, chats_dir.join(format!("{safe}.json")));
+                let _ = tmp.persist(chats_dir.join(format!("{safe}.json")));
             }
         }
     }
@@ -435,11 +439,15 @@ impl FriendsService {
         if text.is_empty() {
             return Ok(());
         }
+        ensure!(
+            text.len() <= MAX_CHAT_TEXT_BYTES,
+            "Message is too long (max {MAX_CHAT_TEXT_BYTES} bytes)."
+        );
         let parsed = id
             .parse::<iroh::EndpointId>()
             .context("Invalid friend id.")?;
         let unix = unix_now();
-        send_to(
+        let reply = send_to(
             &self.endpoint,
             EndpointAddr::new(parsed),
             FriendMsg::Chat {
@@ -448,6 +456,10 @@ impl FriendsService {
             },
         )
         .await?;
+        ensure!(
+            matches!(reply, Some(FriendMsg::ChatAck { .. })),
+            "Message was not acknowledged by your friend."
+        );
         self.record_chat(id, true, text, unix);
         Ok(())
     }
@@ -455,7 +467,7 @@ impl FriendsService {
     fn record_chat(&self, peer: &str, from_me: bool, text: &str, unix: u64) -> ChatMessage {
         let mut chats = self.chats.write().expect("chats poisoned");
         let id = chats.next_id;
-        chats.next_id += 1;
+        chats.next_id = chats.next_id.saturating_add(1);
         let message = ChatMessage {
             id,
             peer: peer.to_owned(),
@@ -463,11 +475,12 @@ impl FriendsService {
             text: text.to_owned(),
             unix,
         };
-        chats
-            .messages
-            .entry(peer.to_owned())
-            .or_default()
-            .push(message.clone());
+        let entry = chats.messages.entry(peer.to_owned()).or_default();
+        entry.push(message.clone());
+        if entry.len() > MAX_CHAT_HISTORY {
+            let excess = entry.len() - MAX_CHAT_HISTORY;
+            entry.drain(..excess);
+        }
         if !from_me {
             *chats.unread.entry(peer.to_owned()).or_default() += 1;
         }
@@ -632,13 +645,19 @@ impl Drop for FriendsService {
 
 #[derive(Clone, Default)]
 struct PeerRateLimiter {
-    hits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    friend_hits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    stranger_hits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
 }
 
 impl PeerRateLimiter {
-    fn allow(&self, peer_id: &str, max_hits: usize, window: Duration) -> bool {
+    fn allow_map(
+        map: &Mutex<HashMap<String, VecDeque<Instant>>>,
+        peer_id: &str,
+        max_hits: usize,
+        window: Duration,
+    ) -> bool {
         let now = Instant::now();
-        let mut guard = self.hits.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_TRACKED_RATE_PEERS && !guard.contains_key(peer_id) {
             guard.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < window));
             if guard.len() >= MAX_TRACKED_RATE_PEERS {
@@ -657,6 +676,14 @@ impl PeerRateLimiter {
         }
         queue.push_back(now);
         true
+    }
+
+    fn allow_friend(&self, peer_id: &str, max_hits: usize, window: Duration) -> bool {
+        Self::allow_map(&self.friend_hits, peer_id, max_hits, window)
+    }
+
+    fn allow_stranger(&self, peer_id: &str, max_hits: usize, window: Duration) -> bool {
+        Self::allow_map(&self.stranger_hits, peer_id, max_hits, window)
     }
 }
 
@@ -677,7 +704,9 @@ struct ServiceState {
 }
 
 async fn serve(mut state: ServiceState) {
+    const MAX_CONNS_PER_PEER: usize = 4;
     let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_FRIEND_CONNS));
+    let peer_conns: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     loop {
         tokio::select! {
             _ = state.shutdown.changed() => {
@@ -692,10 +721,28 @@ async fn serve(mut state: ServiceState) {
                     continue;
                 };
                 let state = state.clone();
+                let peer_conns = peer_conns.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Ok(Ok(connection)) = tokio::time::timeout(TIMEOUT, incoming).await {
+                        let peer_key = connection.remote_id().to_string();
+                        {
+                            let mut counts = peer_conns.lock().unwrap_or_else(|e| e.into_inner());
+                            let count = counts.entry(peer_key.clone()).or_default();
+                            if *count >= MAX_CONNS_PER_PEER {
+                                connection.close(0u32.into(), b"Too many connections");
+                                return;
+                            }
+                            *count += 1;
+                        }
                         let _ = handle_connection(connection, state).await;
+                        let mut counts = peer_conns.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(count) = counts.get_mut(&peer_key) {
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                counts.remove(&peer_key);
+                            }
+                        }
                     }
                 });
             }
@@ -706,7 +753,8 @@ async fn serve(mut state: ServiceState) {
 async fn handle_connection(connection: Connection, mut state: ServiceState) -> Result<()> {
     let peer_id = connection.remote_id().to_string();
     let stream_limit = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_CONN));
-    // hold connection open, serve streams until closed or shutdown
+    // Hold connection open, serve streams until closed, idle, or shutdown.
+    const CONN_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
     loop {
         tokio::select! {
             _ = state.shutdown.changed() => {
@@ -714,6 +762,9 @@ async fn handle_connection(connection: Connection, mut state: ServiceState) -> R
                     connection.close(0u32.into(), b"Friends disabled");
                     break;
                 }
+            }
+            _ = tokio::time::sleep(CONN_IDLE_TIMEOUT) => {
+                break;
             }
             stream = connection.accept_bi() => {
                 let Ok((send, recv)) = stream else { break };
@@ -754,14 +805,14 @@ async fn handle_stream(
         ensure!(
             state
                 .rate_limiter
-                .allow(&peer_id, 60, Duration::from_secs(10)),
+                .allow_friend(&peer_id, 60, Duration::from_secs(10)),
             "Friend rate limit exceeded"
         );
     } else {
         ensure!(
             state
                 .rate_limiter
-                .allow(&peer_id, 6, Duration::from_secs(60)),
+                .allow_stranger(&peer_id, 6, Duration::from_secs(60)),
             "Peer rate limit exceeded"
         );
     }
@@ -781,7 +832,9 @@ async fn handle_stream(
                 added
             };
             if added {
-                let _ = state.events.send(FriendEvent::RequestAdded { name });
+                let _ = state.events.send(FriendEvent::RequestAdded {
+                    name: crate::friends::model::clean_name(&name),
+                });
             }
             None
         }
@@ -811,7 +864,9 @@ async fn handle_stream(
                 allowed
             };
             if authorized {
-                let _ = state.events.send(FriendEvent::RequestAccepted { name });
+                let _ = state.events.send(FriendEvent::RequestAccepted {
+                    name: crate::friends::model::clean_name(&name),
+                });
             }
             None
         }
@@ -878,7 +933,7 @@ async fn handle_stream(
                 // store + notify; ack
                 let mut chats = state.chats.write().expect("chats poisoned");
                 let id = chats.next_id;
-                chats.next_id += 1;
+                chats.next_id = chats.next_id.saturating_add(1);
                 let message = ChatMessage {
                     id,
                     peer: peer_id.clone(),
@@ -986,7 +1041,7 @@ async fn handle_stream(
             {
                 let _ = state.events.send(FriendEvent::SkinReceived {
                     peer: peer_id,
-                    mc_username,
+                    mc_username: trimmed_mc.to_owned(),
                     slim,
                     png_bytes,
                 });
@@ -1002,7 +1057,9 @@ async fn handle_stream(
         _ => None,
     };
     if let Some(response) = response {
-        write_message(&mut send, &response).await?;
+        tokio::time::timeout(TIMEOUT, write_message(&mut send, &response))
+            .await
+            .context("Timed out sending friend response.")??;
     }
     let _ = send.finish();
     Ok(())
@@ -1032,8 +1089,8 @@ async fn send_to_inner(
     let (mut send, mut recv) = connection.open_bi().await?;
     write_message(&mut send, &message).await?;
     let _ = send.finish();
-    // read optional response (e.g. presence) with a short timeout
-    let response = tokio::time::timeout(Duration::from_millis(1500), read_message(&mut recv))
+    // read optional response (e.g. presence / chat ack) with a bounded timeout
+    let response = tokio::time::timeout(Duration::from_millis(3500), read_message(&mut recv))
         .await
         .ok()
         .and_then(|result| result.ok());
@@ -1057,12 +1114,21 @@ async fn send_mod_error(send: &mut SendStream, message: &str) -> Result<()> {
     .await
 }
 
+static MOD_TRANSFER_SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::OnceLock::new();
+
 async fn stream_local_mod(
     send: &mut SendStream,
     state: &ServiceState,
     peer_id: &str,
     filename: &str,
 ) -> Result<()> {
+    let sem = MOD_TRANSFER_SEM
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone();
+    let Ok(_transfer_permit) = sem.try_acquire_owned() else {
+        return send_mod_error(send, "Host is busy transferring mods; retry shortly.").await;
+    };
     let is_authorized = {
         let is_friend = state
             .data
@@ -1120,31 +1186,39 @@ async fn stream_local_mod(
     };
     let total_size = bytes.len() as u64;
     if bytes.is_empty() {
-        write_message(
-            send,
-            &FriendMsg::ModFileChunk {
-                ok: true,
-                sha512,
-                total_size: 0,
-                data: Vec::new(),
-                error: String::new(),
-            },
+        tokio::time::timeout(
+            TIMEOUT,
+            write_message(
+                send,
+                &FriendMsg::ModFileChunk {
+                    ok: true,
+                    sha512,
+                    total_size: 0,
+                    data: Vec::new(),
+                    error: String::new(),
+                },
+            ),
         )
-        .await?;
+        .await
+        .context("Timed out sending mod chunk.")??;
         return Ok(());
     }
     for chunk in bytes.chunks(MOD_CHUNK_BYTES) {
-        write_message(
-            send,
-            &FriendMsg::ModFileChunk {
-                ok: true,
-                sha512: sha512.clone(),
-                total_size,
-                data: chunk.to_vec(),
-                error: String::new(),
-            },
+        tokio::time::timeout(
+            TIMEOUT,
+            write_message(
+                send,
+                &FriendMsg::ModFileChunk {
+                    ok: true,
+                    sha512: sha512.clone(),
+                    total_size,
+                    data: chunk.to_vec(),
+                    error: String::new(),
+                },
+            ),
         )
-        .await?;
+        .await
+        .context("Timed out sending mod chunk.")??;
     }
     Ok(())
 }
@@ -1182,7 +1256,12 @@ pub async fn download_mod_from_endpoint(
     let mut expected_size: Option<u64> = None;
     let mut written: u64 = 0;
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     loop {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "Mod download exceeded overall time limit."
+        );
         let msg = tokio::time::timeout(Duration::from_secs(20), read_message(&mut recv))
             .await
             .context("Timed out downloading mod from friend.")??;
@@ -1200,6 +1279,10 @@ pub async fn download_mod_from_endpoint(
         ensure!(
             total_size <= MAX_SHARED_MOD_JAR,
             "Host mod {filename} exceeds 64 MiB limit."
+        );
+        ensure!(
+            !data.is_empty() || total_size == 0,
+            "Empty mod chunk received from host."
         );
         if let Some(prev) = &expected_sha {
             ensure!(prev == &sha512, "Inconsistent hash during P2P transfer.");
@@ -1392,7 +1475,10 @@ async fn presence_loop(
 /// Human-readable timestamp: "2:14 PM" today, "Yesterday 2:14 PM", or a date.
 pub fn format_time(unix: u64) -> String {
     use chrono::{Duration, Local, TimeZone};
-    let Some(dt) = Local.timestamp_opt(unix as i64, 0).single() else {
+    let Ok(secs) = i64::try_from(unix) else {
+        return String::new();
+    };
+    let Some(dt) = Local.timestamp_opt(secs, 0).single() else {
         return String::new();
     };
     let now = Local::now();

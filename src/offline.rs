@@ -468,15 +468,13 @@ impl OfflineProfile {
         }
 
         // Smart JVM GC preset flags (skipped if user supplied a custom GC flag).
-        if self.low_end_mode || self.jvm_preset != JvmPreset::Auto {
-            command.args(jvm_preset_args(
-                self.jvm_preset,
-                ram_mb,
-                self.low_end_mode,
-                &self.jvm_args,
-                java_major,
-            ));
-        }
+        command.args(jvm_preset_args(
+            self.jvm_preset,
+            ram_mb,
+            self.low_end_mode,
+            &self.jvm_args,
+            java_major,
+        ));
 
         // Extra user-supplied JVM args (before Mojang/loader JVM args).
         for arg in split_shell_args(&self.jvm_args) {
@@ -741,7 +739,7 @@ pub fn jvm_preset_args(
         JvmPreset::StandardG1 => STANDARD_G1_JVM_ARGS.to_vec(),
         JvmPreset::HighEndZgc => {
             let mut zgc = HIGH_END_ZGC_JVM_ARGS.to_vec();
-            if java_major.is_none_or(|v| v < 23) {
+            if java_major.is_some_and(|v| v < 23) {
                 zgc.insert(1, "-XX:+ZGenerational");
             }
             zgc
@@ -755,7 +753,8 @@ pub fn jvm_preset_args(
 
 /// Parse the major Java version number from `java -version` output (e.g. `21`, `25`, `8`).
 pub fn parse_java_major(version_output: &str) -> Option<u32> {
-    let quoted = version_output.split('"').nth(1)?;
+    let line = version_output.lines().find(|l| l.contains("version \""))?;
+    let quoted = line.split("version \"").nth(1)?.split('"').next()?;
     if let Some(rest) = quoted.strip_prefix("1.") {
         rest.split('.').next()?.parse::<u32>().ok()
     } else {
@@ -1443,5 +1442,14 @@ mod launch_tests {
             Some(25)
         );
         assert_eq!(parse_java_major(r#"java version "1.8.0_421""#), Some(8));
+        assert_eq!(
+            parse_java_major(
+                "NOTE: picking \"fast\" mode\nopenjdk version \"25.0.1\" 2025-10-21\n"
+            ),
+            Some(25)
+        );
+        let zgc_unknown = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", None);
+        assert!(zgc_unknown.contains(&"-XX:+UseZGC"));
+        assert!(!zgc_unknown.contains(&"-XX:+ZGenerational"));
     }
 }

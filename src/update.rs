@@ -233,9 +233,19 @@ fn asset_matches_current_os(name: &str) -> bool {
     } else if cfg!(target_os = "macos") {
         n.ends_with(".dmg") || n.ends_with(".app.tar.gz")
     } else if n.ends_with(".appimage") {
-        n.contains("x86_64") || n.contains("amd64") || !n.contains('-')
+        if cfg!(target_arch = "aarch64") {
+            n.contains("aarch64") || n.contains("arm64")
+        } else {
+            n.contains("x86_64") || n.contains("amd64") || !n.contains('-')
+        }
+    } else if n.ends_with(".deb") {
+        if cfg!(target_arch = "aarch64") {
+            n.contains("arm64") || n.contains("aarch64")
+        } else {
+            n.contains("x86_64") || n.contains("amd64")
+        }
     } else {
-        n.ends_with(".deb") // Linux .deb fallback
+        false
     }
 }
 

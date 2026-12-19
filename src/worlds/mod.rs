@@ -125,7 +125,9 @@ impl Invite {
         let bytes = URL_SAFE_NO_PAD
             .decode(code)
             .context("This invite code is invalid.")?;
-        let invite: Self = postcard::from_bytes(&bytes).context("This invite code is invalid.")?;
+        let (invite, rest): (Self, &[u8]) =
+            postcard::take_from_bytes(&bytes).context("This invite code is invalid.")?;
+        ensure!(rest.is_empty(), "This invite code is invalid.");
         ensure!(
             valid_username(&invite.name),
             "This invite has an invalid username."
@@ -405,6 +407,12 @@ impl Drop for Guest {
     fn drop(&mut self) {
         self.connection.close(0_u32.into(), b"Guest left");
         self.task.abort();
+        let endpoint = self._endpoint.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                endpoint.close().await;
+            });
+        }
     }
 }
 
@@ -491,7 +499,7 @@ async fn serve_guest(
     let Ok(Ok((send, recv))) = timeout(TIMEOUT, connection.accept_bi()).await else {
         return;
     };
-    let username = match accept_stream(send, recv, address, &invites, &locked, false).await {
+    let username = match accept_stream(send, recv, address, &invites, &locked, false, None).await {
         Ok(Some(name)) => name,
         Ok(None) => {
             // Brief grace window for the guest to read REJECTED before freeing the slot.
@@ -502,15 +510,27 @@ async fn serve_guest(
     };
 
     let guest_id = NEXT_GUEST_ID.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut guests) = active_guests.write() {
-        guests.insert(
-            guest_id,
-            ActiveGuestEntry {
-                username,
-                connection: connection.clone(),
-                connected_at: Instant::now(),
-            },
-        );
+    {
+        // Re-check invite validity under lock so a concurrent kick() cannot lose the race.
+        let still_invited = invites
+            .read()
+            .expect("invite list poisoned")
+            .values()
+            .any(|entry| entry.name.eq_ignore_ascii_case(&username));
+        if !still_invited || locked.load(Ordering::Relaxed) {
+            connection.close(0_u32.into(), b"Invite revoked");
+            return;
+        }
+        if let Ok(mut guests) = active_guests.write() {
+            guests.insert(
+                guest_id,
+                ActiveGuestEntry {
+                    username: username.clone(),
+                    connection: connection.clone(),
+                    connected_at: Instant::now(),
+                },
+            );
+        }
     }
     let _guard = GuestGuard {
         id: guest_id,
@@ -528,8 +548,18 @@ async fn serve_guest(
                 }
                 let invites = invites.clone();
                 let locked = locked.clone();
+                let expected = username.clone();
                 streams.spawn(async move {
-                    let _ = accept_stream(send, recv, address, &invites, &locked, true).await;
+                    let _ = accept_stream(
+                        send,
+                        recv,
+                        address,
+                        &invites,
+                        &locked,
+                        true,
+                        Some(&expected),
+                    )
+                    .await;
                 });
             }
             _ = streams.join_next(), if !streams.is_empty() => {}
@@ -544,6 +574,7 @@ async fn accept_stream(
     invites: &Invites,
     locked: &AtomicBool,
     allow_game: bool,
+    expected_name: Option<&str>,
 ) -> Result<Option<String>> {
     let mut header = [0; 33];
     timeout(TIMEOUT, recv.read_exact(&mut header)).await??;
@@ -558,6 +589,13 @@ async fn accept_stream(
         send.finish()?;
         return Ok(None);
     };
+    if let Some(expected) = expected_name
+        && !name.eq_ignore_ascii_case(expected)
+    {
+        send.write_all(&[REJECTED]).await?;
+        send.finish()?;
+        return Ok(None);
+    }
 
     match *operation {
         CHECK_INVITE => {

@@ -110,10 +110,12 @@ pub fn cache_stats(cache_root: &Path) -> CacheStats {
             stats.files += 1;
             stats.cache_bytes = stats.cache_bytes.saturating_add(len);
             let links = hardlink_count(&meta);
-            if links > 1 {
+            // Subtract 2: 1 for the cache blob itself + 1 for the first linked instance.
+            // Savings only accrue when 2+ instances share the same cached blob.
+            if links > 2 {
                 stats.saved_bytes = stats
                     .saved_bytes
-                    .saturating_add(len.saturating_mul(links - 1));
+                    .saturating_add(len.saturating_mul(links - 2));
             }
         }
     }
@@ -129,11 +131,16 @@ pub fn clear_cache(cache_root: &Path) -> Result<()> {
 }
 
 fn set_blob_readonly(path: &Path) {
+    // Only mark cache blobs read-only on Unix, where unlink/rename of a hardlinked
+    // mod JAR in an instance directory succeeds without PermissionDenied.
+    #[cfg(unix)]
     if let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
         perms.set_readonly(true);
         let _ = fs::set_permissions(path, perms);
     }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
@@ -291,7 +298,7 @@ mod tests {
         assert_eq!(stats.files, 1);
         assert_eq!(stats.cache_bytes, payload.len() as u64);
         #[cfg(unix)]
-        assert_eq!(stats.saved_bytes, (payload.len() as u64) * 2);
+        assert_eq!(stats.saved_bytes, payload.len() as u64);
 
         clear_cache(&cache_root).unwrap();
         assert_eq!(cache_stats(&cache_root).files, 0);

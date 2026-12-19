@@ -93,6 +93,7 @@ pub struct ServerManager {
     root: PathBuf,
     pub config: ServerConfig,
     running: Option<RunningServer>,
+    stopping: Option<thread::JoinHandle<()>>,
     preparing: Option<PrepareTask>,
     optimizing: Option<OptimizeTask>,
     optimize_status: Option<String>,
@@ -115,6 +116,7 @@ impl ServerManager {
             root,
             config,
             running: None,
+            stopping: None,
             preparing: None,
             optimizing: None,
             optimize_status: None,
@@ -125,7 +127,7 @@ impl ServerManager {
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.is_some()
+        self.running.is_some() || self.stopping.is_some()
     }
 
     pub fn is_busy(&self) -> bool {
@@ -146,6 +148,18 @@ impl ServerManager {
         runtime: &Runtime,
         java_override: &str,
     ) -> Option<ServerAction> {
+        // Clear finished background stop handle.
+        if let Some(handle) = self.stopping.as_ref() {
+            if handle.is_finished() {
+                if let Some(h) = self.stopping.take() {
+                    let _ = h.join();
+                }
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
+
         // Check exited server process.
         if let Some(running) = &mut self.running {
             match running.child.try_wait() {
@@ -175,6 +189,14 @@ impl ServerManager {
             } else if let Some(opt) = self.optimizing.take() {
                 match runtime.block_on(opt.task) {
                     Ok(Ok(msg)) => {
+                        // Persist tuned server properties only after optimization mods succeed.
+                        self.config.view_distance = self.config.view_distance.min(8);
+                        self.config.simulation_distance = self.config.simulation_distance.min(5);
+                        self.config.network_compression_threshold = 256;
+                        self.config.sync_chunk_writes = false;
+                        self.config.low_end_gc = true;
+                        self.save_config();
+                        let _ = write_server_properties(&self.root, &self.config);
                         self.optimize_status = Some(msg.clone());
                         self.client_only_mods = scan_client_only_mods(&self.root);
                         self.error = None;
@@ -236,15 +258,6 @@ impl ServerManager {
         }
         self.error = None;
         self.optimize_status = None;
-        // Tune server.properties defaults for smoother 10–20+ player hosting.
-        self.config.view_distance = self.config.view_distance.min(8);
-        self.config.simulation_distance = self.config.simulation_distance.min(5);
-        self.config.network_compression_threshold = 256;
-        self.config.sync_chunk_writes = false;
-        self.config.low_end_gc = true;
-        self.save_config();
-        let _ = write_server_properties(&self.root, &self.config);
-
         let target = crate::content::ModrinthTarget {
             mc_version: self.config.mc_version.trim().to_owned(),
             loader: crate::setup::loaders::LoaderKind::Fabric,
@@ -260,7 +273,7 @@ impl ServerManager {
     }
 
     fn start_prepare(&mut self, runtime: &Runtime) {
-        if self.preparing.is_some() || self.running.is_some() {
+        if self.is_busy() || self.is_running() {
             return;
         }
         if !self.config.eula_accepted {
@@ -339,13 +352,13 @@ impl ServerManager {
         if let Some(mut running) = self.running.take() {
             let logs = self.logs.clone();
             push_log(&logs, "Stopping dedicated server…");
-            thread::spawn(move || {
+            let handle = thread::spawn(move || {
                 if let Some(mut stdin) = running.stdin.take() {
                     let _ = stdin.write_all(b"stop\n");
                     let _ = stdin.flush();
                 }
                 let mut exited = false;
-                for _ in 0..20 {
+                for _ in 0..150 {
                     if matches!(running.child.try_wait(), Ok(Some(_))) {
                         exited = true;
                         break;
@@ -358,19 +371,23 @@ impl ServerManager {
                 }
                 push_log(&logs, "Dedicated server exited.");
             });
+            self.stopping = Some(handle);
         }
     }
 
     pub fn stop(&mut self) {
+        if let Some(handle) = self.stopping.take() {
+            let _ = handle.join();
+        }
         if let Some(mut running) = self.running.take() {
             if let Some(mut stdin) = running.stdin.take() {
                 let _ = stdin.write_all(b"stop\n");
                 let _ = stdin.flush();
             }
             push_log(&self.logs, "Sent 'stop' command to dedicated server…");
-            // Give the server a brief chance to flush chunks, then force-stop if stuck.
+            // Give the server time to flush chunks before forcing termination.
             let mut exited = false;
-            for _ in 0..20 {
+            for _ in 0..150 {
                 if matches!(running.child.try_wait(), Ok(Some(_))) {
                     exited = true;
                     break;
@@ -751,13 +768,20 @@ fn write_server_properties(root: &Path, cfg: &ServerConfig) -> Result<()> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for line in existing.lines() {
-        if let Some((key, _)) = line.split_once('=')
-            && let Some((_, val)) = updates.iter().find(|(k, _)| *k == key)
-        {
-            if seen.insert(key) {
-                out.push(format!("{key}={val}"));
+        if let Some((raw_key, _)) = line.split_once('=') {
+            let key = raw_key.trim();
+            // Preserve user's explicit white-list setting if already configured.
+            if key == "white-list" {
+                seen.insert(key);
+                out.push(line.to_owned());
+                continue;
             }
-            continue;
+            if let Some((_, val)) = updates.iter().find(|(k, _)| *k == key) {
+                if seen.insert(key) {
+                    out.push(format!("{key}={val}"));
+                }
+                continue;
+            }
         }
         out.push(line.to_owned());
     }
@@ -915,6 +939,18 @@ mod tests {
         assert!(text.contains("network-compression-threshold=256\n"));
         assert!(text.contains("sync-chunk-writes=false\n"));
         assert_eq!(text.matches("view-distance=").count(), 1);
+
+        // Existing white-list=true and spaced keys must be preserved/updated cleanly.
+        fs::write(
+            dir.path().join("server.properties"),
+            "white-list=true\nview-distance = 12\n",
+        )
+        .unwrap();
+        write_server_properties(dir.path(), &cfg).unwrap();
+        let text2 = fs::read_to_string(dir.path().join("server.properties")).unwrap();
+        assert!(text2.contains("white-list=true\n"));
+        assert!(!text2.contains("white-list=false\n"));
+        assert_eq!(text2.matches("view-distance=").count(), 1);
     }
 
     #[test]

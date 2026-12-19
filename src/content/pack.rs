@@ -243,23 +243,19 @@ pub async fn check_pack_updates(packs: Vec<Pack>) -> Result<Vec<PackUpdate>> {
         if is_same {
             continue;
         }
-        let Ok(archive_preview) = modrinth::pack_release(
-            &client,
-            &project_id,
-            Some(&release.id),
-            Some(&pack.mc_version),
-        )
-        .await
-        else {
+        // Only offer updates matching the installed pack's MC version to avoid unintended jumps.
+        if !release.game_versions.is_empty()
+            && !release.game_versions.iter().any(|v| v == &pack.mc_version)
+        {
             continue;
-        };
+        }
         updates.push(PackUpdate {
             pack_id: pack.id.clone(),
             pack_name: pack.name.clone(),
             project_id,
             current_release: pack.release.clone(),
-            new_version_id: archive_preview.id,
-            new_release: archive_preview.version_number,
+            new_version_id: release.id,
+            new_release: release.version_number,
             mc_version: pack.mc_version.clone(),
             loader_display: pack.loader_display(),
         });
@@ -306,14 +302,50 @@ pub async fn update_installed_pack(
     fs::rename(&live_game, &backup_game)
         .context("Close Minecraft and try updating the modpack again.")?;
 
+    let mut moved_dirs: Vec<String> = Vec::new();
+    let mut moved_packs: Vec<(String, std::ffi::OsString)> = Vec::new();
     let swap_result = (|| -> Result<()> {
-        preserve_user_pack_data(&backup_game, &prepared.game)?;
+        preserve_user_pack_data(
+            &backup_game,
+            &prepared.game,
+            &mut moved_dirs,
+            &mut moved_packs,
+        )?;
         fs::rename(&prepared.game, &live_game)?;
         Ok(())
     })();
     if let Err(err) = swap_result {
-        let _ = fs::remove_dir_all(&live_game);
-        let _ = fs::rename(&backup_game, &live_game);
+        // Restore anything moved into `prepared.game` before `staging` is dropped.
+        for (folder, name) in moved_packs.into_iter().rev() {
+            let from = prepared.game.join(&folder).join(&name);
+            let to = backup_game.join(&folder).join(&name);
+            if from.exists() && !to.exists() {
+                let _ = fs::rename(&from, &to);
+            }
+        }
+        for folder in moved_dirs.into_iter().rev() {
+            let from = prepared.game.join(&folder);
+            let to = backup_game.join(&folder);
+            if from.exists() && !to.exists() {
+                let _ = fs::rename(&from, &to);
+            }
+        }
+        if live_game.exists()
+            && let Err(rm_err) = fs::remove_dir_all(&live_game)
+        {
+            let kept = staging.keep();
+            anyhow::bail!(
+                "{err:#} (rollback cleanup failed: {rm_err}; recovery files kept at {})",
+                kept.display()
+            );
+        }
+        if let Err(restore_err) = fs::rename(&backup_game, &live_game) {
+            let kept = staging.keep();
+            anyhow::bail!(
+                "{err:#} (rollback restore failed: {restore_err}; recovery files kept at {})",
+                kept.display()
+            );
+        }
         return Err(err);
     }
 
@@ -337,7 +369,12 @@ pub async fn update_installed_pack(
     Ok(updated)
 }
 
-fn preserve_user_pack_data(old_game: &Path, new_game: &Path) -> Result<()> {
+fn preserve_user_pack_data(
+    old_game: &Path,
+    new_game: &Path,
+    moved_dirs: &mut Vec<String>,
+    moved_packs: &mut Vec<(String, std::ffi::OsString)>,
+) -> Result<()> {
     for folder in ["saves", "nebula-backups", "screenshots", "logs"] {
         let src = old_game.join(folder);
         let dest = new_game.join(folder);
@@ -346,6 +383,7 @@ fn preserve_user_pack_data(old_game: &Path, new_game: &Path) -> Result<()> {
                 fs::remove_dir_all(&dest)?;
             }
             fs::rename(&src, &dest)?;
+            moved_dirs.push(folder.to_owned());
         }
     }
     for folder in ["resourcepacks", "shaderpacks"] {
@@ -356,17 +394,18 @@ fn preserve_user_pack_data(old_game: &Path, new_game: &Path) -> Result<()> {
         }
         fs::create_dir_all(&dest)?;
         for entry in fs::read_dir(&src)?.flatten() {
-            let target = dest.join(entry.file_name());
-            if !target.exists() {
-                let _ = fs::rename(entry.path(), target);
+            let name = entry.file_name();
+            let target = dest.join(&name);
+            if !target.exists() && fs::rename(entry.path(), target).is_ok() {
+                moved_packs.push((folder.to_owned(), name));
             }
         }
     }
     for file in ["options.txt", "servers.dat"] {
         let src = old_game.join(file);
         let dest = new_game.join(file);
-        if src.is_file() && !dest.exists() {
-            let _ = fs::copy(&src, &dest);
+        if src.is_file() {
+            fs::copy(&src, &dest)?;
         }
     }
     Ok(())
@@ -679,7 +718,7 @@ fn content_path(name: &str) -> Result<&Path> {
     ensure!(
         name.len() <= 4096
             && name.split('/').all(portable_name)
-            && !name.starts_with(".nebula")
+            && !name.to_ascii_lowercase().starts_with(".nebula")
             && !name
                 .split('/')
                 .next()
@@ -723,8 +762,9 @@ fn apply_overrides(archive: &Path, game: &Path) -> Result<()> {
                 relative
             );
             total = total.saturating_add(size);
+            const OVERRIDE_TOTAL_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
             ensure!(
-                size <= FILE_LIMIT && total <= PACK_LIMIT,
+                size <= FILE_LIMIT && total <= OVERRIDE_TOTAL_LIMIT,
                 "Modpack overrides exceed the allowed size."
             );
             let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -753,13 +793,48 @@ pub struct MrpackExportReport {
 const EXPORT_OVERRIDE_LIMIT: u64 = 128 * 1024 * 1024;
 
 pub fn default_mrpack_filename(name: &str) -> String {
-    let clean = name
-        .trim()
-        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "-");
-    let stem = if clean.is_empty() {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    let upper = trimmed.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    let stem = if trimmed.is_empty() || reserved {
         "modpack"
     } else {
-        clean.as_str()
+        trimmed
     };
     format!("{stem}.mrpack")
 }
@@ -1262,7 +1337,9 @@ mod pack_update_tests {
         )?;
         fs::write(old_game.join("options.txt"), b"fov:90")?;
 
-        preserve_user_pack_data(&old_game, &new_game)?;
+        let mut moved_dirs = Vec::new();
+        let mut moved_packs = Vec::new();
+        preserve_user_pack_data(&old_game, &new_game, &mut moved_dirs, &mut moved_packs)?;
 
         assert_eq!(
             fs::read(new_game.join("saves/Survival/level.dat"))?,

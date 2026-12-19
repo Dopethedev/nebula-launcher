@@ -930,11 +930,21 @@ fn show_chat_panel(
             let response = ui.add(
                 TextEdit::singleline(view.chat_input)
                     .hint_text(format!("Message {peer_name}…"))
+                    .char_limit(1000)
                     .desired_width(input_w)
                     .margin(Margin::symmetric(10, 7)),
             );
             if response.changed() && !view.chat_input.trim().is_empty() {
-                *action = Some(FriendsAction::SendTyping(peer.to_owned()));
+                let typing_id = egui::Id::new("nebula_last_typing_sent").with(peer);
+                let now = std::time::Instant::now();
+                let should_send = ui.ctx().data(|d| {
+                    d.get_temp::<std::time::Instant>(typing_id)
+                        .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(2))
+                });
+                if should_send {
+                    ui.ctx().data_mut(|d| d.insert_temp(typing_id, now));
+                    *action = Some(FriendsAction::SendTyping(peer.to_owned()));
+                }
             }
             let send = ui
                 .add_enabled(

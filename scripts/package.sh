@@ -23,15 +23,21 @@ if [ ! -f "$IMG" ]; then
     chmod -R a+rX "$D" 2>/dev/null || true
     chmod a+x "$D/AppRun" 2>/dev/null || true
     TOOL=appimagetool
+    SCRATCH=""
     if ! command -v "$TOOL" >/dev/null 2>&1; then
         PLUG="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage/linuxdeploy-plugin-appimage.AppImage"
         SCRATCH=$(mktemp -d)
-        (cd "$SCRATCH" && "$PLUG" --appimage-extract >/dev/null 2>&1) || true
+        trap 'rm -rf "${SCRATCH:-}"' EXIT
+        (cd "$SCRATCH" && "$PLUG" --appimage-extract >/dev/null)
         TOOL="$SCRATCH/squashfs-root/usr/bin/appimagetool"
     fi
-    "$TOOL" --no-check-permissions "$D" "$IMG" || true
+    "$TOOL" --no-check-permissions "$D" "$IMG"
 fi
-[ -f "$IMG" ] && mv "$IMG" "$OUT/Nebula-${VERSION}-x86_64.AppImage"
+if [ ! -f "$IMG" ]; then
+    echo "ERROR: AppImage was not produced at $IMG" >&2
+    exit 1
+fi
+mv "$IMG" "$OUT/Nebula-${VERSION}-x86_64.AppImage"
 
 echo "Outputs in $OUT:"
 ls -la "$OUT"

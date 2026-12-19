@@ -29,10 +29,16 @@ pub fn paint(
     animate: bool,
 ) {
     let rect = rect.shrink(1.0);
+    if !rect.is_positive() {
+        return;
+    }
     let image_rect = Rect::from_min_max(
         pos2(rect.left() + rect.width() * ART_START, rect.top()),
         rect.max,
     );
+    if !image_rect.is_positive() {
+        return;
+    }
     let mut shapes = Vec::new();
     match art {
         Some(art) => {

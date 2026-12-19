@@ -467,7 +467,9 @@ pub async fn install_installer_loader(
         // Extract `/data/...` entries referenced by `install_profile.data` for client processors.
         for entry in install_profile.data.values() {
             if let Some(stripped) = entry.client.strip_prefix('/') {
-                let target = temp_owned.join("data").join(stripped);
+                let rel = Path::new(stripped);
+                checked_relative(rel)?;
+                let target = temp_owned.join("data").join(rel);
                 if let Ok(bytes) = read_zip_entry(&mut archive, stripped) {
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)?;
@@ -566,6 +568,10 @@ pub async fn install_installer_loader(
         }
     }
 
+    ensure!(
+        safe_segment(&version_id),
+        "Invalid loader version identifier: {version_id}."
+    );
     let out_path = files
         .join("versions")
         .join(&version_id)
@@ -757,17 +763,23 @@ fn substitute_processor_arg(
     for (k, v) in replacements {
         out = out.replace(k, &v);
     }
-    // Expand `{KEY}` from `data` map.
-    while let Some(open) = out.find('{') {
-        let Some(close) = out[open..].find('}').map(|i| open + i) else {
+    // Expand `{KEY}` from `data` map in a single forward pass so cyclic values cannot loop.
+    let mut cursor = 0;
+    while let Some(rel_open) = out[cursor..].find('{') {
+        let open = cursor + rel_open;
+        let Some(rel_close) = out[open..].find('}') else {
             break;
         };
+        let close = open + rel_close;
         let key = &out[open + 1..close];
-        let Some(val) = data.get(key) else {
-            break;
-        };
-        let resolved = resolve_data_value(val, files, temp_root)?;
-        out.replace_range(open..=close, &resolved);
+        if let Some(val) = data.get(key) {
+            let resolved = resolve_data_value(val, files, temp_root)?;
+            let next_cursor = open + resolved.len();
+            out.replace_range(open..=close, &resolved);
+            cursor = next_cursor;
+        } else {
+            cursor = close + 1;
+        }
     }
     Ok(out)
 }
@@ -782,7 +794,9 @@ fn resolve_data_value(val: &str, files: &Path, temp_root: &Path) -> Result<Strin
     } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         Ok(inner.to_owned())
     } else if let Some(stripped) = val.strip_prefix('/') {
-        Ok(temp_root.join("data").join(stripped).display().to_string())
+        let rel = Path::new(stripped);
+        checked_relative(rel)?;
+        Ok(temp_root.join("data").join(rel).display().to_string())
     } else {
         Ok(val.to_owned())
     }
@@ -809,6 +823,7 @@ fn read_zip_entry(archive: &mut ZipArchive<fs::File>, name: &str) -> Result<Vec<
     ensure!(entry.size() <= 64 * 1024 * 1024, "ZIP entry too large.");
     let mut bytes = Vec::new();
     entry.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 64 * 1024 * 1024, "ZIP entry too large.");
     Ok(bytes)
 }
 
@@ -836,12 +851,20 @@ fn extract_bundled_maven(archive: &mut ZipArchive<fs::File>, libraries: &Path) -
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
+        ensure!(
+            expected_size <= 64 * 1024 * 1024,
+            "Bundled Maven entry too large."
+        );
         let mut temp = tempfile::NamedTempFile::new_in(dest.parent().context("no parent")?)?;
         let mut buf = Vec::new();
         entry
             .by_ref()
-            .take(64 * 1024 * 1024)
+            .take(64 * 1024 * 1024 + 1)
             .read_to_end(&mut buf)?;
+        ensure!(
+            buf.len() <= 64 * 1024 * 1024,
+            "Bundled Maven entry too large."
+        );
         temp.write_all(&buf)?;
         temp.flush()?;
         temp.persist(&dest)?;
@@ -921,5 +944,25 @@ mod tests {
     fn maven_metadata_xml_parses_versions() {
         let xml = "<metadata><versioning><versions><version>21.1.1</version><version>21.1.77</version></versions></versioning></metadata>";
         assert_eq!(parse_maven_versions(xml), vec!["21.1.1", "21.1.77"]);
+    }
+
+    #[test]
+    fn substitute_processor_arg_stops_cycles_and_blocks_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut data = BTreeMap::new();
+        data.insert("A".to_owned(), "'{A}'".to_owned());
+        data.insert("BAD".to_owned(), "/../../etc/passwd".to_owned());
+        data.insert("OK".to_owned(), "'hello'".to_owned());
+        let res = substitute_processor_arg(
+            "{UNKNOWN}-{A}-{OK}",
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            dir.path(),
+            &data,
+        )
+        .unwrap();
+        assert_eq!(res, "{UNKNOWN}-{A}-hello");
+        assert!(resolve_data_value("/../../etc/passwd", dir.path(), dir.path()).is_err());
     }
 }

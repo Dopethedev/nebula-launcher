@@ -1261,7 +1261,7 @@ impl Nebula {
         let service = self.friends_service.clone();
         let (friend_id, incoming, friends, messages, unread_counts, total_unread) =
             if let Some(svc) = &service {
-                let mut data = svc.data.read().expect("friends poisoned").clone();
+                let mut data = svc.data.read().unwrap_or_else(|e| e.into_inner()).clone();
                 data.online_first();
                 let mut unread_counts = std::collections::HashMap::new();
                 for f in &data.friends {
@@ -1428,12 +1428,12 @@ impl Nebula {
             UpdateFriendMcName { peer, mc_username } => {
                 if let Some(svc) = service {
                     {
-                        let mut data = svc.data.write().expect("friends poisoned");
+                        let mut data = svc.data.write().unwrap_or_else(|e| e.into_inner());
                         if let Some(friend) = data.friends.iter_mut().find(|f| f.id == peer) {
                             friend.mc_username = mc_username.clone();
                         }
                     }
-                    let snapshot = svc.data.read().expect("friends poisoned").clone();
+                    let snapshot = svc.data.read().unwrap_or_else(|e| e.into_inner()).clone();
                     let _ = snapshot.save(&self.friends_dir);
                     self.set_message(
                         format!("Updated Minecraft username to {mc_username}."),
@@ -1445,12 +1445,12 @@ impl Nebula {
                 if let Some(svc) = service {
                     svc.data
                         .write()
-                        .expect("friends poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .remove_friend(&id);
                     let _ = svc
                         .data
                         .read()
-                        .expect("friends poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .clone()
                         .save(&self.friends_dir);
                     if self.chat_open.as_deref() == Some(id.as_str()) {
@@ -1689,12 +1689,16 @@ impl Nebula {
                         "auto-detect Java",
                     );
                     // Game directory (separate from Minecraft install; real saves untouched).
+                    let prev_game_dir = self.profile.offline.game_directory.clone();
                     field(
                         ui,
                         i18n::tr(&self.profile.language, "settings.game_dir"),
                         &mut self.profile.offline.game_directory,
                         "default",
                     );
+                    if self.profile.offline.game_directory != prev_game_dir {
+                        self.profile.offline.managed_edition = None;
+                    }
                     // Phase 7: check for updates on start + from Settings.
                     ui.checkbox(
                         &mut self.profile.check_for_updates,
@@ -1890,15 +1894,25 @@ impl Nebula {
                             .map(|i| i.game_dir(&self.instances.root))
                             .collect();
                         targets.extend(self.mods.packs().iter().map(|pk| pk.game_dir()));
-                        match content::sync_options_and_resourcepacks(&src, &targets) {
-                            Ok(rep) => self.set_message(
+                        if let Some(main_dir) = self.profile.offline.game_dir() {
+                            targets.push(main_dir.to_owned());
+                        }
+                        let src_clone = src.clone();
+                        let res = self
+                            .runtime
+                            .block_on(tokio::task::spawn_blocking(move || {
+                                content::sync_options_and_resourcepacks(&src_clone, &targets)
+                            }));
+                        match res {
+                            Ok(Ok(rep)) => self.set_message(
                                 format!(
                                     "Synced {} instance(s): {} options.txt, {} resource pack(s) linked.",
                                     rep.targets, rep.options_synced, rep.packs_linked
                                 ),
                                 false,
                             ),
-                            Err(err) => self.set_message(format!("Sync failed: {err:#}"), true),
+                            Ok(Err(err)) => self.set_message(format!("Sync failed: {err:#}"), true),
+                            Err(err) => self.set_message(format!("Sync failed: {err}"), true),
                         }
                     } else {
                         self.set_message("Set up or select an active instance first.".to_owned(), true);
@@ -1984,6 +1998,8 @@ impl Nebula {
                     {
                         let _ = std::process::Command::new(if cfg!(target_os = "windows") {
                             "notepad"
+                        } else if cfg!(target_os = "macos") {
+                            "open"
                         } else {
                             "xdg-open"
                         })
@@ -2210,8 +2226,17 @@ impl Nebula {
     }
 
     fn reset_launcher(&mut self) {
+        if self.child.is_some() || self.server.is_running() {
+            self.set_message(
+                "Close Minecraft and stop the dedicated server before resetting the launcher."
+                    .to_owned(),
+                true,
+            );
+            return;
+        }
         #[cfg(feature = "microsoft_login")]
         let _ = auth::logout();
+        self.worlds.stop_sharing();
         self.profile = launcher::Profile {
             mode: LaunchMode::Offline,
             ..Default::default()
@@ -2223,6 +2248,13 @@ impl Nebula {
         self.address.clear();
         self.chat_open = None;
         self.chat_input.clear();
+        self.console_buf.clear();
+        self.console_state.last_crash = None;
+        self.live_invites.clear();
+        self.invited_peers.clear();
+        self.pending_invite_sync = None;
+        self.update_available = None;
+        self.verified_update_path = None;
         self.page = Page::Play;
         self.child = None;
         self.session_started = None;
@@ -2409,9 +2441,6 @@ impl Nebula {
                 self.profile.active_instance = None;
                 self.profile.active_pack = id;
                 self.navigate(Page::Play);
-            }
-            Some(mods_page::Action::EnableLowEndMode) => {
-                self.profile.offline.low_end_mode = true;
             }
             None => {}
         }
@@ -3213,6 +3242,13 @@ impl Nebula {
         }
         self.sync_skin_server();
         self.broadcast_skin_to_friends();
+        if self.profile.active_pack.is_none()
+            && self.profile.active_instance.is_none()
+            && self.profile.offline.managed_edition.is_some()
+            && let Some(dir) = self.profile.offline.game_dir()
+        {
+            let _ = setup::sync_companion(dir);
+        }
         let skin_port = self.skin_server.as_ref().map(skin_server::SkinServer::port);
         let overlay_token = overlay::generate_session_token().ok();
         if let Some(dir) = self.active_game_dir() {
@@ -3830,22 +3866,54 @@ impl eframe::App for Nebula {
                                             ) {
                                                 match fix {
                                                     console::CrashFixAction::BumpRam4Gb => {
-                                                        self.profile.offline.ram_mb =
-                                                            self.profile.offline.ram_mb.max(4096);
-                                                        if let Some(id) = self
+                                                        let bumped = if let Some(id) = self
                                                             .profile
                                                             .active_instance
                                                             .as_deref()
                                                         {
-                                                            self.instances.update_ram(
-                                                                id,
+                                                            let cur = self
+                                                                .instances
+                                                                .instances
+                                                                .iter()
+                                                                .find(|i| i.id == id)
+                                                                .and_then(|i| i.ram_mb)
+                                                                .unwrap_or(
+                                                                    self.profile.offline.ram_mb,
+                                                                );
+                                                            let next = offline::clamp_ram_mb(
+                                                                cur.max(4096),
+                                                            );
+                                                            self.instances.update_ram(id, next);
+                                                            next
+                                                        } else if let Some(pack_id) =
+                                                            self.profile.active_pack.clone()
+                                                        {
+                                                            let entry = self
+                                                                .profile
+                                                                .setups
+                                                                .entry(pack_id)
+                                                                .or_default();
+                                                            let cur = entry.ram_mb.unwrap_or(
                                                                 self.profile.offline.ram_mb,
                                                             );
-                                                        }
+                                                            let next = offline::clamp_ram_mb(
+                                                                cur.max(4096),
+                                                            );
+                                                            entry.ram_mb = Some(next);
+                                                            next
+                                                        } else {
+                                                            let next = offline::clamp_ram_mb(
+                                                                self.profile
+                                                                    .offline
+                                                                    .ram_mb
+                                                                    .max(4096),
+                                                            );
+                                                            self.profile.offline.ram_mb = next;
+                                                            next
+                                                        };
                                                         self.set_message(
                                                             format!(
-                                                                "Allocated RAM set to {} MB. Try launching again.",
-                                                                self.profile.offline.ram_mb
+                                                                "Allocated RAM set to {bumped} MB. Try launching again."
                                                             ),
                                                             false,
                                                         );
@@ -4096,6 +4164,9 @@ impl eframe::App for Nebula {
             content_game.as_deref(),
             destination.as_ref(),
         ) {
+            if self.mods.take_pending_low_end() {
+                self.profile.offline.low_end_mode = true;
+            }
             match result {
                 Ok(message) => {
                     if let Some((pack_id, pack_name)) = self.mods.take_last_installed_pack()
@@ -4188,16 +4259,16 @@ struct Toast {
 
 /// Best-effort open a URL in the default browser. Cross-platform; no extra crate.
 fn webbrowser_open(url: &str) -> std::io::Result<()> {
-    let valid = reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
-        && !url.chars().any(|c| {
-            c.is_control()
-                || c.is_whitespace()
-                || matches!(
-                    c,
-                    '&' | '|' | '>' | '<' | '^' | '%' | '"' | '\'' | '`' | ';'
-                )
+    let basic_valid = reqwest::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https")
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace());
+    let windows_safe = !cfg!(target_os = "windows")
+        || !url.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | '>' | '<' | '^' | '%' | '"' | '\'' | '`' | ';'
+            )
         });
-    if !valid {
+    if !basic_valid || !windows_safe {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "Refusing to open non-HTTPS or unsafe URL",
@@ -4234,7 +4305,14 @@ fn open_folder(path: &std::path::Path) {
 
 /// Parse a `modrinth://<kind>/<id-or-slug>` deep link URI safely.
 fn parse_modrinth_uri(raw: &str) -> Option<(content::Kind, String)> {
-    let rest = raw.trim().strip_prefix("modrinth://")?;
+    let trimmed = raw.trim();
+    let prefix = "modrinth://";
+    let rest =
+        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            &trimmed[prefix.len()..]
+        } else {
+            return None;
+        };
     let clean = rest.split(['?', '#']).next()?;
     let (kind_str, slug) = clean.split_once('/')?;
     let slug = slug.trim_matches('/');

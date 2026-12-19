@@ -40,7 +40,9 @@ impl FriendInvite {
         let bytes = URL_SAFE_NO_PAD
             .decode(code)
             .context("This invite code is invalid.")?;
-        let invite: Self = postcard::from_bytes(&bytes).context("This invite code is invalid.")?;
+        let (invite, rest): (Self, &[u8]) =
+            postcard::take_from_bytes(&bytes).context("This invite code is invalid.")?;
+        ensure!(rest.is_empty(), "This invite code is invalid.");
         Ok(invite)
     }
 

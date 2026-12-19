@@ -149,8 +149,8 @@ fn cache_get<T: serde::de::DeserializeOwned>(
 ) -> Option<(T, bool)> {
     let bytes = fs::read(metadata_cache_path(dir, key)).ok()?;
     let entry: CachedJson<T> = serde_json::from_slice(&bytes).ok()?;
-    let age = unix_now_secs().saturating_sub(entry.cached_at_unix);
-    let fresh = age <= max_age_secs;
+    let now = unix_now_secs();
+    let fresh = entry.cached_at_unix <= now && now - entry.cached_at_unix <= max_age_secs;
     Some((entry.data, fresh))
 }
 
@@ -291,7 +291,7 @@ pub struct Release {
     pub(super) project_id: String,
     pub version_number: String,
     version_type: String,
-    game_versions: Vec<String>,
+    pub(super) game_versions: Vec<String>,
     loaders: Vec<String>,
     files: Vec<ReleaseFile>,
     #[serde(default)]
@@ -739,6 +739,11 @@ pub fn toggle_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<
     let dir = game.join(kind.folder());
     let src = dir.join(filename);
     let dest = dir.join(&new_name);
+    let _lock = if kind == Kind::Mod {
+        Some(installation_lock(&game.join(".nebula-content.lock"))?)
+    } else {
+        None
+    };
     ensure!(src.is_file(), "File {filename} no longer exists.");
     ensure!(
         !dest.exists(),
@@ -746,10 +751,21 @@ pub fn toggle_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<
     );
     fs::rename(&src, &dest)?;
     if kind == Kind::Mod {
-        let mut locks = load_mod_locks(game);
-        if locks.remove(filename) {
+        let mut locks = load_mod_locks_checked(game)?;
+        let matched: Vec<String> = locks
+            .iter()
+            .filter(|n| n.eq_ignore_ascii_case(filename))
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            for old in matched {
+                locks.remove(&old);
+            }
             locks.insert(new_name.clone());
-            let _ = save_mod_locks(game, &locks);
+            if let Err(err) = save_mod_locks(game, &locks) {
+                let _ = fs::rename(&dest, &src);
+                return Err(err);
+            }
         }
     }
     Ok(new_name)
@@ -759,31 +775,37 @@ pub fn remove_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<
     ensure!(kind != Kind::Pack, "Cannot delete modpack here.");
     let companion_disabled = format!("{COMPANION_NAME}.disabled");
     ensure!(
-        portable_name(filename) && filename != COMPANION_NAME && filename != companion_disabled,
+        portable_name(filename)
+            && !filename.eq_ignore_ascii_case(COMPANION_NAME)
+            && !filename.eq_ignore_ascii_case(&companion_disabled),
         "Invalid content filename."
     );
     let dir = game.join(kind.folder());
     let path = dir.join(filename);
-    ensure!(path.is_file(), "File {filename} no longer exists.");
     if kind == Kind::Mod {
-        let locks = load_mod_locks(game);
+        let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+        let locks = load_mod_locks_checked(game)?;
         ensure!(
-            !locks.contains(filename),
+            !is_mod_locked(&locks, filename),
             "Unlock {filename} before removing it."
         );
-        let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+        ensure!(path.is_file(), "File {filename} no longer exists.");
         fs::remove_file(&path)?;
         let mut index = installed_index(game)?;
         let raw_name = filename.strip_suffix(".disabled").unwrap_or(filename);
         index.retain(|_, entry| entry.filename != filename && entry.filename != raw_name);
         crate::setup::write_atomic(&game.join(MOD_INDEX), &serde_json::to_vec_pretty(&index)?)?;
     } else {
+        ensure!(path.is_file(), "File {filename} no longer exists.");
         fs::remove_file(&path)?;
     }
     Ok(())
 }
 
 pub async fn check_mod_updates(game: PathBuf, target: Target) -> Result<Vec<ModUpdate>> {
+    if !target.loader.is_modded() {
+        return Ok(Vec::new());
+    }
     let mods_dir = game.join("mods");
     if !mods_dir.is_dir() {
         return Ok(Vec::new());
@@ -874,7 +896,7 @@ pub async fn apply_mod_updates(
     let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
     fs::create_dir_all(&directory)?;
     let mut index = installed_index(&game)?;
-    let locks = load_mod_locks(&game);
+    let locks = load_mod_locks_checked(&game)?;
     let client = client()?;
     let total = updates.len();
     let mut applied = 0usize;
@@ -884,7 +906,7 @@ pub async fn apply_mod_updates(
             portable_name(&update.current_filename),
             "Invalid current mod filename."
         );
-        if locks.contains(&update.current_filename) {
+        if is_mod_locked(&locks, &update.current_filename) {
             continue;
         }
         progress.send_replace(Progress {
@@ -894,15 +916,26 @@ pub async fn apply_mod_updates(
         });
         let file = update.release.file(Kind::Mod)?;
         ensure!(
-            portable_name(&file.filename) && file.filename != COMPANION_NAME,
+            portable_name(&file.filename) && !file.filename.eq_ignore_ascii_case(COMPANION_NAME),
             "Invalid updated mod filename."
+        );
+        ensure!(
+            !is_mod_locked(&locks, &file.filename),
+            "Cannot overwrite locked mod {}.",
+            file.filename
+        );
+        let old_path = directory.join(&update.current_filename);
+        let new_path = directory.join(&file.filename);
+        ensure!(
+            new_path.eq(&old_path) || !new_path.exists(),
+            "Cannot update {} because {} already exists.",
+            update.current_filename,
+            file.filename
         );
         let staging = tempfile::tempdir_in(&game)?;
         let staged = staging.path().join(&file.filename);
         file.download(&client, &staged).await?;
 
-        let old_path = directory.join(&update.current_filename);
-        let new_path = directory.join(&file.filename);
         let backup_path = if old_path.is_file() {
             let backup = staging.path().join(".old-mod.bak");
             fs::rename(&old_path, &backup)?;
@@ -1050,7 +1083,11 @@ async fn install_chosen(
     fs::create_dir_all(&directory)?;
     let mut index = installed_index(&game)?;
     index.retain(|_, entry| {
-        portable_name(&entry.filename) && directory.join(&entry.filename).is_file()
+        portable_name(&entry.filename)
+            && (directory.join(&entry.filename).is_file()
+                || directory
+                    .join(format!("{}.disabled", entry.filename))
+                    .is_file())
     });
     let releases =
         resolve_mods_for(&client, vec![chosen], BTreeSet::new(), &index, &target).await?;
@@ -1168,10 +1205,21 @@ const MOD_LOCKS: &str = ".nebula-mod-locks.json";
 
 /// Load the set of mod filenames locked (pinned) against bulk updates or accidental removal.
 pub fn load_mod_locks(game: &Path) -> BTreeSet<String> {
+    load_mod_locks_checked(game).unwrap_or_default()
+}
+
+fn load_mod_locks_checked(game: &Path) -> Result<BTreeSet<String>> {
     match fs::read(game.join(MOD_LOCKS)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => BTreeSet::new(),
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).context("Mod locks file is corrupt or unreadable.")
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e).context("Could not read mod locks file."),
     }
+}
+
+fn is_mod_locked(locks: &BTreeSet<String>, filename: &str) -> bool {
+    locks.iter().any(|n| n.eq_ignore_ascii_case(filename))
 }
 
 fn save_mod_locks(game: &Path, locks: &BTreeSet<String>) -> Result<()> {
@@ -1183,8 +1231,17 @@ fn save_mod_locks(game: &Path, locks: &BTreeSet<String>) -> Result<()> {
 /// Toggle the update-lock flag for `filename` and return its new locked state.
 pub fn toggle_mod_lock(game: &Path, filename: &str) -> Result<bool> {
     ensure!(portable_name(filename), "Invalid mod filename.");
-    let mut locks = load_mod_locks(game);
-    let now_locked = if locks.remove(filename) {
+    let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+    let mut locks = load_mod_locks_checked(game)?;
+    let existing: Vec<String> = locks
+        .iter()
+        .filter(|n| n.eq_ignore_ascii_case(filename))
+        .cloned()
+        .collect();
+    let now_locked = if !existing.is_empty() {
+        for old in existing {
+            locks.remove(&old);
+        }
         false
     } else {
         locks.insert(filename.to_owned());
@@ -1240,7 +1297,7 @@ pub fn sync_options_and_resourcepacks(
             let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            if portable_name(&name) {
+            if portable_name(&name) && name.to_ascii_lowercase().ends_with(".zip") {
                 pack_files.push((name, entry.path()));
             }
         }
@@ -1273,7 +1330,10 @@ pub fn sync_options_and_resourcepacks(
                     continue;
                 }
                 if fs::hard_link(src_path, &dst_path).is_err() {
-                    fs::copy(src_path, &dst_path)?;
+                    let mut tmp = tempfile::NamedTempFile::new_in(&dest_dir)?;
+                    let mut src = fs::File::open(src_path)?;
+                    std::io::copy(&mut src, &mut tmp)?;
+                    tmp.persist_noclobber(&dst_path).map_err(|e| e.error)?;
                 }
                 report.packs_linked += 1;
             }
@@ -1336,7 +1396,11 @@ async fn install_mod_bundle_for(
     fs::create_dir_all(&directory)?;
     let mut index = installed_index(game)?;
     index.retain(|_, entry| {
-        portable_name(&entry.filename) && directory.join(&entry.filename).is_file()
+        portable_name(&entry.filename)
+            && (directory.join(&entry.filename).is_file()
+                || directory
+                    .join(format!("{}.disabled", entry.filename))
+                    .is_file())
     });
 
     let mut chosen = Vec::new();

@@ -185,7 +185,10 @@ impl SplashScreen {
             return;
         }
         let target = std::time::Duration::from_secs_f32(FADE_START_SECS);
-        self.started_at = Instant::now().checked_sub(target);
+        match Instant::now().checked_sub(target) {
+            Some(ts) => self.started_at = Some(ts),
+            None => self.finished = true,
+        }
         #[cfg(test)]
         if self.test_elapsed_secs.is_some() {
             self.test_elapsed_secs = Some(FADE_START_SECS);

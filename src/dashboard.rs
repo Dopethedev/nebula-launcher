@@ -641,14 +641,19 @@ impl Nebula {
                         ui.set_width(details_width);
                         let inst = self.active_instance().cloned();
                         let pack = if inst.is_none() {
-                            self.active_pack()
-                                .map(|pack| (pack.name.clone(), pack.loader.is_some()))
+                            self.active_pack().map(|pack| {
+                                (
+                                    pack.name.clone(),
+                                    pack.mc_version.clone(),
+                                    pack.loader_display(),
+                                )
+                            })
                         } else {
                             None
                         };
                         let title = if let Some(inst) = &inst {
                             inst.name.as_str()
-                        } else if let Some((name, _)) = &pack {
+                        } else if let Some((name, _, _)) = &pack {
                             name.as_str()
                         } else {
                             "Minecraft: Java Edition"
@@ -667,15 +672,15 @@ impl Nebula {
                                     None => inst.loader.label().to_owned(),
                                 };
                                 theme::badge_pill(ui, &loader_label, p.online);
-                            } else if let Some((_, is_fabric)) = &pack {
-                                theme::badge_pill(ui, "Minecraft 1.21.1", p.accent_icon);
+                            } else if let Some((_, mc_version, loader_display)) = &pack {
                                 theme::badge_pill(
                                     ui,
-                                    if *is_fabric {
-                                        "Fabric modpack"
-                                    } else {
-                                        "Vanilla modpack"
-                                    },
+                                    &format!("Minecraft {mc_version}"),
+                                    p.accent_icon,
+                                );
+                                theme::badge_pill(
+                                    ui,
+                                    &format!("{loader_display} modpack"),
                                     p.online,
                                 );
                             } else {

@@ -139,24 +139,31 @@ pub fn attach_child_logs(child: &mut Child, buffer: &LogBuffer, ctx: Option<egui
 }
 
 pub fn mask_sensitive(line: &str) -> String {
+    type StopFn = fn(char) -> bool;
     let mut out = line.to_owned();
-    for marker in ["--accessToken ", "--accessToken=", "XBL3.0 x="] {
-        if let Some(pos) = out.find(marker) {
-            let start = pos + marker.len();
+    let markers: &[(&str, StopFn)] = &[
+        ("--accessToken ", char::is_whitespace),
+        ("--accessToken=", char::is_whitespace),
+        ("XBL3.0 x=", char::is_whitespace),
+        ("Bearer ", |c| {
+            c.is_whitespace() || matches!(c, '"' | ',' | ';')
+        }),
+        ("Session ID is token:", |c| c.is_whitespace() || c == ')'),
+        ("\"access_token\":\"", |c| c == '"'),
+        ("\"accessToken\":\"", |c| c == '"'),
+        ("\"refresh_token\":\"", |c| c == '"'),
+    ];
+    for &(marker, is_stop) in markers {
+        let mut cursor = 0;
+        while let Some(rel_pos) = out[cursor..].find(marker) {
+            let start = cursor + rel_pos + marker.len();
             let end = out[start..]
-                .find(char::is_whitespace)
+                .find(is_stop)
                 .map(|i| start + i)
                 .unwrap_or(out.len());
             out.replace_range(start..end, "<redacted>");
+            cursor = start + "<redacted>".len();
         }
-    }
-    if let Some(pos) = out.find("Session ID is token:") {
-        let start = pos + "Session ID is token:".len();
-        let end = out[start..]
-            .find(|c: char| c.is_whitespace() || c == ')')
-            .map(|i| start + i)
-            .unwrap_or(out.len());
-        out.replace_range(start..end, "<redacted>");
     }
     out
 }
@@ -441,7 +448,18 @@ impl ConsoleState {
                         let raw = if !live_text.trim().is_empty() {
                             live_text
                         } else if let Some(path) = fallback_path {
-                            let bytes = tokio::fs::read(&path)
+                            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                            let mut file = tokio::fs::File::open(&path)
+                                .await
+                                .context("Could not read latest.log.")?;
+                            let len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+                            let max = MCLOGS_MAX_BYTES as u64;
+                            if len > max {
+                                let _ = file.seek(std::io::SeekFrom::End(-(max as i64))).await;
+                            }
+                            let mut bytes = Vec::new();
+                            file.take(max)
+                                .read_to_end(&mut bytes)
                                 .await
                                 .context("Could not read latest.log.")?;
                             String::from_utf8_lossy(&bytes).into_owned()
@@ -766,6 +784,14 @@ mod tests {
         let masked = mask_sensitive(line);
         assert!(!masked.contains("super_secret_jwt_123"));
         assert!(masked.contains("--accessToken <redacted>"));
+        let multi = mask_sensitive(
+            r#"--accessToken tokA --accessToken tokB Bearer eyJ.foo {"access_token":"jtok","refresh_token":"rtok"}"#,
+        );
+        assert!(!multi.contains("tokA"));
+        assert!(!multi.contains("tokB"));
+        assert!(!multi.contains("eyJ.foo"));
+        assert!(!multi.contains("jtok"));
+        assert!(!multi.contains("rtok"));
     }
 
     #[test]

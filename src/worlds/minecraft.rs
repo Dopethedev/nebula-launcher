@@ -36,7 +36,7 @@ pub async fn check_guest(
     let mut login = Packet::new(&payload);
     ensure!(login.varint()? == 0, "Expected a Minecraft login packet");
     ensure!(
-        login.string(16)? == invited_name,
+        login.string(16)?.eq_ignore_ascii_case(invited_name),
         "Guest must use the invited Minecraft username"
     );
     prefix.extend(length);

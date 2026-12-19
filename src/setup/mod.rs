@@ -573,6 +573,7 @@ fn infer_java_for_mc(mc_version: &str) -> (String, u32) {
 }
 
 fn write_version(files: &Path, id: &str, json: &[u8]) -> Result<()> {
+    ensure!(safe_segment(id), "Invalid Minecraft version ID: {id}.");
     let path = files.join("versions").join(id).join(format!("{id}.json"));
     write_atomic(&path, json)?;
     Ok(())

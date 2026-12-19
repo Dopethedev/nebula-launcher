@@ -991,7 +991,10 @@ impl WorldPage {
                         false,
                     ))
                 }
-                result => Some(work_error(result)),
+                result => {
+                    self.world_name = None;
+                    Some(work_error(result))
+                }
             },
             Work::Joining(task) => match runtime.block_on(task) {
                 Ok(Ok(guest)) => {
@@ -1000,7 +1003,10 @@ impl WorldPage {
                     self.code.clear();
                     Some(Event::Connected(address))
                 }
-                result => Some(work_error(result)),
+                result => {
+                    self.invited = None;
+                    Some(work_error(result))
+                }
             },
         }
     }

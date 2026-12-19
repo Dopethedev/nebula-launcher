@@ -468,7 +468,7 @@ fn create_backup_with_prefix(game_dir: &Path, world: &str, prefix: &str) -> Resu
     let dest_dir = backups_root(game_dir, world)?;
     fs::create_dir_all(&dest_dir).context("Could not create backups directory.")?;
 
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
     let mut filename = format!("{prefix}{stamp}.zip");
     let mut dest_path = dest_dir.join(&filename);
     let mut suffix = 1usize;

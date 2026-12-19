@@ -221,8 +221,8 @@ fn parse_loader_slug(slug: Option<&str>) -> Result<LoaderKind> {
 
 fn validate(manifest: &SetupManifest) -> Result<()> {
     ensure!(
-        manifest.format <= SETUP_FORMAT,
-        "Update Nebula to open this setup format."
+        manifest.format == SETUP_FORMAT,
+        "Unsupported setup format version; update Nebula."
     );
     ensure!(
         !manifest.game_version.trim().is_empty()
@@ -236,11 +236,16 @@ fn validate(manifest: &SetupManifest) -> Result<()> {
         "This setup has too many mods."
     );
     let mut projects = BTreeSet::new();
+    let mut filenames = BTreeSet::new();
     for entry in &manifest.mods {
         if entry.project_id.is_empty() {
             ensure!(
                 entry.version_id.is_empty() && shareable_jar(&entry.filename),
                 "A local mod must have a valid JAR filename."
+            );
+            ensure!(
+                filenames.insert(entry.filename.to_ascii_lowercase()),
+                "Duplicate local mod filename in shared setup."
             );
         } else {
             ensure!(
@@ -253,6 +258,12 @@ fn validate(manifest: &SetupManifest) -> Result<()> {
                 entry.filename.is_empty() || shareable_jar(&entry.filename),
                 "Invalid mod filename in shared setup."
             );
+            if !entry.filename.is_empty() {
+                ensure!(
+                    filenames.insert(entry.filename.to_ascii_lowercase()),
+                    "Duplicate mod filename in shared setup."
+                );
+            }
         }
     }
     Ok(())
@@ -324,8 +335,8 @@ where
     Fut: Future<Output = Result<()>>,
 {
     let game = destination.game.clone();
-    fs::create_dir_all(game.join("mods"))?;
     let plan = plan_import_bytes(bytes, destination, progress.clone()).await?;
+    fs::create_dir_all(game.join("mods"))?;
     let modrinth_mods = plan
         .incoming
         .iter()
@@ -351,6 +362,11 @@ where
     let mut still_missing = Vec::new();
     let mods_dir = game.join("mods");
     let total_local = missing_local.len();
+    let _local_lock = if total_local > 0 {
+        Some(installation_lock(&game.join(".nebula-content.lock"))?)
+    } else {
+        None
+    };
     for (done, filename) in missing_local.into_iter().enumerate() {
         ensure!(
             shareable_jar(&filename),
@@ -365,10 +381,13 @@ where
         if dest.is_file() {
             continue;
         }
-        match fetch_local(filename.clone(), dest.clone()).await {
+        let staged = tempfile::NamedTempFile::new_in(&mods_dir)?;
+        let staged_path = staged.path().to_owned();
+        drop(staged);
+        match fetch_local(filename.clone(), staged_path.clone()).await {
             Ok(()) => {
-                // Verify downloaded file is a valid zip/mod archive before accepting it.
-                let valid = super::open_archive(&dest)
+                // Verify downloaded file is a valid zip/mod archive before persisting into `mods/`.
+                let valid = super::open_archive(&staged_path)
                     .map(|mut archive| {
                         [
                             "fabric.mod.json",
@@ -381,13 +400,14 @@ where
                     })
                     .unwrap_or(false);
                 if !valid {
-                    let _ = fs::remove_file(&dest);
+                    let _ = fs::remove_file(&staged_path);
                     anyhow::bail!("Received invalid mod JAR {filename} from friend.");
                 }
+                fs::rename(&staged_path, &dest)?;
                 local_mods += 1;
             }
             Err(_) => {
-                let _ = fs::remove_file(&dest);
+                let _ = fs::remove_file(&staged_path);
                 still_missing.push(filename);
             }
         }

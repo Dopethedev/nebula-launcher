@@ -4,10 +4,15 @@ $ErrorActionPreference = "Stop"
 Set-Location (Resolve-Path (Join-Path $PSScriptRoot ".."))
 
 rustup target add x86_64-pc-windows-msvc
+if ($LASTEXITCODE -ne 0) { throw "rustup target add failed with exit code $LASTEXITCODE." }
 cargo fmt --check
+if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed with exit code $LASTEXITCODE." }
 cargo clippy --locked --all-targets -- -D warnings
+if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE." }
 cargo test --locked
+if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE." }
 cargo build --release --locked
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
 
 $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 $name = "Nebula-Launcher-$ver-windows-x86_64"

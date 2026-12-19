@@ -70,11 +70,11 @@ impl Tab {
 pub enum Action {
     SetupFabric,
     SelectPack(Option<String>),
-    EnableLowEndMode,
 }
 
 enum Completion {
     Imported(String),
+    LowEndPreset(String),
     SharePreview(Option<Box<share::ImportPlan>>),
     Shared(String),
     Pack(Box<Pack>),
@@ -236,12 +236,12 @@ pub struct ModsPage {
     mod_updates: Vec<ModUpdate>,
     selected_updates: std::collections::BTreeSet<String>,
     expanded_changelogs: std::collections::BTreeSet<String>,
-    update_check_task: Option<JoinHandle<Result<Vec<ModUpdate>>>>,
+    update_check_task: Option<(PathBuf, JoinHandle<Result<Vec<ModUpdate>>>)>,
     update_status: Option<String>,
     cache_stats: CacheStats,
     viewed_game: Option<PathBuf>,
     install: Option<Install>,
-    picker: Option<(Kind, JoinHandle<Option<PathBuf>>)>,
+    picker: Option<(Kind, Option<PathBuf>, JoinHandle<Option<PathBuf>>)>,
     details_for: Option<String>,
     details_data: Option<content::ProjectDetails>,
     details_error: Option<String>,
@@ -255,6 +255,7 @@ pub struct ModsPage {
     share_export_task: Option<JoinHandle<Result<Option<String>>>>,
     pending_import: Option<Box<share::ImportPlan>>,
     last_installed_pack: Option<(String, String)>,
+    pending_low_end_enable: bool,
 }
 
 impl ModsPage {
@@ -307,6 +308,7 @@ impl ModsPage {
             share_export_task: None,
             pending_import: None,
             last_installed_pack: None,
+            pending_low_end_enable: false,
         }
     }
 
@@ -486,12 +488,12 @@ impl ModsPage {
                                 .add_enabled(can_install, Button::new("Add local .jar"))
                                 .clicked()
                             {
-                                self.pick(runtime, Kind::Mod);
+                                self.pick(runtime, Kind::Mod, game.map(Path::to_owned));
                             }
                             if ui
                                 .add_enabled(can_install, primary_button("Low-End preset"))
                                 .on_hover_text(
-                                    "Installs Sodium, Lithium, FerriteCore, Entity Culling, and ImmediatelyFast (skipping any unavailable for this loader), tunes options.txt, and enables low-end G1GC flags.",
+                                    "Installs Fabric API + performance mods (skipping any unavailable for this loader), tunes options.txt, and enables low-end G1GC flags.",
                                 )
                                 .clicked()
                                 && let Some(game_dir) = game
@@ -505,9 +507,8 @@ impl ModsPage {
                                         report,
                                     )
                                     .await
-                                    .map(Completion::Imported)
+                                    .map(Completion::LowEndPreset)
                                 });
-                                action = Some(Action::EnableLowEndMode);
                             }
                             ui.label(
                                 RichText::new("Supported: Fabric .jar")
@@ -532,7 +533,7 @@ impl ModsPage {
                             .add_enabled(can_install, Button::new("Import .mrpack"))
                             .clicked()
                         {
-                            self.pick(runtime, Kind::Pack);
+                            self.pick(runtime, Kind::Pack, None);
                         }
                         ui.checkbox(&mut self.pack_all_versions, "All Minecraft versions");
                         ui.label(
@@ -566,7 +567,7 @@ impl ModsPage {
                                 .add_enabled(can_install, Button::new("Add local .zip"))
                                 .clicked()
                             {
-                                self.pick(runtime, Kind::ResourcePack);
+                                self.pick(runtime, Kind::ResourcePack, game.map(Path::to_owned));
                             }
                             ui.label(
                                 RichText::new("Supported: .zip resource pack")
@@ -598,7 +599,7 @@ impl ModsPage {
                                 .add_enabled(can_install, Button::new("Add local .zip"))
                                 .clicked()
                             {
-                                self.pick(runtime, Kind::Shader);
+                                self.pick(runtime, Kind::Shader, game.map(Path::to_owned));
                             }
                             ui.label(
                                 RichText::new("Supported: .zip shader pack")
@@ -658,7 +659,7 @@ impl ModsPage {
                                 )
                                 .clicked()
                             {
-                                self.pick(runtime, Kind::DataPack);
+                                self.pick(runtime, Kind::DataPack, self.selected_world_dir(game));
                             }
                             if let Some(world_dir) = self.selected_world_dir(game)
                                 && ui.button("Open folder").clicked()
@@ -1156,9 +1157,12 @@ impl ModsPage {
 
             if run_check_updates && let Some(game_dir) = game.map(Path::to_owned) {
                 let target_owned = target.clone();
+                let check_game = game_dir.clone();
                 self.update_status = Some("Checking Modrinth for updates…".to_owned());
-                self.update_check_task =
-                    Some(runtime.spawn(content::check_mod_updates(game_dir, target_owned)));
+                self.update_check_task = Some((
+                    check_game,
+                    runtime.spawn(content::check_mod_updates(game_dir, target_owned)),
+                ));
             }
             if let Some(upd) = single_update
                 && let Some(game_dir) = game.map(Path::to_owned)
@@ -1349,8 +1353,10 @@ impl ModsPage {
     fn refresh_mods(&mut self, game: Option<&Path>) {
         if self.viewed_game.as_deref() != game {
             self.mod_updates.clear();
+            self.selected_updates.clear();
+            self.expanded_changelogs.clear();
             self.update_status = None;
-            if let Some(task) = self.update_check_task.take() {
+            if let Some((_, task)) = self.update_check_task.take() {
                 task.abort();
             }
         }
@@ -1375,7 +1381,7 @@ impl ModsPage {
         self.cache_stats = content::cache_stats(&content::default_cache_root());
     }
 
-    fn pick(&mut self, runtime: &Runtime, kind: Kind) {
+    fn pick(&mut self, runtime: &Runtime, kind: Kind, target_dir: Option<PathBuf>) {
         let (label, extension) = match kind {
             Kind::Mod => ("Mod JAR", "jar"),
             Kind::Pack => ("Modrinth modpack", "mrpack"),
@@ -1385,6 +1391,7 @@ impl ModsPage {
         };
         self.picker = Some((
             kind,
+            target_dir,
             runtime.spawn(async move {
                 rfd::AsyncFileDialog::new()
                     .add_filter(label, &[extension])
@@ -1393,6 +1400,10 @@ impl ModsPage {
                     .map(|file| file.path().to_owned())
             }),
         ));
+    }
+
+    pub fn take_pending_low_end(&mut self) -> bool {
+        std::mem::take(&mut self.pending_low_end_enable)
     }
 
     pub fn start_pack_by_id(
@@ -1539,49 +1550,53 @@ impl ModsPage {
                 ctx.request_repaint();
             }
         }
-        if let Some(task) = &self.update_check_task {
+        if let Some((_, task)) = &self.update_check_task {
             if !task.is_finished() {
                 ctx.request_repaint_after(Duration::from_millis(120));
             } else {
-                let task = self.update_check_task.take().expect("update check task");
-                match runtime.block_on(task) {
-                    Ok(Ok(updates)) => {
-                        self.update_status = Some(if updates.is_empty() {
-                            "All mods are up to date.".to_owned()
-                        } else if updates.len() == 1 {
-                            "1 mod update available.".to_owned()
-                        } else {
-                            format!("{} mod updates available.", updates.len())
-                        });
-                        self.selected_updates = updates
-                            .iter()
-                            .filter(|u| !self.mod_locks.contains(&u.current_filename))
-                            .map(|u| u.current_filename.clone())
-                            .collect();
-                        self.expanded_changelogs.clear();
-                        self.mod_updates = updates;
+                let (checked_game, task) =
+                    self.update_check_task.take().expect("update check task");
+                if self.viewed_game.as_deref() == Some(checked_game.as_path())
+                    || game == Some(checked_game.as_path())
+                {
+                    match runtime.block_on(task) {
+                        Ok(Ok(updates)) => {
+                            self.update_status = Some(if updates.is_empty() {
+                                "All mods are up to date.".to_owned()
+                            } else if updates.len() == 1 {
+                                "1 mod update available.".to_owned()
+                            } else {
+                                format!("{} mod updates available.", updates.len())
+                            });
+                            self.selected_updates = updates
+                                .iter()
+                                .filter(|u| !self.mod_locks.contains(&u.current_filename))
+                                .map(|u| u.current_filename.clone())
+                                .collect();
+                            self.expanded_changelogs.clear();
+                            self.mod_updates = updates;
+                        }
+                        Ok(Err(err)) => {
+                            self.update_status = Some(format!("Update check failed: {err:#}"));
+                        }
+                        Err(err) => {
+                            self.update_status = Some(format!("Update check stopped: {err}"));
+                        }
                     }
-                    Ok(Err(err)) => {
-                        self.update_status = Some(format!("Update check failed: {err:#}"));
-                    }
-                    Err(err) => {
-                        self.update_status = Some(format!("Update check stopped: {err}"));
-                    }
+                    ctx.request_repaint();
                 }
-                ctx.request_repaint();
             }
         }
-        if let Some((_, picker)) = &self.picker {
+        if let Some((_, _, picker)) = &self.picker {
             if !picker.is_finished() {
                 ctx.request_repaint_after(Duration::from_millis(120));
                 return None;
             }
-            let (kind, picker) = self.picker.take().expect("open content picker");
+            let (kind, target_dir, picker) = self.picker.take().expect("open content picker");
             match runtime.block_on(picker) {
                 Ok(Some(path)) => match kind {
                     Kind::Mod => {
-                        if let Some(game) = game {
-                            let game = game.to_owned();
+                        if let Some(game) = target_dir {
                             self.start(runtime, |_| async move {
                                 content::import_mod(path, game)
                                     .await
@@ -1595,22 +1610,29 @@ impl ModsPage {
                     }
                     Kind::Pack => self.start_pack(runtime, PackSource::Local(path)),
                     Kind::ResourcePack | Kind::Shader => {
-                        if let Some(game) = game {
-                            let game = game.to_owned();
+                        if let Some(game) = target_dir {
                             self.start(runtime, |_| async move {
                                 content::import_file_content_local(path, kind, game)
                                     .await
                                     .map(Completion::Imported)
                             });
+                        } else {
+                            return Some(Err(anyhow::anyhow!(
+                                "Install or select an instance before importing that file."
+                            )));
                         }
                     }
                     Kind::DataPack => {
-                        if let Some(world_dir) = self.selected_world_dir(game) {
+                        if let Some(world_dir) = target_dir {
                             self.start(runtime, |_| async move {
                                 content::import_file_content_local(path, Kind::DataPack, world_dir)
                                     .await
                                     .map(Completion::Imported)
                             });
+                        } else {
+                            return Some(Err(anyhow::anyhow!(
+                                "Select a world before importing a data pack."
+                            )));
                         }
                     }
                 },
@@ -1649,6 +1671,11 @@ impl ModsPage {
                 message
             }
             Completion::Imported(message) => {
+                self.refresh_mods(game);
+                message
+            }
+            Completion::LowEndPreset(message) => {
+                self.pending_low_end_enable = true;
                 self.refresh_mods(game);
                 message
             }
@@ -1996,6 +2023,7 @@ impl ModsPage {
             &mut self.modpacks,
             &mut self.resourcepacks,
             &mut self.shaders,
+            &mut self.datapacks,
             &mut self.featured,
         ] {
             if let Some(req) = catalog.details_request.take() {
@@ -2006,44 +2034,47 @@ impl ModsPage {
         for (project, kind) in requests {
             self.open_details(runtime, &project, kind, &target);
         }
-        if let Some(task) = &self.details_task
-            && task.is_finished()
-        {
-            let task = self.details_task.take().unwrap();
-            match runtime.block_on(task) {
-                Ok(Ok(details)) => {
-                    self.details_error = None;
-                    let urls: Vec<String> = details
-                        .gallery
-                        .iter()
-                        .filter(|item| !item.url.is_empty())
-                        .map(|item| item.url.clone())
-                        .collect();
-                    if !urls.is_empty() {
-                        let (tx, rx) = mpsc::unbounded_channel();
-                        let ctx2 = ctx.clone();
-                        let shots_task = runtime.spawn(content::load_project_artwork(
-                            urls,
-                            move |url, image| {
-                                let _ = tx.send((url, image));
-                                ctx2.request_repaint();
-                            },
-                        ));
-                        self.shots_task = Some(shots_task);
-                        self.shots_rx = Some(rx);
+        if let Some(task) = &self.details_task {
+            if !task.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else {
+                let task = self.details_task.take().unwrap();
+                match runtime.block_on(task) {
+                    Ok(Ok(details)) => {
+                        self.details_error = None;
+                        let urls: Vec<String> = details
+                            .gallery
+                            .iter()
+                            .filter(|item| !item.url.is_empty())
+                            .map(|item| item.url.clone())
+                            .collect();
+                        if !urls.is_empty() {
+                            let (tx, rx) = mpsc::unbounded_channel();
+                            let ctx2 = ctx.clone();
+                            let shots_task = runtime.spawn(content::load_project_artwork(
+                                urls,
+                                move |url, image| {
+                                    let _ = tx.send((url, image));
+                                    ctx2.request_repaint();
+                                },
+                            ));
+                            self.shots_task = Some(shots_task);
+                            self.shots_rx = Some(rx);
+                        }
+                        self.details_data = Some(details);
                     }
-                    self.details_data = Some(details);
+                    Ok(Err(err)) => {
+                        self.details_data = None;
+                        self.details_error =
+                            Some(format!("Could not load project details: {err:#}"));
+                    }
+                    Err(err) => {
+                        self.details_data = None;
+                        self.details_error = Some(format!("Could not load project details: {err}"));
+                    }
                 }
-                Ok(Err(err)) => {
-                    self.details_data = None;
-                    self.details_error = Some(format!("Could not load project details: {err:#}"));
-                }
-                Err(err) => {
-                    self.details_data = None;
-                    self.details_error = Some(format!("Could not load project details: {err}"));
-                }
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
         if let Some(task) = &self.versions_task {
             if task.is_finished() {

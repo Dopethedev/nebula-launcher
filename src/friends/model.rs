@@ -1,13 +1,6 @@
 //! Friend data model + local persistence. No server; stored as JSON locally.
 
-use std::{
-    fs,
-    path::PathBuf,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{fs, path::PathBuf, sync::Mutex};
 
 use anyhow::{Context, Result};
 use iroh::EndpointId;
@@ -85,28 +78,38 @@ impl FriendsData {
     }
 
     pub fn load(directory: &std::path::Path) -> Self {
-        let Ok(text) = fs::read_to_string(Self::path(directory)) else {
+        let path = Self::path(directory);
+        let Ok(text) = fs::read_to_string(&path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        match serde_json::from_str(&text) {
+            Ok(data) => data,
+            Err(_) => {
+                // Preserve corrupt friends.json as a backup before starting fresh.
+                let backup = directory.join("friends.json.corrupt.bak");
+                if !backup.exists() {
+                    let _ = fs::copy(&path, backup);
+                }
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self, directory: &std::path::Path) -> Result<()> {
         static SAVE_LOCK: Mutex<()> = Mutex::new(());
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
         let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fs::create_dir_all(directory).context("Could not create friends folder.")?;
         let json = serde_json::to_string_pretty(self)?;
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temporary = directory.join(format!(".friends.{}.{seq}.tmp", std::process::id()));
-        fs::write(&temporary, json)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+        std::io::Write::write_all(&mut temporary, json.as_bytes())?;
+        std::io::Write::flush(&mut temporary)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o600));
         }
-        fs::rename(&temporary, Self::path(directory))?;
+        temporary.persist(Self::path(directory))?;
         Ok(())
     }
 
@@ -227,7 +230,7 @@ impl FriendsData {
         self.incoming.push(FriendRequest {
             id,
             name: clean_name(name),
-            mc_username: clean_name(mc_username),
+            mc_username: strip_unsafe_chars(mc_username),
             direction: Direction::Incoming,
         });
         true
@@ -264,12 +267,31 @@ fn normalize_id_or_self(id: &str, _self: &str) -> String {
     normalize_id(id).unwrap_or_else(|_| id.to_owned())
 }
 
-fn clean_name(name: &str) -> String {
-    let name = name.trim();
-    if name.is_empty() {
+fn strip_unsafe_chars(input: &str) -> String {
+    input
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    *c,
+                    '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .take(32)
+        .collect()
+}
+
+pub(crate) fn clean_name(name: &str) -> String {
+    let cleaned = strip_unsafe_chars(name);
+    if cleaned.is_empty() {
         "Friend".to_owned()
     } else {
-        name.chars().take(32).collect()
+        cleaned
     }
 }
 

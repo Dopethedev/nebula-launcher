@@ -23,16 +23,21 @@ impl Identity {
         fs::create_dir_all(directory)
             .with_context(|| format!("Could not create {}.", directory.display()))?;
         let encoded = STANDARD.encode(secret_key.to_bytes());
-        // atomic-ish write; keep permissions tight
-        let temporary = directory.join(".identity.tmp");
-        fs::write(&temporary, encoded).context("Could not save Nebula identity.")?;
-        restrict_key_permissions(&temporary);
+        // Atomic write via NamedTempFile (created mode 0600 on Unix, safe against races/symlinks).
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)
+            .context("Could not save Nebula identity.")?;
+        std::io::Write::write_all(&mut temporary, encoded.as_bytes())
+            .context("Could not save Nebula identity.")?;
+        std::io::Write::flush(&mut temporary).context("Could not save Nebula identity.")?;
+        restrict_key_permissions(temporary.path());
         // Windows `rename` cannot replace an existing file; remove stale/invalid key first.
         #[cfg(windows)]
         {
             let _ = fs::remove_file(&path);
         }
-        fs::rename(&temporary, &path).context("Could not save Nebula identity.")?;
+        temporary
+            .persist(&path)
+            .context("Could not save Nebula identity.")?;
         restrict_key_permissions(&path);
         Ok(Self { secret_key })
     }
