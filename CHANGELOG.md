@@ -5,6 +5,19 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.19] - 2026-12-19
+
+### Fixed
+- **Java 24/25 ZGC Startup Compatibility** (`src/offline.rs`): stopped passing the removed `-XX:+ZGenerational` flag on Java 23+ (JEP 490), preventing warnings and startup failures on modern JVMs.
+- **Mod Lock Migration & Enforcement** (`src/content/modrinth.rs`): toggling a mod between `.jar` and `.jar.disabled` now migrates its lock entry in `.nebula-mod-locks.json`, `remove_installed_file()` refuses to delete locked mods, and `apply_mod_updates()` validates `portable_name` and skips locked mods.
+- **Non-Blocking Dedicated Server Stop & Scan Safety** (`src/server.rs`): **Stop Server** now stops gracefully on a background thread (`stop_in_background()`) instead of blocking the UI thread; `scan_client_only_mods()` skips symlinks and caps scanning at 250 JARs.
+- **Crash Insights Timeout, Screenshot Opener & Reset Cleanup** (`src/console.rs`, `src/instances.rs`, `src/main.rs`): capped optional `mclo.gs` insights fetch to 6s so the uploaded link displays immediately; replaced `open_folder()` on screenshot files with `open_screenshot_file()`; cleared `session_started` and `confirm_close_host` on launcher reset.
+- **Website Accessibility, Copy Fallback & CSS Polish** (`website/index.html`, `website/styles.css`): added hidden `<textarea>` fallback + error feedback on **Copy** buttons, WAI-ARIA tablist semantics + `ArrowLeft`/`ArrowRight`/`Home`/`End` keyboard nav + screenshot preloading on showcase tabs, `isolation: isolate` on `.hero`, and `object-fit: contain` on `.window-viewport img`.
+- **Deterministic CI** (`src/setup/mod.rs`): marked live-network test `imported_save_opens_and_repair_restores_damaged_file` as `#[ignore]` to eliminate transient Mojang CDN timeouts in CI.
+
+### Changed
+- **Website Download Links & QA Checklist** (`website/index.html`, `docs/QA_CHECKLIST.md`): updated all download links, checksum link, release notes link, and copy snippets to `v0.1.19`.
+
 ## [0.1.18] - 2026-12-19
 
 ### Added

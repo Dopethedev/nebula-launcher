@@ -679,6 +679,7 @@ mod tests {
 
     // Requires network access to Mojang; uses an isolated scratch install.
     #[tokio::test]
+    #[ignore = "downloads live Minecraft assets from Mojang CDN"]
     async fn imported_save_opens_and_repair_restores_damaged_file() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let scratch = directory.path().join("scratch");
