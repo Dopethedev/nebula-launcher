@@ -20,7 +20,7 @@ use crate::{
 
 use super::{API, CDN, Hashes, allowed_download, client, download, open_archive, portable_name};
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Kind {
     #[default]
     Mod,
@@ -296,6 +296,8 @@ pub struct Release {
     files: Vec<ReleaseFile>,
     #[serde(default)]
     dependencies: Vec<Dependency>,
+    #[serde(default)]
+    changelog: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -622,6 +624,7 @@ pub struct ModUpdate {
     pub current_filename: String,
     pub project_id: String,
     pub new_version_number: String,
+    pub changelog: Option<String>,
     pub release: Release,
 }
 
@@ -836,6 +839,10 @@ fn collect_updates(
                 current_filename: filename.clone(),
                 project_id: release.project_id.clone(),
                 new_version_number: release.version_number.clone(),
+                changelog: release
+                    .changelog
+                    .clone()
+                    .filter(|text| !text.trim().is_empty()),
                 release: release.clone(),
             });
         }
@@ -1177,6 +1184,81 @@ const LOW_END_GAME_OPTIONS: &[(&str, &str)] = &[
     ("entityShadows", "false"),
     ("maxFps", "120"),
 ];
+
+/// Summary of syncing `options.txt` and `resourcepacks/` across instances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub targets: usize,
+    pub options_synced: usize,
+    pub packs_linked: usize,
+}
+
+/// Mirror `options.txt` and `resourcepacks/` entries from `source_game` into each
+/// destination game directory (hardlinking packs when on the same volume, copying otherwise).
+pub fn sync_options_and_resourcepacks(
+    source_game: &Path,
+    target_games: &[PathBuf],
+) -> Result<SyncReport> {
+    let source_options = source_game.join("options.txt");
+    let source_options_bytes = if source_options.is_file() {
+        Some(fs::read(&source_options)?)
+    } else {
+        None
+    };
+    let source_packs_dir = source_game.join("resourcepacks");
+    let mut pack_files = Vec::new();
+    if source_packs_dir.is_dir() {
+        for entry in fs::read_dir(&source_packs_dir)?.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if portable_name(&name) {
+                pack_files.push((name, entry.path()));
+            }
+        }
+    }
+
+    let mut report = SyncReport::default();
+    let canonical_source = fs::canonicalize(source_game).ok();
+    for target in target_games {
+        if canonical_source
+            .as_ref()
+            .zip(fs::canonicalize(target).ok().as_ref())
+            .is_some_and(|(a, b)| a == b)
+        {
+            continue;
+        }
+        if fs::create_dir_all(target).is_err() {
+            continue;
+        }
+        report.targets += 1;
+        if let Some(bytes) = &source_options_bytes {
+            crate::setup::write_atomic(&target.join("options.txt"), bytes)?;
+            report.options_synced += 1;
+        }
+        if !pack_files.is_empty() {
+            let dest_dir = target.join("resourcepacks");
+            fs::create_dir_all(&dest_dir)?;
+            for (name, src_path) in &pack_files {
+                let dst_path = dest_dir.join(name);
+                if dst_path.exists() {
+                    continue;
+                }
+                if fs::hard_link(src_path, &dst_path).is_err() {
+                    fs::copy(src_path, &dst_path)?;
+                }
+                report.packs_linked += 1;
+            }
+        }
+    }
+    Ok(report)
+}
 
 /// Update `options.txt` inside `game` with low-end friendly defaults while preserving
 /// unrelated settings (keybinds, audio, language, etc.).
@@ -1546,6 +1628,7 @@ mod tests {
                     size: 10,
                 }],
                 dependencies: Vec::new(),
+                changelog: None,
             },
         );
         resp.insert(
@@ -1568,12 +1651,14 @@ mod tests {
                     size: 20,
                 }],
                 dependencies: Vec::new(),
+                changelog: Some("Fixed chunk lag".to_owned()),
             },
         );
         let updates = collect_updates(&hashed, resp);
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].current_filename, "old.jar");
         assert_eq!(updates[0].new_version_number, "2.0.0");
+        assert_eq!(updates[0].changelog.as_deref(), Some("Fixed chunk lag"));
     }
 
     #[test]
@@ -1614,6 +1699,33 @@ mod tests {
                 "client-only mod {client_only} must not be in SERVER_OPT_MODS"
             );
         }
+    }
+
+    #[test]
+    fn sync_options_and_resourcepacks_mirrors_without_clobbering() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("src");
+        let dst = root.path().join("dst");
+        fs::create_dir_all(src.join("resourcepacks"))?;
+        fs::create_dir_all(dst.join("resourcepacks"))?;
+        fs::write(src.join("options.txt"), "fov:0.5\nrenderDistance:8\n")?;
+        fs::write(src.join("resourcepacks/faithful.zip"), b"pack-bytes")?;
+        fs::write(dst.join("resourcepacks/existing.zip"), b"keep-me")?;
+
+        let report = sync_options_and_resourcepacks(&src, &[src.clone(), dst.clone()])?;
+        assert_eq!(report.targets, 1);
+        assert_eq!(report.options_synced, 1);
+        assert_eq!(report.packs_linked, 1);
+        assert_eq!(
+            fs::read_to_string(dst.join("options.txt"))?,
+            "fov:0.5\nrenderDistance:8\n"
+        );
+        assert!(dst.join("resourcepacks/faithful.zip").is_file());
+        assert_eq!(
+            fs::read(dst.join("resourcepacks/existing.zip"))?,
+            b"keep-me"
+        );
+        Ok(())
     }
 
     #[test]

@@ -362,6 +362,26 @@ impl InstanceManager {
         }
     }
 
+    pub fn record_session(&mut self, id: &str, elapsed_secs: u64) {
+        if elapsed_secs == 0 {
+            return;
+        }
+        if let Some(inst) = self.instances.iter_mut().find(|i| i.id == id) {
+            inst.playtime_secs = inst.playtime_secs.saturating_add(elapsed_secs);
+            inst.last_played_unix = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            );
+            let _ = inst.save(&self.root);
+        }
+    }
+
+    pub fn total_playtime_secs(&self) -> u64 {
+        self.instances.iter().map(|i| i.playtime_secs).sum()
+    }
+
     pub fn create_and_install(
         &mut self,
         runtime: &Runtime,
@@ -1104,9 +1124,158 @@ pub fn default_root() -> PathBuf {
     paths::minecraft_dir()
 }
 
+pub fn format_playtime(secs: u64) -> String {
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else if secs > 0 {
+        format!("{secs}s")
+    } else {
+        "0m".to_owned()
+    }
+}
+
+/// Lightweight per-game-directory screenshot viewer (newest first, lazy thumbnails).
+#[derive(Default)]
+pub struct ScreenshotGallery {
+    game_dir: Option<PathBuf>,
+    entries: Vec<(PathBuf, String)>,
+    textures: std::collections::HashMap<PathBuf, Option<egui::TextureHandle>>,
+}
+
+impl ScreenshotGallery {
+    pub fn refresh(&mut self, game_dir: Option<&Path>) {
+        self.game_dir = game_dir.map(Path::to_path_buf);
+        self.entries.clear();
+        self.textures.clear();
+        let Some(dir) = game_dir else {
+            return;
+        };
+        let shots_dir = dir.join("screenshots");
+        let Ok(read) = fs::read_dir(&shots_dir) else {
+            return;
+        };
+        let mut items: Vec<(std::time::SystemTime, PathBuf, String)> = read
+            .flatten()
+            .filter_map(|entry| {
+                let ft = entry.file_type().ok()?;
+                if !ft.is_file() {
+                    return None;
+                }
+                let name = entry.file_name().into_string().ok()?;
+                let lower = name.to_ascii_lowercase();
+                if !lower.ends_with(".png") && !lower.ends_with(".jpg") && !lower.ends_with(".jpeg")
+                {
+                    return None;
+                }
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                Some((modified, entry.path(), name))
+            })
+            .collect();
+        items.sort_by_key(|item| std::cmp::Reverse(item.0));
+        items.truncate(24);
+        self.entries = items.into_iter().map(|(_, p, n)| (p, n)).collect();
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, game_dir: Option<&Path>) {
+        if self.game_dir.as_deref() != game_dir {
+            self.refresh(game_dir);
+        }
+        let p = theme::palette(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("Refresh").clicked() {
+                self.refresh(game_dir);
+            }
+            if let Some(dir) = game_dir
+                && ui.small_button("Open folder").clicked()
+            {
+                let shots = dir.join("screenshots");
+                let _ = fs::create_dir_all(&shots);
+                crate::launcher::open_folder(&shots);
+            }
+        });
+        if self.entries.is_empty() {
+            ui.label(
+                RichText::new("No screenshots found yet. Press F2 in Minecraft to capture one.")
+                    .small()
+                    .color(p.muted),
+            );
+            return;
+        }
+        let mut delete_path: Option<PathBuf> = None;
+        let ctx = ui.ctx().clone();
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("screenshots_gallery_scroll")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (path, name) in &self.entries {
+                        let tex = self.textures.entry(path.clone()).or_insert_with(|| {
+                            let bytes = fs::read(path).ok()?;
+                            let img = image::load_from_memory(&bytes).ok()?;
+                            let thumb = img.thumbnail(220, 130).to_rgba8();
+                            let size = [thumb.width() as usize, thumb.height() as usize];
+                            Some(ctx.load_texture(
+                                format!("shot:{}", path.display()),
+                                egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()),
+                                egui::TextureOptions::LINEAR,
+                            ))
+                        });
+                        egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(170.0);
+                                if let Some(handle) = tex.as_ref() {
+                                    ui.add(
+                                        egui::Image::new(handle)
+                                            .fit_to_exact_size(egui::vec2(170.0, 96.0))
+                                            .corner_radius(6),
+                                    );
+                                }
+                                ui.label(RichText::new(name).small().color(p.muted));
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Open").clicked() {
+                                        crate::launcher::open_folder(path);
+                                    }
+                                    if ui.small_button("Copy path").clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                    }
+                                    if ui.small_button("Del").clicked() {
+                                        delete_path = Some(path.clone());
+                                    }
+                                });
+                            });
+                    }
+                });
+            });
+        if let Some(target) = delete_path {
+            let _ = fs::remove_file(&target);
+            self.refresh(game_dir);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_playtime_human_readably() {
+        assert_eq!(format_playtime(0), "0m");
+        assert_eq!(format_playtime(45), "45s");
+        assert_eq!(format_playtime(780), "13m");
+        assert_eq!(format_playtime(8100), "2h 15m");
+    }
 
     #[test]
     fn slugifies_unique_instance_ids() {

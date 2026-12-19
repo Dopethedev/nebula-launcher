@@ -23,7 +23,7 @@ pub use modrinth::{
     import_file_content_local, import_mod, install_content_for, install_low_end_preset_for,
     install_server_optimization_mods, installed_entries, installed_mod_entries, installed_mods,
     installed_worlds, load_mod_locks, load_project_artwork, project_details, remove_installed_file,
-    search_for, toggle_installed_file, toggle_mod_lock,
+    search_for, sync_options_and_resourcepacks, toggle_installed_file, toggle_mod_lock,
 };
 pub use pack::{
     Pack, PackSource, PackUpdate, check_pack_updates, default_mrpack_filename, export_mrpack,

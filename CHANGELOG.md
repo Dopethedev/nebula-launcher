@@ -5,6 +5,20 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.18] - 2026-12-19
+
+### Added
+- **Optimize Server Mod Stack & `server.properties` Tuning** (`src/content/modrinth.rs`, `src/server.rs`): added a 1-click **Optimize Server** button in Dedicated Server Mode that installs 7 verified server-safe Fabric mods (**Lithium**, **FerriteCore**, **ModernFix**, **ScalableLux**, **Krypton**, **ServerCore**, **Very Many Players** — zero client-only mods), tunes `view-distance`/`simulation-distance`/`network-compression-threshold`/`sync-chunk-writes`, matches `-Xms == -Xmx`, and scans `mods/*.jar` for accidentally added client-only mods (`fabric.mod.json` `environment: "client"`).
+- **Expanded Low-End Preset & Smart JVM GC Presets** (`src/content/modrinth.rs`, `src/offline.rs`, `src/instances.rs`, `src/main.rs`): expanded `LOW_END_MODS` from 5 → **9** verified Fabric `1.21.1` mods (added **ModernFix**, **ScalableLux**, **Krypton**, **BadOptimizations**); added `JvmPreset` (`Auto`, `LowEndG1`, `StandardG1`, `HighEndZgc`) with matched `-Xms == -Xmx` and automatic `-XX:+UseCompactObjectHeaders` when Java 25+ is detected.
+- **Mod Version Locks & Automatic Pre-Update World Backups** (`src/content/modrinth.rs`, `src/mods_page.rs`, `src/world_backup.rs`): added per-instance `.nebula-mod-locks.json` pinning with **Lock/Unlock** controls and `LOCKED` badges, plus rolling `auto-` world zip backups (retaining the last 5 per world without touching manual backups) triggered automatically before bulk mod or modpack updates.
+- **Bulk Mod Update Picker & Inline Changelogs** (`src/content/modrinth.rs`, `src/mods_page.rs`): replaced blind **Update all** with per-mod selection checkboxes (**Update selected**) and expandable Modrinth changelog notes inline.
+- **One-Click Crash Fixes & `mclo.gs` Insights API** (`src/console.rs`, `src/main.rs`): added actionable crash-diagnosis buttons (**Bump RAM to 4 GB**, **Open Settings (Java)**, **Open Mods**, **Enable Low-End Mode**) and defensive parsing of `GET https://api.mclo.gs/1/insights/{id}` after uploading a redacted log.
+- **Iroh Per-Guest Route/RTT Pills, NAT Diagnostics & Host Close Guard** (`src/worlds/mod.rs`, `src/world_page.rs`, `src/main.rs`): added color-coded `Direct`/`Relayed` + RTT pills, host endpoint/relay/avg-RTT diagnostics, and a **Keep hosting?** close guard offering **Minimize & keep hosting**, **Stop & exit**, or **Cancel** when sharing a world or running a dedicated server.
+- **Playtime Tracking, Screenshots Gallery, Options Sync & `modrinth://` Deep Links** (`src/instances.rs`, `src/content/modrinth.rs`, `src/mods_page.rs`, `src/main.rs`): wired live session playtime recording, added a lazy-thumbnail **Screenshots Gallery** and 1-click **Sync options.txt & resource packs to all instances** under **Settings**, and added safe `modrinth://<kind>/<slug>` CLI deep-link routing into **Mods**.
+
+### Changed
+- **Website Download Links & QA Checklist** (`website/index.html`, `docs/QA_CHECKLIST.md`): updated download links, checksum link, release notes link, and copy snippets to `v0.1.18`.
+
 ## [0.1.17] - 2026-12-19
 
 ### Added

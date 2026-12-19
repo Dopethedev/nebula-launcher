@@ -234,6 +234,8 @@ pub struct ModsPage {
     selected_world: Option<String>,
     datapacks_list: Vec<InstalledEntry>,
     mod_updates: Vec<ModUpdate>,
+    selected_updates: std::collections::BTreeSet<String>,
+    expanded_changelogs: std::collections::BTreeSet<String>,
     update_check_task: Option<JoinHandle<Result<Vec<ModUpdate>>>>,
     update_status: Option<String>,
     cache_stats: CacheStats,
@@ -284,6 +286,8 @@ impl ModsPage {
             selected_world: None,
             datapacks_list: Vec::new(),
             mod_updates: Vec::new(),
+            selected_updates: std::collections::BTreeSet::new(),
+            expanded_changelogs: std::collections::BTreeSet::new(),
             update_check_task: None,
             update_status: None,
             cache_stats: CacheStats::default(),
@@ -316,6 +320,27 @@ impl ModsPage {
 
     pub fn open_installed(&mut self) {
         self.tab = Tab::Installed;
+    }
+
+    pub fn open_deep_link(&mut self, kind: Kind, query: String, runtime: &Runtime) {
+        self.tab = match kind {
+            Kind::Mod => Tab::Mods,
+            Kind::Pack => Tab::Modpacks,
+            Kind::ResourcePack => Tab::ResourcePacks,
+            Kind::Shader => Tab::Shaders,
+            Kind::DataPack => Tab::DataPacks,
+        };
+        let target = self.target.clone();
+        let catalog = match kind {
+            Kind::Mod => &mut self.mods,
+            Kind::Pack => &mut self.modpacks,
+            Kind::ResourcePack => &mut self.resourcepacks,
+            Kind::Shader => &mut self.shaders,
+            Kind::DataPack => &mut self.datapacks,
+        };
+        catalog.query = query;
+        catalog.offset = 0;
+        catalog.request(runtime, kind, &target, 0, content::PAGE_SIZE);
     }
 
     pub fn start_share_preview_bytes(
@@ -904,19 +929,22 @@ impl ModsPage {
                     {
                         run_check_updates = true;
                     }
-                    let unlocked_count = self
+                    let selected_count = self
                         .mod_updates
                         .iter()
-                        .filter(|u| !self.mod_locks.contains(&u.current_filename))
+                        .filter(|u| {
+                            !self.mod_locks.contains(&u.current_filename)
+                                && self.selected_updates.contains(&u.current_filename)
+                        })
                         .count();
-                    if unlocked_count > 0
+                    if selected_count > 0
                         && ui
                             .add_enabled(
                                 game.is_some() && can_install,
-                                primary_button(&format!("Update all ({unlocked_count})")),
+                                primary_button(&format!("Update selected ({selected_count})")),
                             )
                             .on_hover_text(
-                                "Auto-backs up worlds first and skips any pinned/locked mods.",
+                                "Auto-backs up worlds first and updates only checked, unlocked mods.",
                             )
                             .clicked()
                     {
@@ -949,7 +977,23 @@ impl ModsPage {
                         .iter()
                         .find(|u| u.current_filename == entry.filename)
                         .cloned();
+                    let changelog_open = self.expanded_changelogs.contains(&entry.filename);
                     ui.horizontal_wrapped(|ui| {
+                        if update.is_some() {
+                            let mut checked =
+                                !is_locked && self.selected_updates.contains(&entry.filename);
+                            if ui
+                                .add_enabled(!is_locked, egui::Checkbox::without_text(&mut checked))
+                                .on_hover_text("Include this mod in Update selected")
+                                .changed()
+                            {
+                                if checked {
+                                    self.selected_updates.insert(entry.filename.clone());
+                                } else {
+                                    self.selected_updates.remove(&entry.filename);
+                                }
+                            }
+                        }
                         theme::badge_pill(
                             ui,
                             if entry.enabled { "ON" } else { "OFF" },
@@ -969,6 +1013,21 @@ impl ModsPage {
                                 &format!("-> {}", upd.new_version_number),
                                 if is_locked { p.muted } else { p.online },
                             );
+                            if upd.changelog.is_some()
+                                && ui
+                                    .small_button(if changelog_open {
+                                        "Hide notes"
+                                    } else {
+                                        "Notes"
+                                    })
+                                    .clicked()
+                            {
+                                if changelog_open {
+                                    self.expanded_changelogs.remove(&entry.filename);
+                                } else {
+                                    self.expanded_changelogs.insert(entry.filename.clone());
+                                }
+                            }
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(game_dir) = game {
@@ -1066,6 +1125,32 @@ impl ModsPage {
                             }
                         });
                     });
+                    if changelog_open
+                        && let Some(upd) = self
+                            .mod_updates
+                            .iter()
+                            .find(|u| u.current_filename == entry.filename)
+                        && let Some(notes) = &upd.changelog
+                    {
+                        egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, p.border))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                let preview: String = notes.chars().take(600).collect();
+                                let suffix = if notes.chars().count() > 600 {
+                                    "…"
+                                } else {
+                                    ""
+                                };
+                                ui.label(
+                                    RichText::new(format!("{preview}{suffix}"))
+                                        .small()
+                                        .color(p.muted),
+                                );
+                            });
+                    }
                 }
             });
 
@@ -1090,16 +1175,20 @@ impl ModsPage {
                 && let Some(game_dir) = game.map(Path::to_owned)
             {
                 let locks = self.mod_locks.clone();
+                let selected = self.selected_updates.clone();
                 let mut updates = Vec::new();
-                let mut kept_locked = Vec::new();
+                let mut kept = Vec::new();
                 for upd in std::mem::take(&mut self.mod_updates) {
-                    if locks.contains(&upd.current_filename) {
-                        kept_locked.push(upd);
-                    } else {
+                    if !locks.contains(&upd.current_filename)
+                        && selected.contains(&upd.current_filename)
+                    {
+                        self.selected_updates.remove(&upd.current_filename);
                         updates.push(upd);
+                    } else {
+                        kept.push(upd);
                     }
                 }
-                self.mod_updates = kept_locked;
+                self.mod_updates = kept;
                 if !updates.is_empty() {
                     self.start(runtime, move |report| async move {
                         let backup_dir = game_dir.clone();
@@ -1464,6 +1553,12 @@ impl ModsPage {
                         } else {
                             format!("{} mod updates available.", updates.len())
                         });
+                        self.selected_updates = updates
+                            .iter()
+                            .filter(|u| !self.mod_locks.contains(&u.current_filename))
+                            .map(|u| u.current_filename.clone())
+                            .collect();
+                        self.expanded_changelogs.clear();
                         self.mod_updates = updates;
                     }
                     Ok(Err(err)) => {

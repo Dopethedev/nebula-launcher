@@ -319,6 +319,8 @@ struct Nebula {
     world_shelf: dashboard::WorldShelf,
     world_backups: world_backup::WorldBackupManager,
     server: server::ServerManager,
+    screenshots: instances::ScreenshotGallery,
+    session_started: Option<(std::time::Instant, Option<String>)>,
     confirm_close_host: bool,
     force_close: bool,
     world_search: String,
@@ -355,7 +357,7 @@ impl Nebula {
             profile.reduce_motion,
         );
         let setup = SetupPage::new(&profile.offline);
-        let mods = mods_page::ModsPage::new(Some(paths::minecraft_dir()));
+        let mut mods = mods_page::ModsPage::new(Some(paths::minecraft_dir()));
         let instances = instances::InstanceManager::new(instances::default_root());
         if mods.pack(profile.active_pack.as_deref()).is_none() {
             profile.active_pack = None;
@@ -407,7 +409,7 @@ impl Nebula {
 
         let (invite_send_tx, invite_send_rx) = tokio::sync::mpsc::unbounded_channel();
         let (friend_add_tx, friend_add_rx) = tokio::sync::mpsc::unbounded_channel();
-        let start_page = match std::env::var("NEBULA_PAGE").ok().as_deref() {
+        let mut start_page = match std::env::var("NEBULA_PAGE").ok().as_deref() {
             Some("worlds") => Page::Worlds,
             Some("invites") => Page::Invites,
             Some("friends") => Page::Friends,
@@ -416,6 +418,13 @@ impl Nebula {
             Some("settings") => Page::Settings,
             _ => Page::Play,
         };
+        if let Some((kind, query)) = std::env::args()
+            .skip(1)
+            .find_map(|arg| parse_modrinth_uri(&arg))
+        {
+            mods.open_deep_link(kind, query, &runtime);
+            start_page = Page::Mods;
+        }
         Ok(Self {
             profile,
             page: start_page,
@@ -469,6 +478,8 @@ impl Nebula {
             world_shelf: dashboard::WorldShelf::default(),
             world_backups: world_backup::WorldBackupManager::default(),
             server: server::ServerManager::default(),
+            screenshots: instances::ScreenshotGallery::default(),
+            session_started: None,
             confirm_close_host: false,
             force_close: false,
             world_search: String::new(),
@@ -1840,6 +1851,67 @@ impl Nebula {
                     }
                 });
             });
+            ui.add_space(12.0);
+            theme::glass_card(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(theme::heading("Playtime, Screenshots & Sync", 18.0));
+                let total_secs = self.instances.total_playtime_secs();
+                ui.horizontal_wrapped(|ui| {
+                    theme::badge_pill(
+                        ui,
+                        &format!("Total tracked: {}", instances::format_playtime(total_secs)),
+                        p.accent_icon,
+                    );
+                    if let Some(inst) = self.active_instance() {
+                        theme::badge_pill(
+                            ui,
+                            &format!(
+                                "{}: {}",
+                                inst.name,
+                                instances::format_playtime(inst.playtime_secs)
+                            ),
+                            p.online,
+                        );
+                    }
+                });
+                ui.add_space(6.0);
+                if ui
+                    .button("Sync options.txt & resource packs to all instances")
+                    .on_hover_text(
+                        "Copies the active setup's options.txt and hardlinks missing resource packs into every other instance/pack.",
+                    )
+                    .clicked()
+                {
+                    if let Some(src) = self.active_game_dir() {
+                        let mut targets: Vec<std::path::PathBuf> = self
+                            .instances
+                            .instances
+                            .iter()
+                            .map(|i| i.game_dir(&self.instances.root))
+                            .collect();
+                        targets.extend(self.mods.packs().iter().map(|pk| pk.game_dir()));
+                        match content::sync_options_and_resourcepacks(&src, &targets) {
+                            Ok(rep) => self.set_message(
+                                format!(
+                                    "Synced {} instance(s): {} options.txt, {} resource pack(s) linked.",
+                                    rep.targets, rep.options_synced, rep.packs_linked
+                                ),
+                                false,
+                            ),
+                            Err(err) => self.set_message(format!("Sync failed: {err:#}"), true),
+                        }
+                    } else {
+                        self.set_message("Set up or select an active instance first.".to_owned(), true);
+                    }
+                }
+                ui.add_space(6.0);
+                let active_dir = self.active_game_dir();
+                egui::CollapsingHeader::new("Screenshots Gallery")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        self.screenshots.show(ui, active_dir.as_deref());
+                    });
+            });
         }
     }
 
@@ -3112,6 +3184,10 @@ impl Nebula {
                 self.console_buf.push_launcher("Launching Minecraft…");
                 console::attach_child_logs(&mut child, &self.console_buf, self.egui_ctx.clone());
                 self.child = Some(child);
+                self.session_started = Some((
+                    std::time::Instant::now(),
+                    self.profile.active_instance.clone(),
+                ));
                 self.set_message("Minecraft launch started.", false);
                 true
             }
@@ -3159,6 +3235,10 @@ impl Nebula {
                     .push_launcher(&format!("Opening world {world}…"));
                 console::attach_child_logs(&mut child, &self.console_buf, self.egui_ctx.clone());
                 self.child = Some(child);
+                self.session_started = Some((
+                    std::time::Instant::now(),
+                    self.profile.active_instance.clone(),
+                ));
                 self.set_message(format!("Opening {world}…"), false);
             }
             Err(error) => self.set_message(format!("{error:#}"), true),
@@ -3333,6 +3413,12 @@ impl Nebula {
             Ok(None) => ctx.request_repaint_after(Duration::from_millis(350)),
             Ok(Some(status)) => {
                 self.child = None;
+                if let Some((started, Some(inst_id))) = self.session_started.take() {
+                    self.instances
+                        .record_session(&inst_id, started.elapsed().as_secs());
+                } else {
+                    self.session_started = None;
+                }
                 self.auto_hosted_port = None;
                 self.last_overlay_state = None;
                 self.overlay_token = None;
@@ -4144,6 +4230,32 @@ fn open_folder(path: &std::path::Path) {
     let _ = std::process::Command::new(cmd.0).args(cmd.1).spawn();
 }
 
+/// Parse a `modrinth://<kind>/<id-or-slug>` deep link URI safely.
+fn parse_modrinth_uri(raw: &str) -> Option<(content::Kind, String)> {
+    let rest = raw.trim().strip_prefix("modrinth://")?;
+    let clean = rest.split(['?', '#']).next()?;
+    let (kind_str, slug) = clean.split_once('/')?;
+    let slug = slug.trim_matches('/');
+    if slug.is_empty()
+        || slug.len() > 80
+        || slug.contains("..")
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let kind = match kind_str.to_ascii_lowercase().as_str() {
+        "mod" | "mods" => content::Kind::Mod,
+        "modpack" | "modpacks" | "pack" => content::Kind::Pack,
+        "resourcepack" | "resourcepacks" => content::Kind::ResourcePack,
+        "shader" | "shaders" => content::Kind::Shader,
+        "datapack" | "datapacks" => content::Kind::DataPack,
+        _ => return None,
+    };
+    Some((kind, slug.to_owned()))
+}
+
 /// Convert technical error text into a short readable summary for dialogs.
 fn friendly_summary(message: &str) -> String {
     let first = message.lines().next().unwrap_or(message).trim();
@@ -4163,5 +4275,29 @@ fn friendly_summary(message: &str) -> String {
         format!("Network problem. {first}")
     } else {
         first.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod deep_link_tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_modrinth_uris_and_rejects_traversal() {
+        assert_eq!(
+            parse_modrinth_uri("modrinth://mod/sodium"),
+            Some((content::Kind::Mod, "sodium".to_owned()))
+        );
+        assert_eq!(
+            parse_modrinth_uri("modrinth://modpack/fabulously-optimized?ref=web"),
+            Some((content::Kind::Pack, "fabulously-optimized".to_owned()))
+        );
+        assert_eq!(
+            parse_modrinth_uri("modrinth://shader/complementary-reimagined"),
+            Some((content::Kind::Shader, "complementary-reimagined".to_owned()))
+        );
+        assert_eq!(parse_modrinth_uri("modrinth://mod/../evil"), None);
+        assert_eq!(parse_modrinth_uri("https://modrinth.com/mod/sodium"), None);
+        assert_eq!(parse_modrinth_uri("modrinth://unknown/sodium"), None);
     }
 }

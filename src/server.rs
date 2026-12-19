@@ -96,6 +96,7 @@ pub struct ServerManager {
     preparing: Option<PrepareTask>,
     optimizing: Option<OptimizeTask>,
     optimize_status: Option<String>,
+    client_only_mods: Vec<String>,
     logs: Arc<Mutex<VecDeque<String>>>,
     error: Option<String>,
 }
@@ -109,6 +110,7 @@ impl Default for ServerManager {
 impl ServerManager {
     pub fn new(root: PathBuf) -> Self {
         let config = load_config(&root).unwrap_or_default();
+        let client_only_mods = scan_client_only_mods(&root);
         Self {
             root,
             config,
@@ -116,6 +118,7 @@ impl ServerManager {
             preparing: None,
             optimizing: None,
             optimize_status: None,
+            client_only_mods,
             logs: Arc::new(Mutex::new(VecDeque::new())),
             error: None,
         }
@@ -173,6 +176,7 @@ impl ServerManager {
                 match runtime.block_on(opt.task) {
                     Ok(Ok(msg)) => {
                         self.optimize_status = Some(msg.clone());
+                        self.client_only_mods = scan_client_only_mods(&self.root);
                         self.error = None;
                         push_log(&self.logs, &msg);
                         return Some(ServerAction::Message(msg, false));
@@ -265,6 +269,7 @@ impl ServerManager {
             return;
         }
         self.error = None;
+        self.client_only_mods = scan_client_only_mods(&self.root);
         self.save_config();
         if let Ok(mut logs) = self.logs.lock() {
             logs.clear();
@@ -532,6 +537,29 @@ impl ServerManager {
                     });
                 }
 
+                if !self.client_only_mods.is_empty() {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(p.warn.gamma_multiply(0.11))
+                        .stroke(egui::Stroke::new(1.0_f32, p.warn.gamma_multiply(0.45)))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Client-only mod(s) in server mods/: {} — remove them to prevent crashes.",
+                                        self.client_only_mods.join(", ")
+                                    ))
+                                    .small()
+                                    .color(p.warn),
+                                );
+                                if ui.small_button("Re-scan").clicked() {
+                                    self.client_only_mods = scan_client_only_mods(&self.root);
+                                }
+                            });
+                        });
+                }
                 if let Some(status) = &self.optimize_status {
                     ui.add_space(4.0);
                     ui.label(RichText::new(status).small().color(p.online));
@@ -596,6 +624,46 @@ fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: &str) {
 
 fn is_server_ready_line(line: &str) -> bool {
     line.contains("Done (") && line.contains("For help, type")
+}
+
+/// Scan `server_root/mods/*.jar` for Fabric mods declaring `"environment": "client"`
+/// so hosts get warned before launching a dedicated server with client-only mods.
+pub fn scan_client_only_mods(server_root: &Path) -> Vec<String> {
+    use std::io::Read;
+    let mods_dir = server_root.join("mods");
+    let Ok(entries) = fs::read_dir(mods_dir) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.to_ascii_lowercase().ends_with(".jar") {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(mut zip) = zip::ZipArchive::new(file) else {
+            continue;
+        };
+        let Ok(manifest) = zip.by_name("fabric.mod.json") else {
+            continue;
+        };
+        let mut text = String::new();
+        if manifest.take(128 * 1024).read_to_string(&mut text).is_err() {
+            continue;
+        }
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && json.get("environment").and_then(|v| v.as_str()) == Some("client")
+        {
+            warnings.push(name.to_owned());
+        }
+    }
+    warnings.sort_by_key(|a| a.to_lowercase());
+    warnings
 }
 
 fn build_server_args(ram_mb: u32, low_end_gc: bool, jar_path: &Path) -> Vec<String> {
@@ -826,6 +894,34 @@ mod tests {
         let plain = build_server_args(512, false, Path::new("/srv/fabric-server.jar"));
         assert!(plain.contains(&"-Xmx1024M".to_owned()));
         assert!(!plain.contains(&"-XX:+UseG1GC".to_owned()));
+    }
+
+    #[test]
+    fn detects_client_only_fabric_mods_in_server_folder() {
+        use std::io::Write;
+        use zip::{ZipWriter, write::SimpleFileOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let write_jar = |name: &str, env: &str| {
+            let file = fs::File::create(mods.join(name)).unwrap();
+            let mut w = ZipWriter::new(file);
+            w.start_file("fabric.mod.json", SimpleFileOptions::default())
+                .unwrap();
+            write!(
+                w,
+                r#"{{"schemaVersion":1,"id":"test","environment":"{env}"}}"#
+            )
+            .unwrap();
+            w.finish().unwrap();
+        };
+        write_jar("sodium-client.jar", "client");
+        write_jar("lithium-both.jar", "*");
+        write_jar("servercore.jar", "server");
+        assert_eq!(
+            scan_client_only_mods(dir.path()),
+            vec!["sodium-client.jar".to_owned()]
+        );
     }
 
     #[test]
