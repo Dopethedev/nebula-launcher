@@ -2225,6 +2225,8 @@ impl Nebula {
         self.chat_input.clear();
         self.page = Page::Play;
         self.child = None;
+        self.session_started = None;
+        self.confirm_close_host = false;
         self.message = None;
         self.set_message("Launcher reset.", false);
     }

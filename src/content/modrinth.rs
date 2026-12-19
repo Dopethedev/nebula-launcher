@@ -745,6 +745,13 @@ pub fn toggle_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<
         "Cannot rename because {new_name} already exists."
     );
     fs::rename(&src, &dest)?;
+    if kind == Kind::Mod {
+        let mut locks = load_mod_locks(game);
+        if locks.remove(filename) {
+            locks.insert(new_name.clone());
+            let _ = save_mod_locks(game, &locks);
+        }
+    }
     Ok(new_name)
 }
 
@@ -759,6 +766,11 @@ pub fn remove_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<
     let path = dir.join(filename);
     ensure!(path.is_file(), "File {filename} no longer exists.");
     if kind == Kind::Mod {
+        let locks = load_mod_locks(game);
+        ensure!(
+            !locks.contains(filename),
+            "Unlock {filename} before removing it."
+        );
         let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
         fs::remove_file(&path)?;
         let mut index = installed_index(game)?;
@@ -862,11 +874,19 @@ pub async fn apply_mod_updates(
     let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
     fs::create_dir_all(&directory)?;
     let mut index = installed_index(&game)?;
+    let locks = load_mod_locks(&game);
     let client = client()?;
     let total = updates.len();
     let mut applied = 0usize;
 
     for (done, update) in updates.into_iter().enumerate() {
+        ensure!(
+            portable_name(&update.current_filename),
+            "Invalid current mod filename."
+        );
+        if locks.contains(&update.current_filename) {
+            continue;
+        }
         progress.send_replace(Progress {
             label: "Updating mods",
             done,
@@ -1737,6 +1757,18 @@ mod tests {
         assert!(!toggle_mod_lock(dir.path(), "sodium.jar").unwrap());
         assert!(load_mod_locks(dir.path()).is_empty());
         assert!(toggle_mod_lock(dir.path(), "../evil.jar").is_err());
+
+        // Lock migrates with toggle rename and blocks removal.
+        let mods_dir = dir.path().join("mods");
+        fs::create_dir_all(&mods_dir).unwrap();
+        fs::write(mods_dir.join("keep.jar"), b"jar").unwrap();
+        assert!(toggle_mod_lock(dir.path(), "keep.jar").unwrap());
+        assert!(remove_installed_file(dir.path(), Kind::Mod, "keep.jar").is_err());
+        let disabled = toggle_installed_file(dir.path(), Kind::Mod, "keep.jar").unwrap();
+        assert_eq!(disabled, "keep.jar.disabled");
+        assert!(!load_mod_locks(dir.path()).contains("keep.jar"));
+        assert!(load_mod_locks(dir.path()).contains("keep.jar.disabled"));
+        assert!(remove_installed_file(dir.path(), Kind::Mod, "keep.jar.disabled").is_err());
     }
 
     #[test]

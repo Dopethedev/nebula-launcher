@@ -335,6 +335,32 @@ impl ServerManager {
         Ok(())
     }
 
+    pub fn stop_in_background(&mut self) {
+        if let Some(mut running) = self.running.take() {
+            let logs = self.logs.clone();
+            push_log(&logs, "Stopping dedicated server…");
+            thread::spawn(move || {
+                if let Some(mut stdin) = running.stdin.take() {
+                    let _ = stdin.write_all(b"stop\n");
+                    let _ = stdin.flush();
+                }
+                let mut exited = false;
+                for _ in 0..20 {
+                    if matches!(running.child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if !exited {
+                    let _ = running.child.kill();
+                    let _ = running.child.wait();
+                }
+                push_log(&logs, "Dedicated server exited.");
+            });
+        }
+    }
+
     pub fn stop(&mut self) {
         if let Some(mut running) = self.running.take() {
             if let Some(mut stdin) = running.stdin.take() {
@@ -499,9 +525,9 @@ impl ServerManager {
                                 ));
                             }
                             if ui.button("Stop Server").clicked() {
-                                self.stop();
+                                self.stop_in_background();
                                 action = Some(ServerAction::Message(
-                                    "Dedicated server stopped.".to_owned(),
+                                    "Stopping dedicated server…".to_owned(),
                                     false,
                                 ));
                             }
@@ -635,7 +661,13 @@ pub fn scan_client_only_mods(server_root: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut warnings = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(250) {
+        if !entry
+            .file_type()
+            .is_ok_and(|ft| !ft.is_symlink() && ft.is_file())
+        {
+            continue;
+        }
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;

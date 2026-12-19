@@ -1245,7 +1245,7 @@ impl ScreenshotGallery {
                                 ui.label(RichText::new(name).small().color(p.muted));
                                 ui.horizontal(|ui| {
                                     if ui.small_button("Open").clicked() {
-                                        crate::launcher::open_folder(path);
+                                        open_screenshot_file(path);
                                     }
                                     if ui.small_button("Copy path").clicked() {
                                         ui.ctx().copy_text(path.display().to_string());
@@ -1263,6 +1263,20 @@ impl ScreenshotGallery {
             self.refresh(game_dir);
         }
     }
+}
+
+fn open_screenshot_file(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let opener = if cfg!(target_os = "windows") {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(opener).arg(path).spawn();
 }
 
 #[cfg(test)]

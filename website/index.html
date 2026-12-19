@@ -72,14 +72,14 @@
       </div>
 
       <div class="showcase-tabs" role="tablist" aria-label="Launcher screens">
-        <button class="tab-btn" type="button" role="tab" aria-selected="true" data-tab="play">Play</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="mods">Mods &amp; Modpacks</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="worlds">Worlds</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="friends">Friends</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="settings">Settings</button>
+        <button class="tab-btn" id="tab-play" type="button" role="tab" aria-selected="true" aria-controls="preview-panel" tabindex="0" data-tab="play">Play</button>
+        <button class="tab-btn" id="tab-mods" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="mods">Mods &amp; Modpacks</button>
+        <button class="tab-btn" id="tab-worlds" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="worlds">Worlds</button>
+        <button class="tab-btn" id="tab-friends" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="friends">Friends</button>
+        <button class="tab-btn" id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="settings">Settings</button>
       </div>
 
-      <div class="window-frame">
+      <div class="window-frame" id="preview-panel" role="tabpanel" aria-labelledby="tab-play">
         <div class="window-bar">
           <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
           <div class="window-title" id="preview-window-title">Nebula Launcher — Play</div>
@@ -369,43 +369,99 @@
         }
       };
 
-      var tabs = document.querySelectorAll("[data-tab]");
+      var tabs = Array.prototype.slice.call(document.querySelectorAll("[data-tab]"));
+      var panel = document.getElementById("preview-panel");
       var img = document.getElementById("preview-image");
       var winTitle = document.getElementById("preview-window-title");
       var capTitle = document.getElementById("preview-caption-title");
       var capText = document.getElementById("preview-caption-text");
       var badge = document.getElementById("preview-badge");
 
-      tabs.forEach(function (tab) {
-        tab.addEventListener("click", function () {
-          var key = tab.getAttribute("data-tab");
-          var data = screens[key];
-          if (!data) return;
+      function selectTab(tab, moveFocus) {
+        var key = tab.getAttribute("data-tab");
+        var data = screens[key];
+        if (!data) return;
 
-          tabs.forEach(function (t) {
-            t.setAttribute("aria-selected", t === tab ? "true" : "false");
-          });
-          img.src = data.src;
-          img.alt = data.alt;
-          winTitle.textContent = data.windowTitle;
-          capTitle.textContent = data.title;
-          capText.textContent = data.text;
-          badge.textContent = data.badge;
+        tabs.forEach(function (t) {
+          var active = t === tab;
+          t.setAttribute("aria-selected", active ? "true" : "false");
+          t.setAttribute("tabindex", active ? "0" : "-1");
+        });
+        if (panel) panel.setAttribute("aria-labelledby", tab.id);
+        img.src = data.src;
+        img.alt = data.alt;
+        winTitle.textContent = data.windowTitle;
+        capTitle.textContent = data.title;
+        capText.textContent = data.text;
+        badge.textContent = data.badge;
+        if (moveFocus) tab.focus();
+      }
+
+      tabs.forEach(function (tab, index) {
+        tab.addEventListener("click", function () {
+          selectTab(tab, false);
+        });
+        tab.addEventListener("keydown", function (event) {
+          var next = index;
+          if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+          else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+          else if (event.key === "Home") next = 0;
+          else if (event.key === "End") next = tabs.length - 1;
+          else return;
+          event.preventDefault();
+          selectTab(tabs[next], true);
         });
       });
+
+      // Preload remaining tab screenshots so switching feels instant.
+      Object.keys(screens).forEach(function (key) {
+        if (key === "play") return;
+        var preload = new Image();
+        preload.src = screens[key].src;
+      });
+
+      function fallbackCopy(text) {
+        var textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        var ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } catch (err) {
+          ok = false;
+        }
+        document.body.removeChild(textarea);
+        return ok;
+      }
+
+      function showCopyFeedback(btn, label, ok) {
+        btn.textContent = label;
+        btn.classList.toggle("copied", ok);
+        setTimeout(function () {
+          btn.textContent = "Copy";
+          btn.classList.remove("copied");
+        }, 1800);
+      }
 
       document.querySelectorAll(".copy-btn").forEach(function (btn) {
         btn.addEventListener("click", function () {
           var text = btn.getAttribute("data-copy");
-          if (!text || !navigator.clipboard) return;
-          navigator.clipboard.writeText(text).then(function () {
-            btn.textContent = "Copied";
-            btn.classList.add("copied");
-            setTimeout(function () {
-              btn.textContent = "Copy";
-              btn.classList.remove("copied");
-            }, 1800);
-          });
+          if (!text) return;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              showCopyFeedback(btn, "Copied", true);
+            }).catch(function () {
+              var ok = fallbackCopy(text);
+              showCopyFeedback(btn, ok ? "Copied" : "Failed", ok);
+            });
+          } else {
+            var ok = fallbackCopy(text);
+            showCopyFeedback(btn, ok ? "Copied" : "Failed", ok);
+          }
         });
       });
     })();

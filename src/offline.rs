@@ -691,9 +691,10 @@ pub const STANDARD_G1_JVM_ARGS: &[&str] = &[
 ];
 
 /// Generational ZGC preset for high-RAM modern PCs (10 GB+).
+/// Note: `-XX:+ZGenerational` is only passed on Java <23 because Java 23 made
+/// Generational ZGC default and Java 24/25 removed the legacy flag (JEP 490).
 pub const HIGH_END_ZGC_JVM_ARGS: &[&str] = &[
     "-XX:+UseZGC",
-    "-XX:+ZGenerational",
     "-XX:+AlwaysPreTouch",
     "-XX:+UnlockExperimentalVMOptions",
 ];
@@ -738,7 +739,13 @@ pub fn jvm_preset_args(
     let mut args: Vec<&'static str> = match preset.resolve(ram_mb, low_end_mode) {
         JvmPreset::LowEndG1 | JvmPreset::Auto => LOW_END_JVM_ARGS.to_vec(),
         JvmPreset::StandardG1 => STANDARD_G1_JVM_ARGS.to_vec(),
-        JvmPreset::HighEndZgc => HIGH_END_ZGC_JVM_ARGS.to_vec(),
+        JvmPreset::HighEndZgc => {
+            let mut zgc = HIGH_END_ZGC_JVM_ARGS.to_vec();
+            if java_major.is_none_or(|v| v < 23) {
+                zgc.insert(1, "-XX:+ZGenerational");
+            }
+            zgc
+        }
     };
     if java_major.is_some_and(|v| v >= 25) {
         args.push("-XX:+UseCompactObjectHeaders");
@@ -1399,10 +1406,18 @@ mod launch_tests {
         assert_eq!(JvmPreset::Auto.resolve(12288, false), JvmPreset::HighEndZgc);
         assert_eq!(JvmPreset::Auto.resolve(12288, true), JvmPreset::LowEndG1);
 
-        let zgc = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(25));
-        assert!(zgc.contains(&"-XX:+UseZGC"));
-        assert!(zgc.contains(&"-XX:+ZGenerational"));
-        assert!(zgc.contains(&"-XX:+UseCompactObjectHeaders"));
+        let zgc_21 = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(21));
+        assert!(zgc_21.contains(&"-XX:+UseZGC"));
+        assert!(zgc_21.contains(&"-XX:+ZGenerational"));
+        assert!(!zgc_21.contains(&"-XX:+UseCompactObjectHeaders"));
+
+        let zgc_25 = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(25));
+        assert!(zgc_25.contains(&"-XX:+UseZGC"));
+        assert!(
+            !zgc_25.contains(&"-XX:+ZGenerational"),
+            "Java 24/25 removed -XX:+ZGenerational (JEP 490)"
+        );
+        assert!(zgc_25.contains(&"-XX:+UseCompactObjectHeaders"));
 
         let std_g1 = jvm_preset_args(JvmPreset::StandardG1, 6144, false, "", Some(21));
         assert!(std_g1.contains(&"-XX:+UseG1GC"));

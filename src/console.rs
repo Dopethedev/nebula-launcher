@@ -737,7 +737,12 @@ async fn upload_to_mclogs(content: String) -> Result<UploadResult> {
         .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()));
     let insights = if let Some(id) = log_id {
         let insights_url = format!("https://api.mclo.gs/1/insights/{id}");
-        match client.get(insights_url).send().await {
+        match client
+            .get(insights_url)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
             Ok(r) if r.status().is_success() => r
                 .json::<MclogsInsightsResponse>()
                 .await
