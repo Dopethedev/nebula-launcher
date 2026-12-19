@@ -62,19 +62,41 @@ pub fn paint(
     let palette = theme::palette(ui.ctx());
     let t = if animate && ui.ctx().input(|input| input.focused) {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(75));
+            .request_repaint_after(std::time::Duration::from_millis(33));
         ui.ctx().input(|input| input.time) as f32
     } else {
         0.0
     };
+    if !palette.is_light {
+        let drift_x = (t * 0.35).sin() * rect.width() * 0.02;
+        let drift_y = (t * 0.28).cos() * rect.height() * 0.04;
+        shapes.push(Shape::circle_filled(
+            rect.min
+                + vec2(
+                    rect.width() * 0.72 + drift_x,
+                    rect.height() * 0.30 + drift_y,
+                ),
+            rect.height() * 0.58,
+            palette.accent_icon.gamma_multiply(0.055),
+        ));
+        shapes.push(Shape::circle_filled(
+            rect.min
+                + vec2(
+                    rect.width() * 0.86 - drift_x,
+                    rect.height() * 0.72 - drift_y,
+                ),
+            rect.height() * 0.45,
+            Color32::from_rgb(168, 85, 247).gamma_multiply(0.05),
+        ));
+    }
     for (x, y, phase, radius) in [
-        (0.43, 0.14, 2.2, 1.1),
-        (0.59, 0.78, 0.6, 1.0),
-        (0.81, 0.10, 1.1, 1.3),
-        (0.94, 0.32, 2.8, 1.1),
-        (0.72, 0.45, 1.9, 1.2),
+        (0.43, 0.14, 2.2, 1.15),
+        (0.59, 0.78, 0.6, 1.05),
+        (0.81, 0.10, 1.1, 1.35),
+        (0.94, 0.32, 2.8, 1.15),
+        (0.72, 0.45, 1.9, 1.25),
     ] {
-        let intensity = 0.24 + 0.18 * (t * 0.9 + phase).sin();
+        let intensity = 0.26 + 0.22 * (t * 1.15 + phase).sin();
         shapes.push(Shape::circle_filled(
             rect.min + vec2(rect.width() * x, rect.height() * y),
             radius,

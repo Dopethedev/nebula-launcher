@@ -33,8 +33,7 @@ pub fn live_border_glow() -> Color32 {
     unpack_rgb(LIVE_BORDER_GLOW.load(Ordering::Relaxed), GLASS_BORDER_GLOW)
 }
 
-/// Midnight blue window background (default).
-pub const BACKGROUND: Color32 = Color32::from_rgb(8, 15, 30);
+/// Default midnight-blue panel palette.
 pub const PANEL_BASE: Color32 = Color32::from_rgb(16, 29, 48);
 pub const GLASS: Color32 = PANEL_BASE;
 pub const GLASS_ELEVATED: Color32 = Color32::from_rgb(22, 41, 68);
@@ -233,6 +232,10 @@ fn palette_id() -> egui::Id {
     egui::Id::new("nebula_live_palette")
 }
 
+fn visuals_key_id() -> egui::Id {
+    egui::Id::new("nebula_visuals_key")
+}
+
 /// Get the active live palette from `egui::Context`.
 pub fn palette(ctx: &Context) -> Palette {
     ctx.data(|d| d.get_temp::<Palette>(palette_id()))
@@ -240,12 +243,19 @@ pub fn palette(ctx: &Context) -> Palette {
 }
 
 /// Apply theme visuals + animations and store live palette on `ctx`.
+/// Skips rebuilding `egui::Visuals` when preset, accent, and motion setting are unchanged.
 pub fn apply_visuals(
     ctx: &Context,
     preset: ThemePreset,
     accent: AccentPreset,
     reduce_motion: bool,
 ) {
+    let key = (preset, accent, reduce_motion);
+    if ctx.data(|d| d.get_temp::<(ThemePreset, AccentPreset, bool)>(visuals_key_id())) == Some(key)
+    {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(visuals_key_id(), key));
     let p = Palette::from_presets(preset, accent);
     LIVE_ACCENT.store(pack_rgb(p.accent), Ordering::Relaxed);
     LIVE_BORDER_GLOW.store(pack_rgb(p.border_glow), Ordering::Relaxed);
@@ -282,7 +292,7 @@ pub fn apply_visuals(
     visuals.extreme_bg_color = p.sidebar;
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
-        style.animation_time = if reduce_motion { 0.0 } else { 0.18 };
+        style.animation_time = if reduce_motion { 0.0 } else { 0.20 };
     });
 }
 
@@ -303,11 +313,31 @@ pub fn glass_for(ctx: &Context) -> Frame {
         .inner_margin(Margin::same(16))
 }
 
-pub fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    glass_for(ui.ctx()).show(ui, add_contents);
+fn paint_card_specular(painter: &Painter, rect: Rect, is_light: bool) {
+    let sheen = if is_light {
+        Color32::from_white_alpha(120)
+    } else {
+        Color32::from_white_alpha(20)
+    };
+    let inset = CARD_RADIUS as f32;
+    if rect.width() > inset * 2.4 {
+        painter.line_segment(
+            [
+                pos2(rect.left() + inset, rect.top() + 0.8),
+                pos2(rect.right() - inset, rect.top() + 0.8),
+            ],
+            Stroke::new(1.0_f32, sheen),
+        );
+    }
 }
 
-/// Interactive card with subtle hover border glow animation.
+pub fn glass_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let p = palette(ui.ctx());
+    let resp = glass_for(ui.ctx()).show(ui, add_contents).response;
+    paint_card_specular(ui.painter(), resp.rect, p.is_light);
+}
+
+/// Interactive card with subtle hover tonal elevation and border glow animation.
 pub fn interactive_card(
     ui: &mut egui::Ui,
     id: impl std::hash::Hash,
@@ -315,20 +345,40 @@ pub fn interactive_card(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
     let p = palette(ui.ctx());
-    let resp = glass_for(ui.ctx()).show(ui, add_contents).response;
-    let hovered = resp.hovered();
-    let glow_t = ui.ctx().animate_bool_with_time(
-        ui.make_persistent_id(id),
-        hovered || active,
+    let persist_id = ui.make_persistent_id(id);
+    let prev_glow = ui.ctx().animate_bool_with_time(
+        persist_id,
+        active
+            || ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(persist_id.with("h")).unwrap_or(false)),
         ui.style().animation_time.max(0.001),
     );
-    if glow_t > 0.01 {
+    let fill = if active {
+        p.panel.lerp_to_gamma(p.elevated, 0.35)
+    } else if prev_glow > 0.01 {
+        p.panel.lerp_to_gamma(p.elevated, 0.28 * prev_glow)
+    } else {
+        p.panel
+    };
+    let frame = Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CARD_RADIUS)
+        .inner_margin(Margin::same(16));
+    let resp = frame.show(ui, add_contents).response;
+    let hovered = resp.hovered();
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(persist_id.with("h"), hovered));
+    paint_card_specular(ui.painter(), resp.rect, p.is_light);
+    if prev_glow > 0.01 || hovered || active {
+        let glow_t = if active { 1.0 } else { prev_glow };
         let color = if active {
             p.accent_icon
         } else {
             p.border.lerp_to_gamma(p.border_glow, glow_t)
         };
-        let stroke_w = if active { 1.6 } else { 1.0 + 0.4 * glow_t };
+        let stroke_w = if active { 1.6 } else { 1.0 + 0.45 * glow_t };
         ui.painter().rect_stroke(
             resp.rect,
             CARD_RADIUS,
@@ -483,33 +533,114 @@ pub fn icon(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
 }
 
 pub fn mark(painter: &Painter, rect: Rect) {
-    let center = rect.center();
-    painter.rect_filled(rect, 9, GLASS_ELEVATED);
-    painter.circle_stroke(center, 7.0, Stroke::new(1.45_f32, GLASS_BORDER_GLOW));
-    painter.line_segment(
-        [
-            pos2(center.x - 11.0, center.y + 3.4),
-            pos2(center.x + 10.5, center.y - 3.4),
-        ],
-        Stroke::new(1.15_f32, ACCENT_ICON),
-    );
-    painter.circle_filled(center, 4.6, BACKGROUND);
-    painter.circle_filled(center + vec2(8.0, -8.0), 1.5, TEXT);
+    mark_with_palette(painter, rect, Palette::default());
 }
 
+/// Layered vector nebula & space emblem matching `assets/app-icon.svg`.
 pub fn mark_with_palette(painter: &Painter, rect: Rect, p: Palette) {
     let center = rect.center();
-    painter.rect_filled(rect, 9, p.elevated);
-    painter.circle_stroke(center, 7.0, Stroke::new(1.55_f32, p.border_glow));
-    painter.line_segment(
-        [
-            pos2(center.x - 11.0, center.y + 3.4),
-            pos2(center.x + 10.5, center.y - 3.4),
-        ],
-        Stroke::new(1.2_f32, p.accent_icon),
+    let s = rect.width().min(rect.height()) / 28.0;
+    let r_corner = (8.5 * s).clamp(5.0, 12.0);
+    let bg = if p.is_light {
+        Color32::from_rgb(13, 18, 38)
+    } else {
+        p.background
+            .lerp_to_gamma(Color32::from_rgb(12, 16, 36), 0.7)
+    };
+    let violet = Color32::from_rgb(168, 85, 247);
+    let cyan = Color32::from_rgb(56, 189, 248);
+
+    // Tile base + subtle nebula rim
+    painter.rect_filled(rect, r_corner, bg);
+    painter.rect_stroke(
+        rect,
+        r_corner,
+        Stroke::new(1.0_f32, p.accent_icon.gamma_multiply(0.35)),
+        egui::StrokeKind::Inside,
     );
-    painter.circle_filled(center, 4.6, p.background);
-    painter.circle_filled(center + vec2(8.0, -8.0), 1.5, p.text);
+
+    // Soft ambient nebula cloud glows
+    painter.circle_filled(
+        center + vec2(-5.5 * s, -5.0 * s),
+        9.0 * s,
+        cyan.gamma_multiply(0.18),
+    );
+    painter.circle_filled(
+        center + vec2(5.5 * s, 5.5 * s),
+        9.0 * s,
+        violet.gamma_multiply(0.22),
+    );
+
+    // Tilted glowing accretion orbit (rotated ellipse)
+    let angle = -0.42_f32; // ~ -24 deg
+    let (sa, ca) = angle.sin_cos();
+    let rx = 10.6 * s;
+    let ry = 3.5 * s;
+    let ring_pts = |start: usize, end: usize| -> Vec<Pos2> {
+        (start..=end)
+            .map(|i| {
+                let t = (i as f32 / 24.0) * std::f32::consts::TAU;
+                let ex = t.cos() * rx;
+                let ey = t.sin() * ry;
+                pos2(center.x + ex * ca - ey * sa, center.y + ex * sa + ey * ca)
+            })
+            .collect()
+    };
+
+    // Back half of ring
+    let back = ring_pts(12, 24);
+    painter.add(egui::Shape::line(
+        back.clone(),
+        Stroke::new(2.6 * s, cyan.gamma_multiply(0.32)),
+    ));
+    painter.add(egui::Shape::line(
+        back,
+        Stroke::new(1.3 * s, cyan.lerp_to_gamma(violet, 0.35)),
+    ));
+
+    // Shadowed cosmic core / planet + crescent rim
+    let core_r = 5.6 * s;
+    painter.circle_filled(center, core_r, Color32::from_rgb(10, 13, 30));
+    painter.circle_filled(
+        center + vec2(-1.4 * s, -1.5 * s),
+        core_r * 0.62,
+        Color32::from_rgb(50, 52, 128).gamma_multiply(0.65),
+    );
+    painter.circle_stroke(
+        center,
+        core_r,
+        Stroke::new(1.0 * s, p.accent_icon.gamma_multiply(0.6)),
+    );
+
+    // Front half of ring (passes in front of planet)
+    let front = ring_pts(0, 12);
+    painter.add(egui::Shape::line(
+        front.clone(),
+        Stroke::new(2.8 * s, violet.gamma_multiply(0.34)),
+    ));
+    painter.add(egui::Shape::line(
+        front,
+        Stroke::new(
+            1.4 * s,
+            cyan.lerp_to_gamma(Color32::from_rgb(244, 114, 182), 0.55),
+        ),
+    ));
+
+    // Central pulsar star sparkle
+    let star_r = 2.6 * s;
+    painter.line_segment(
+        [center + vec2(0.0, -star_r), center + vec2(0.0, star_r)],
+        Stroke::new(1.15 * s, Color32::WHITE),
+    );
+    painter.line_segment(
+        [center + vec2(-star_r, 0.0), center + vec2(star_r, 0.0)],
+        Stroke::new(1.15 * s, Color32::WHITE),
+    );
+    painter.circle_filled(center, 1.1 * s, Color32::WHITE);
+
+    // Signature upper-right star glint
+    let glint = center + vec2(7.6 * s, -7.2 * s);
+    painter.circle_filled(glint, 1.25 * s, Color32::from_rgb(240, 249, 255));
 }
 
 /// Embedded fonts (compiled into the binary; no OS font dependency).

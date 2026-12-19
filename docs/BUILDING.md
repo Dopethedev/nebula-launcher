@@ -10,14 +10,25 @@ cargo run --locked
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo deny check
 ```
 
-The launcher includes a built copy of the Fabric companion. After changing the companion, use Java 21 to rebuild it and update the bundled artifact before building the launcher.
+CI runs `cargo deny check` (using `deny.toml` for RustSec advisories, licenses, bans, and sources) alongside reproducible rebuild checks for both bundled Java JARs.
+
+The launcher bundles two prebuilt Java artifacts:
+- `companion/dist/nebula-companion-0.1.0.jar` — Fabric/Quilt `1.21.1` companion mod (LAN hosting + `F8` in-game social overlay).
+- `skin-agent/dist/nebula-skin-agent.jar` — lightweight Java agent for custom offline skins.
+
+After modifying either Java project, rebuild it deterministically with Java 21 (and `TZ=UTC` so CI byte-for-byte verification passes) before committing or building the launcher:
 
 ```sh
+# Fabric/Quilt companion
 cd companion
-./gradlew build
+TZ=UTC ./gradlew build --no-daemon
 cp build/libs/nebula-companion-0.1.0.jar dist/
+
+# Skin agent (from repo root)
+TZ=UTC ./skin-agent/build.sh
 ```
 
 ## Package a release build
@@ -35,6 +46,12 @@ For a clean Linux package smoke test, set `XDG_DATA_HOME` and `XDG_CONFIG_HOME` 
 
 ## Publish a release
 
-The [release workflow](../.github/workflows/release.yml) builds and publishes a GitHub Release when a matching version tag is pushed. Match the tag to `Cargo.toml` and review the changelog and QA checklist before pushing it. The workflow checks Ubuntu and Windows, packages both platforms, and attaches the installers and `SHA256SUMS.txt` to the release.
+The [release workflow](../.github/workflows/release.yml) builds and publishes a GitHub Release when a matching `vX.Y.Z` tag is pushed. Match the tag to `Cargo.toml` and review the changelog and QA checklist before pushing it. The workflow:
 
-The [website source](../website/index.html) uses versioned links for the public download packages. After a new stable release, update the version label and download links together, including the checksum link and the Linux installation commands. GitHub Pages serves the root of `gh-pages`, so website updates need to land there as well.
+1. Runs `fmt`, `clippy`, `test`, and release builds on Ubuntu and Windows.
+2. Runs `cargo deny check` and byte-for-byte reproducible rebuild checks for `nebula-skin-agent.jar` and `nebula-companion-0.1.0.jar`.
+3. Packages Linux (`.deb`, `.AppImage`) and Windows (NSIS `.exe`) installers, generates SHA-256 checksums, and attaches Sigstore build provenance attestations (`actions/attest-build-provenance@v2`).
+4. Optionally signs the Windows installer with Authenticode `signtool` when `WINDOWS_CERT_PFX` and `WINDOWS_CERT_PASSWORD` repository secrets are configured.
+5. Combines `SHA256SUMS.txt`, signs it with Ed25519 via OpenSSL when `NEBULA_UPDATE_SIGNING_KEY` is configured (verified against the embedded official public key in `src/update.rs` or `NEBULA_UPDATE_PUBKEY`), and publishes the installers, `SHA256SUMS.txt`, and `SHA256SUMS.txt.sig` to the GitHub Release.
+
+The [website source](../website/index.html) uses versioned links for the public download packages. After a new stable release, update the version label and download links together (including the checksum link and Linux installation commands) and push to `main`. The [pages workflow](../.github/workflows/pages.yml) automatically deploys `website/` to the `gh-pages` branch.

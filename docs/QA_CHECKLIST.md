@@ -1,6 +1,8 @@
-# Nebula Launcher — QA Checklist (Phase 8)
+# Nebula Launcher — QA Checklist
 
-Candidate version from `Cargo.toml` (`0.1.4`). Run on **Windows 10, Windows 11, and Linux** and record each result with notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
+Current candidate version from `Cargo.toml` (`0.1.16`). Run on **Windows 10, Windows 11, and Linux** and record each result with notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
+
+> Sections A–J retain the baseline checklist and `v0.1.4-rc.1` verification record; Section K covers features and security hardening added in `v0.1.5–v0.1.15`.
 
 **Disclaimer:** Nebula is not an official Minecraft product and is not approved by or associated with Mojang or Microsoft. No Mojang/Microsoft logos or assets. Minecraft game files are downloaded at runtime from Mojang only, never bundled.
 
@@ -40,7 +42,7 @@ Candidate version from `Cargo.toml` (`0.1.4`). Run on **Windows 10, Windows 11, 
 - [ ] `.mrpack` local + **Modrinth modpack**; required deps; **per-pack saves/mods/settings**; `Pack::profile`; `game-files`; `active_pack`; **Installed→Select for Play→Play after restart**; **switch back Vanilla**; no partial. Real `install_pack` + isolated tested; **real GUI selected-pack launch + restart + switch-back + Friends-after-pack not run**. CurseForge/other loaders excluded. 
 
 ## F. Worlds / private worlds
-- [ ] Open single-player → LAN; **Fabric + Companion**; host; `.nebula-lan-port`; `setOnlineMode(false)`; `nebula1:` invite; **`name=mc_username` exact**; `worlds::revoke`/`stop_sharing`; Stop. **two-instance local E2E**; `companion/dist/nebula-companion-0.1.0.jar`. `world_name` not tracked; `worlds.status "Hosting a private world"`. 
+- [ ] Open single-player → LAN; **Fabric/Quilt + Companion** (or game-log LAN detection); host; `.nebula-lan-port`; `setOnlineMode(false)`; `nebula1:` invite; **`name=mc_username` exact**; `worlds::revoke`/`stop_sharing`; Stop. **two-instance local E2E**; `companion/dist/nebula-companion-0.1.0.jar`. Real `world_name` is passed in friend invites (see quick-actions check below). 
 - [ ] `worlds` saved worlds; real saves untouched. `nebula1` username caveat. 
 - [ ] **Quick actions:** **Share World** + **Join Invite** on **Play** and **Friends**; world name + invited username + connection status (`Direct`/`Relayed`/`Disconnected`); recovery hints for **username mismatch**, **revoked invite**, **host stopped sharing**; pasted `nebula1:` code path; friend **WorldInvite** path.
 - [ ] **Installed library** (Play): card per setup w/ artwork, MC version, loader, **Play**, **favorite**, **per-setup RAM** (GB, 0.5 step, min 2, ~75% max, stored MB, recommended 4 GB, applied at launch incl. packs), **Saves** + **Logs**; isolation intact.
@@ -64,8 +66,8 @@ Candidate version from `Cargo.toml` (`0.1.4`). Run on **Windows 10, Windows 11, 
 - [ ] Run Friends requests, presence, launcher chat, and **Invite to my world** between two GUI instances on separate internet connections. Automated coverage exists in `two_instances_add_friend_chat_and_world_invite`. Section F records gameplay and code sharing through **Saved world addresses**.
 - [ ] No `microsoft_login` requirement; offline. 
 
-## H. Updates (Phase 7)
-- [ ] `check_for_updates`; GitHub Releases `latest`; `vX.Y.Z`; **Update available** + notes + Download; **SHA-256 verify `SHA256SUMS.txt`; no silent install**; offline non-fatal; `microsoft_login` unaffected. 
+## H. Updates (Phase 7 + signing)
+- [ ] `check_for_updates`; GitHub Releases `latest`; `vX.Y.Z`; **Update available** + notes + Download + **Launch update**; **HTTPS GitHub-only URL/redirect enforcement**, anti-downgrade check, **SHA-256 verify `SHA256SUMS.txt`**, and **Ed25519 signature verify `SHA256SUMS.txt.sig`** (embedded official public key / `NEBULA_UPDATE_PUBKEY`); **no silent install**; offline non-fatal; `microsoft_login` unaffected. 
 
 ## I. Uninstall + reset
 - [ ] Windows NSIS uninstaller / `apt remove` / AppImage delete. **Reset launcher**. Delete data folder → fresh first-run. No secrets in data; keychain only (`microsoft_login`); no plaintext tokens. Real saves `.minecraft` not removed. `logs`. 
@@ -76,6 +78,17 @@ Candidate version from `Cargo.toml` (`0.1.4`). Run on **Windows 10, Windows 11, 
 - [ ] Real `microsoft_login` `microsoft_login=["dep:keyring"]` + Azure + owned MC + two internet. 
 - [x] v0.1.3 release CI passed on `windows-latest` and `ubuntu-latest` and published the packages.
 - [ ] Pixel layout; can't image-input. 
+
+## K. Features & Security Hardening (`v0.1.5–v0.1.15`)
+- [ ] **Asset root & launch args (`v0.1.5`):** `${assets_root}` resolves properly; Minecraft 1.21.1 loads sounds, music, and icons (`17.json`).
+- [ ] **Invites tab & notifications (`v0.1.6`):** dedicated Invites tab, sidebar live-invite badge, Play-rail Invite box, 12s clickable toast, revoked/offline invite pruning (`WorldInviteRevoked`).
+- [ ] **Custom offline skins & profile switcher (`v0.1.7–v0.1.8`):** local loopback `SkinServer` + `nebula-skin-agent.jar` renders `64×64`/`64×32` Classic/Slim skins; P2P friend skin sync (`FriendMsg::ProfileSkin`); header/sidebar profile switcher updates skin server & broadcasts to friends; DNS-rebinding/CSRF protection (`Host`/`Origin`/`Referer` checks + ephemeral URL token).
+- [ ] **All-version / all-loader `.mrpack`, mod management & LAN auto-host (`v0.1.7`, `v0.1.9`, `v0.1.11`):** **All Minecraft versions** toggle installs Vanilla/Fabric/Quilt/Forge/NeoForge `.mrpack` packs; enable/disable (`.disabled`), remove, check/apply updates; `.mrpack` export; 1-click `.mrpack` updater preserving saves/logs/settings; Quilt `1.21.1` companion support; game-log `"Local game hosted on port ..."` detection & Auto-host.
+- [ ] **Host controls & P2P auto-sync (`v0.1.9–v0.1.12`):** live guest list (route/RTT/duration), **Kick**, **Lock/Unlock world**, **Install & Join** / **Sync & Join** auto-syncing host mods; explicit confirmation prompt before downloading unverified custom local `.jar` mods over Iroh; rate limiting & stream/connection caps.
+- [ ] **In-game Social Overlay & IPC auth (`v0.1.11`, `v0.1.14`):** `F8`, Pause & Title Screen **Nebula Social** panel and HUD notifications in Fabric/Quilt `1.21.1`; fresh 256-bit `NEBULA_OVERLAY_TOKEN` passed via child env var; `.nebula-overlay` symlink rejection & constant-time token verification.
+- [ ] **Data packs, mod cache, backups, `mclo.gs`, wrappers (`v0.1.11`):** per-world data packs manager; SHA-512 hardlink `mod-cache` + space-saved stats + **Clear cache**; zip world save backup/atomic restore/delete with zip-slip & symlink guards; `mclo.gs` upload with token redaction; per-instance/global wrapper command (e.g., `gamemoderun`, `mangohud`).
+- [ ] **Cosmic opening animation (`v0.1.15`):** 2.25s splash plays while `FriendsService::start` runs off the UI thread; click/`Space`/`Enter`/`Esc` skip; `reduce_motion` auto-skip; **Show opening animation on startup** & **Replay intro** under **Settings → Appearance**.
+- [ ] **Supply-chain & CI gates (`v0.1.13–v0.1.14`):** `cargo deny check`, byte-for-byte reproducible rebuild verification for `nebula-skin-agent.jar` and `nebula-companion-0.1.0.jar`, Sigstore build provenance attestations, and optional Authenticode signing hook (`WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD`).
 
 ## Honest notes
 - Earlier QA covered `fmt`, `test`, `clippy`, debug and release builds, Linux AppImage launch, and launch from an extracted `.deb`. Windows GUI, update installation, Microsoft sign-in, and installation via `dpkg` still need manual verification.

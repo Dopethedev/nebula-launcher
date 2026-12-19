@@ -12,15 +12,16 @@ no Linux-only shells). You build a Windows `.exe` **on Windows** (or via CI).
 2. ```powershell
    rustup target add x86_64-pc-windows-msvc
    ```
-3. ```powershell
+3. To build the NSIS installer (`dist\Nebula-Setup-<version>-x64.exe`, requires `cargo-packager` and NSIS):
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+   ```
+   Or build a portable `.zip` (`dist\Nebula-Launcher-*-windows-x86_64.zip`):
+   ```powershell
    powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
    ```
-   or double-click `scripts/build-windows.bat`, or:
-   ```powershell
-   cargo build --release --locked --target x86_64-pc-windows-msvc
-   ```
-4. Result: `target\release\nebula-launcher.exe` (or `dist\Nebula-Launcher-*-windows-x86_64.zip`).
-   Run `nebula-launcher.exe`, or `Nebula Launcher.bat`. No admin needed; data in `%APPDATA%`.
+   (or double-click `scripts/build-windows.bat`, or run `cargo build --release --locked --target x86_64-pc-windows-msvc`).
+4. Run `Nebula-Setup-<version>-x64.exe` (installs per-user with Start Menu/Desktop shortcuts and uninstaller) or `target\release\nebula-launcher.exe` / `Nebula Launcher.bat`. No admin needed; data is stored in `%APPDATA%\nebulalauncher`.
 
 Checks (same as Linux): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`,
 `cargo test --locked`, `cargo build --release --locked`.
@@ -38,9 +39,9 @@ Prefer building on Windows / CI.
 
 ## Playing on Windows
 
-- Minecraft **Java 1.21.1** + Nebula downloads **Java 21** itself; no separate Java needed.
-- WebView not used; native window. Offline usernames; serverless Friends (Iroh) need internet
+- Defaults to Minecraft **Java 1.21.1** (and supports other versions/loaders via `.mrpack` modpacks). Nebula downloads **Java 21** automatically; no separate Java needed.
+- WebView not used; native window. Offline usernames and custom skins work locally; serverless Friends (Iroh) need internet
   + **two internet connections** for a real cross-network test; Prism Launcher optional
   (`prismlauncher.exe`). Your real Minecraft saves are kept separate.
-- **Not code-signed**; SmartScreen may warn "unknown publisher" → *More info → Run anyway*.
-  No auto-update. Not tested on every Windows version/GPU here.
+- **Code signing:** Release CI includes an optional Authenticode `signtool` hook (`WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD`). When no certificate is configured, Windows SmartScreen may warn "unknown publisher" → *More info → Run anyway*.
+- **Updates:** Checks GitHub Releases in-app and verifies `SHA256SUMS.txt` plus Ed25519 signature (`SHA256SUMS.txt.sig`) before offering a one-click **Launch update** button (never updates silently). Not tested on every Windows version/GPU here.

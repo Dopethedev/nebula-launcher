@@ -5,6 +5,17 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.16] - 2026-12-19
+
+### Added
+- **One-Click Low-End / Performance Preset** (`src/content/modrinth.rs`, `src/content/mod.rs`, `src/offline.rs`, `src/instances.rs`, `src/mods_page.rs`, `src/main.rs`): added a **Low-End preset** button in **Mods & Modpacks → Mods** that installs Sodium (`AANobbMI`), Lithium (`gvQqBUqZ`), FerriteCore (`uXXizFIs`), Entity Culling (`NNAgCjsB`), and ImmediatelyFast (`5ZwdcRci`) via the SHA-512 cache (skipping unavailable mods and preserving existing different versions), tunes `options.txt` atomically while keeping unrelated keys/keybinds, and enables tuned low-overhead G1GC flags (`low_end_mode`, also toggleable under **Settings → Offline**, skipped when custom GC flags are supplied).
+- **New Nebula & Space Logo** (`assets/app-icon.svg`, `assets/app-icon.png`, `assets/app-icon.ico`, `assets/icons/`, `website/assets/app-icon.svg`, `src/theme.rs`): replaced the flat circle icon with a layered space/nebula vector emblem featuring blue/violet/magenta clouds, starfield, seamless tilted accretion ring, shadowed planet core, central pulsar star, and glass bevel rim, plus matching in-app `theme::mark` / `mark_with_palette`.
+
+### Changed
+- **UI Polish, Smooth Animations & Repaint Optimizations** (`src/theme.rs`, `src/background.rs`, `src/splash.rs`, `src/dashboard.rs`, `src/main.rs`): cached `apply_visuals()` when theme/accent/`reduce_motion` are unchanged; stopped permanent 500 ms idle toast wakeups when no toasts are visible; reduced splash polling from 8 ms to 16 ms (~60 FPS); added frosted-glass top specular hairlines and hover tonal elevation on cards; added smooth 0.18s cubic ease-out page fade/settle transitions and lerped nav icon/label/pill states; smoothed Play banner star twinkle and status-bar dot pulse to 33 ms (~30 FPS) with subtle drifting nebula glow wisps; removed unused `BACKGROUND` constant.
+- **Website Download Links** (`website/index.html`): updated download links, checksum link, release notes link, and copy snippets to `v0.1.16`.
+- **Repository & Documentation Cleanup**: removed tracked `dist/` binaries, scratch screenshots, unused `website/images/` duplicates, and leftover `v0.1.0` `website/downloads/` binaries; split `NOTICE` out from `LICENSE`; moved scripts to `scripts/` and guides to `docs/`; rewrote `README.md`; replaced identical stale `docs/screenshots/*.png` captures; updated `BUILDING.md`/`WINDOWS.md`/`QA_CHECKLIST.md`/`AUDIT.md`/`RELEASE_PROGRESS.md`; and refreshed `THIRD_PARTY_LICENSES`.
+
 ## [0.1.15] - 2026-12-11
 
 ### Added
@@ -159,7 +170,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Website contrast**: Verified #6D4AE0 button fills with #fff text maintain ≥4.5:1 contrast; #8B6CF0 used for links/icons/outlines as specified.
 - **Path traversal**: Added canonicalization and `..` rejection in `download_files` to prevent directory escape.
 - **Chat message size**: Added 4KB max limit with graceful rejection of oversized messages.
-- **Unused dependency**: Removed `sha1_smol` from `Cargo.toml`.
+- **`sha1_smol` note:** Earlier changelog notes listed `sha1_smol` as removed, but it remains in `Cargo.toml` and is used in `src/setup/download.rs` for SHA-1 verification.
 - **Dead UI code**: Removed non-functional Microsoft sign-in UI from settings page (kept feature gate).
 
 ### Changed

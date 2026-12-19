@@ -20,9 +20,10 @@ pub use cache::{CacheStats, cache_stats, clear_cache, default_cache_root};
 pub use modrinth::{
     InstalledEntry, Kind, ModUpdate, PAGE_SIZE, Project, ProjectDetails, SearchResults,
     Target as ModrinthTarget, apply_mod_updates, check_mod_updates, compatible_versions_for,
-    import_file_content_local, import_mod, install_content_for, installed_entries,
-    installed_mod_entries, installed_mods, installed_worlds, load_project_artwork, project_details,
-    remove_installed_file, search_for, toggle_installed_file,
+    import_file_content_local, import_mod, install_content_for, install_low_end_preset_for,
+    installed_entries, installed_mod_entries, installed_mods, installed_worlds,
+    load_project_artwork, project_details, remove_installed_file, search_for,
+    toggle_installed_file,
 };
 pub use pack::{
     Pack, PackSource, PackUpdate, check_pack_updates, default_mrpack_filename, export_mrpack,

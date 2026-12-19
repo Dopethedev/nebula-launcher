@@ -141,7 +141,7 @@ impl SplashScreen {
 
         let rect = ctx.content_rect();
         if rect.width() <= 1.0 || rect.height() <= 1.0 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
             return;
         }
 
@@ -173,7 +173,7 @@ impl SplashScreen {
         }
 
         if !self.finished {
-            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 

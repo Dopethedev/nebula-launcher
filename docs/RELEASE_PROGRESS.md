@@ -1,4 +1,6 @@
-# Nebula Launcher — Release Progress
+# Nebula Launcher — Release Progress (Historical `v0.1.0` Log)
+
+> **Archived `v0.1.0` implementation log.** Kept for historical context only. Many details below are superseded at `v0.1.15` (for example: current builds embed `Inter` / `JetBrains Mono` fonts and `hero-solar-flare.jpg`, run `cargo-deny` + reproducible JAR checks in GitHub Actions, sign releases with Ed25519 + Sigstore provenance, and auto-deploy `website/` to `gh-pages`). See [CHANGELOG.md](../CHANGELOG.md) and [BUILDING.md](BUILDING.md) for current state.
 
 Phased plan from the user; one phase at a time. After each phase run
 `cargo fmt --check`, `cargo test --locked`, `cargo clippy --locked --all-targets -- -D warnings`,

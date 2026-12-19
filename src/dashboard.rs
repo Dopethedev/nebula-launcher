@@ -51,14 +51,22 @@ impl Nebula {
                 response.hovered() || response.has_focus(),
                 ui.style().animation_time,
             );
+            let active_t = ui.ctx().animate_bool_with_time(
+                ui.make_persistent_id(("nav_active", page.label())),
+                selected,
+                ui.style().animation_time,
+            );
+            if active_t > 0.01 {
+                painter.rect_filled(rect, 10, p.elevated.gamma_multiply(active_t));
+            }
             if selected {
-                painter.rect_filled(rect, 10, p.elevated);
                 active_center_y = Some(rect.center().y);
                 active_left = rect.left();
             } else if hover_t > 0.01 {
                 painter.rect_filled(rect, 10, p.elevated.gamma_multiply(0.55 * hover_t));
             }
-            let color = if selected { p.accent_icon } else { p.muted };
+            let tint = active_t.max(hover_t * 0.65);
+            let color = p.muted.lerp_to_gamma(p.accent_icon, tint);
             theme::icon(
                 painter,
                 egui::pos2(rect.left() + 18.0, rect.center().y),
@@ -75,7 +83,7 @@ impl Nebula {
                 egui::Align2::LEFT_CENTER,
                 page.label(),
                 font_id,
-                if selected { p.text } else { p.muted },
+                p.muted.lerp_to_gamma(p.text, active_t.max(hover_t * 0.7)),
             );
             if page == Page::Invites && !self.live_invites.is_empty() {
                 let count = self.live_invites.len().to_string();
@@ -350,7 +358,7 @@ impl Nebula {
             let pulse =
                 if (progress.is_some() || self.child.is_some()) && !self.profile.reduce_motion {
                     let t = ui.ctx().input(|i| i.time) as f32;
-                    ui.ctx().request_repaint_after(Duration::from_millis(90));
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
                     0.55 + 0.45 * (t * 4.0).sin()
                 } else {
                     1.0

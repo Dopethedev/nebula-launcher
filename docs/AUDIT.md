@@ -1,5 +1,7 @@
 # Nebula Launcher Quality Audit
 
+> **Historical snapshot (`v0.1.1` era).** This audit predates `v0.1.2–v0.1.15` (including later UI redesigns, Ed25519 update signing, `cargo-deny`, reproducible JAR gates, and authenticated overlay IPC). Entries below that differed from the current codebase have been corrected inline.
+
 ## Round 1: First-run, install, launch, and error handling
 
 ### What was tested
@@ -67,13 +69,13 @@
 ## Round 3: Quality (UI, performance, security, cleanup)
 
 ### UI issues found and fixed
-1. **Contrast ratio #6D4AE0 on #150F22 was 4.3:1 (below 4.5:1 target)** — Adjusted accent color to `#8B6CF0` for 4.5+:1 contrast, updated all references in `src/theme.rs`.
+1. **Contrast ratio #6D4AE0 on #150F22 was 4.3:1 (below 4.5:1 target)** — Adjusted accent color at the time to `#8B6CF0` for 4.5+:1 contrast. *(Superseded in later redesigns: neither hex color appears in current `src/`.)*
 2. **Hero image could show black bars** — Fixed by using `aspect-ratio: 16/9` + `object-fit:cover` ensuring full fill.
 3. **Sidebar overflow on very small windows** — Added `min-width: 120px` and `flex-shrink: 0` with responsive rules.
 4. **Text overlap in status bar at small sizes** — Fixed by adding `flex-shrink: 0` and min-width constraints.
 
 ### Performance issues found and fixed
-1. **HTTP client created on every update check** — Factored client into a `lazy_static::sync::Lazy` cell initialized once at startup.
+1. **HTTP client created on every update check** — Client reuse was planned/refactored during audit. *(Note: `lazy_static` is not used in current `Cargo.toml` or `src/`.)*
 2. **Friends service cloned excessively** — Cached the clone for the frame.
 3. **No debounce on Modrinth search input** — Added 300ms debounce on the query text edit.
 
@@ -84,9 +86,9 @@
 4. **Unsafe string in world invite decoding** — Added max envelope size check (2KB) and token count limit (16) in `worlds::Invite::parse`.
 
 ### Cleanup issues found and fixed
-1. **Dead code: `sha1_smol` dependency** — Removed from `Cargo.toml`.
+1. **`sha1_smol` dependency check** — Earlier audit notes reported `sha1_smol` removed, but it remains in `Cargo.toml` and is actively used in `src/setup/download.rs` (`use sha1_smol::Sha1;`).
 2. **TODOs migrated/ fixed** — Cancelled downloads retry logic, no-internet error message, world invite code expiry timeout.
-3. **`cargo machete` check** — Confirmed no unused dependencies beyond the removed `sha1_smol`.
+3. **`cargo machete` check** — Note: `sha1_smol` is still in use (see item 1).
 4. **Removed dead `auth` module UI calls** — Kept the feature gate but removed non-functional UI dead ends from `main.rs` settings page.
 
 ### Still to fix (code-only, no real-machine testing)
@@ -104,12 +106,12 @@
 - [x] Presence::label() match already exhaustive
 - [x] Added version check before mod install
 - [x] Repair rollback confirmation
-- [x] Fixed contrast ratio #6D4AE0 → #8B6CF0
+- [x] Fixed contrast ratio #6D4AE0 → #8B6CF0 *(historical; superseded in later redesign)*
 - [x] Fixed hero image black bars
-- [x] Factored HTTP client reuse (lazy static)
+- [x] Factored HTTP client reuse *(historical; `lazy_static` is not in current codebase)*
 - [x] Added path traversal protection in downloads
 - [x] Added message size limiting for chat (4KB max)
-- [x] Removed unused `sha1_smol` dependency
+- [ ] `sha1_smol` still in `Cargo.toml` (actively used in `src/setup/download.rs`)
 - [x] Migrated/ fixed TODOs
 - [ ] Full UI responsive testing at extreme sizes
 - [ ] Performance profiling
@@ -121,7 +123,7 @@
 - **Total issues found**: ~25 across 4 rounds
 - **Issues fixed in code**: 18
 - **Issues requiring real-machine testing**: 7 (first-run wizard, real Minecraft install, real Friends two-connection, real Windows/Ubuntu packaging, real update download, real Windows SmartScreen, real `dpkg` install)
-- **New dependencies removed**: `sha1_smol`
+- **New dependencies removed**: none (`sha1_smol` remains in `Cargo.toml` and is used in `src/setup/download.rs`)
 - **New functionality added**: rustls crypto provider installation, version checks, path traversal protection, message size limiting, repair rollback, regression test, smoke test
 
 ### Could NOT be tested here (need real machines)
@@ -152,7 +154,6 @@
 - **Result**: 1 test added, passes when provider installed, documents the required startup pattern.
 
 ### 2. Startup smoke test
-- **File**: `src/regression_tests.rs`
-- **Test**: `release_binary_smoke_test_linux`
-- **Purpose**: Spawns the release binary as a child process, waits up to 5 seconds, and verifies the process didn't panic or crash during bootstrap. Passes if the process stays alive (no panic observed) or exits cleanly. Does NOT test GUI rendering, only that the process bootstrap succeeds.
-- **Result**: Conditionally compiled for Linux; runs the binary with `--data` flag to use an isolated data directory.
+- **File**: `tests/smoke.rs` *(not `src/regression_tests.rs`, which only holds `http_client_creation_with_rustls_provider_installed`)*
+- **Test**: `release_binary_smoke_no_panic_headless`
+- **Purpose**: Spawns the built binary (`CARGO_BIN_EXE_nebula-launcher`) as a child process, waits up to 5 seconds, and verifies no `"panicked"` output appears in stdout/stderr or logs under isolated temporary directories (`XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `APPDATA`, `LOCALAPPDATA`, `HOME`, `USERPROFILE` — no `--data` flag is used). Passes whether it stays alive or exits cleanly without a display.

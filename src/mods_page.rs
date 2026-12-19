@@ -70,6 +70,7 @@ impl Tab {
 pub enum Action {
     SetupFabric,
     SelectPack(Option<String>),
+    EnableLowEndMode,
 }
 
 enum Completion {
@@ -459,6 +460,27 @@ impl ModsPage {
                                 .clicked()
                             {
                                 self.pick(runtime, Kind::Mod);
+                            }
+                            if ui
+                                .add_enabled(can_install, primary_button("Low-End preset"))
+                                .on_hover_text(
+                                    "Installs Sodium, Lithium, FerriteCore, Entity Culling, and ImmediatelyFast (skipping any unavailable for this loader), tunes options.txt, and enables low-end G1GC flags.",
+                                )
+                                .clicked()
+                                && let Some(game_dir) = game
+                            {
+                                let target_owned = target.clone();
+                                let game_owned = game_dir.to_owned();
+                                self.start(runtime, move |report| async move {
+                                    content::install_low_end_preset_for(
+                                        target_owned,
+                                        game_owned,
+                                        report,
+                                    )
+                                    .await
+                                    .map(Completion::Imported)
+                                });
+                                action = Some(Action::EnableLowEndMode);
                             }
                             ui.label(
                                 RichText::new("Supported: Fabric .jar")

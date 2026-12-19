@@ -126,6 +126,7 @@ impl InstanceConfig {
             } else {
                 base.jvm_args.clone()
             },
+            low_end_mode: base.low_end_mode,
             wrapper_command: if !self.wrapper_command.trim().is_empty() {
                 self.wrapper_command.clone()
             } else {

@@ -1019,6 +1019,198 @@ async fn install_chosen(
     })
 }
 
+/// Verified Modrinth project IDs for Nebula's one-click Low-End / Performance preset.
+pub const LOW_END_MODS: &[(&str, &str)] = &[
+    ("Sodium", "AANobbMI"),
+    ("Lithium", "gvQqBUqZ"),
+    ("FerriteCore", "uXXizFIs"),
+    ("Entity Culling", "NNAgCjsB"),
+    ("ImmediatelyFast", "5ZwdcRci"),
+];
+
+const LOW_END_GAME_OPTIONS: &[(&str, &str)] = &[
+    ("renderDistance", "6"),
+    ("simulationDistance", "5"),
+    ("entityDistanceScaling", "0.75"),
+    ("particles", "1"),
+    ("graphicsMode", "0"),
+    ("renderClouds", "\"fast\""),
+    ("mipmapLevels", "2"),
+    ("biomeBlendRadius", "1"),
+    ("entityShadows", "false"),
+    ("maxFps", "120"),
+];
+
+/// Update `options.txt` inside `game` with low-end friendly defaults while preserving
+/// unrelated settings (keybinds, audio, language, etc.).
+pub fn apply_low_end_game_options(game: &Path) -> Result<()> {
+    fs::create_dir_all(game)?;
+    let path = game.join("options.txt");
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let line_ending = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut updated = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in existing.lines() {
+        if let Some((key, _)) = line.split_once(':')
+            && let Some((_, value)) = LOW_END_GAME_OPTIONS.iter().find(|(k, _)| *k == key)
+        {
+            if seen.insert(key) {
+                updated.push(format!("{key}:{value}"));
+            }
+            continue;
+        }
+        updated.push(line.to_owned());
+    }
+    for (key, value) in LOW_END_GAME_OPTIONS {
+        if !seen.contains(key) {
+            updated.push(format!("{key}:{value}"));
+        }
+    }
+    let mut out = updated.join(line_ending);
+    out.push_str(line_ending);
+    crate::setup::write_atomic(&path, out.as_bytes())?;
+    Ok(())
+}
+
+/// Install Nebula's verified Low-End / Performance Modrinth mod bundle and apply
+/// low-end `options.txt` defaults for a modded instance.
+pub async fn install_low_end_preset_for(
+    target: Target,
+    game: PathBuf,
+    progress: watch::Sender<Progress>,
+) -> Result<String> {
+    ensure!(
+        target.loader.is_modded(),
+        "Low-End preset requires a modded instance (Fabric, Quilt, Forge, or NeoForge)."
+    );
+    let client = client()?;
+    let directory = game.join("mods");
+    let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
+    fs::create_dir_all(&directory)?;
+    let mut index = installed_index(&game)?;
+    index.retain(|_, entry| {
+        portable_name(&entry.filename) && directory.join(&entry.filename).is_file()
+    });
+
+    let mut chosen = Vec::new();
+    let mut skipped = Vec::new();
+    for (idx, (title, id)) in LOW_END_MODS.iter().enumerate() {
+        progress.send_replace(Progress {
+            label: "Checking performance mods",
+            done: idx,
+            total: LOW_END_MODS.len(),
+        });
+        if index.contains_key(*id) {
+            continue;
+        }
+        match best_release_for(&client, id, Kind::Mod, &target).await {
+            Ok(release) => chosen.push(release),
+            Err(_) => skipped.push(*title),
+        }
+    }
+
+    let mut installed_count = 0usize;
+    let mut kept_existing = 0usize;
+    if !chosen.is_empty() {
+        let releases = resolve_mods_for(&client, chosen, BTreeSet::new(), &index, &target).await?;
+        let staging = tempfile::tempdir_in(&game)?;
+        let mut incoming = BTreeMap::new();
+        for release in releases.into_values() {
+            if let Some(installed) = index.get(&release.project_id) {
+                if installed.version != release.id {
+                    kept_existing += 1;
+                }
+                continue;
+            }
+            let file = release.file(Kind::Mod)?;
+            let name = &file.filename;
+            ensure!(
+                name != COMPANION_NAME,
+                "A performance mod uses Nebula's reserved companion filename."
+            );
+            if directory.join(name).exists() {
+                if !file_matches(&directory.join(name), &file.hashes)? {
+                    kept_existing += 1;
+                    continue;
+                }
+            } else {
+                ensure!(
+                    incoming.insert(name.clone(), file.clone()).is_none(),
+                    "Two performance mods use the same filename."
+                );
+            }
+            index.insert(
+                release.project_id.clone(),
+                InstalledMod {
+                    version: release.id.clone(),
+                    filename: name.clone(),
+                },
+            );
+        }
+
+        installed_count = incoming.len();
+        for (done, (name, file)) in incoming.iter().enumerate() {
+            progress.send_replace(Progress {
+                label: "Downloading performance mods",
+                done,
+                total: installed_count,
+            });
+            file.download(&client, &staging.path().join(name)).await?;
+        }
+
+        let json = serde_json::to_vec_pretty(&index)?;
+        let mut committed = Vec::new();
+        let result = (|| -> Result<()> {
+            for name in incoming.keys() {
+                let destination = directory.join(name);
+                fs::hard_link(staging.path().join(name), &destination)
+                    .with_context(|| format!("Could not add {name} to the mods folder."))?;
+                committed.push(destination);
+            }
+            crate::setup::write_atomic(&game.join(MOD_INDEX), &json)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            for path in committed {
+                let _ = fs::remove_file(path);
+            }
+        }
+        result?;
+    } else if skipped.len() == LOW_END_MODS.len() {
+        bail!(
+            "No Low-End preset mods are available for {} {}.",
+            target.loader.label(),
+            target.mc_version
+        );
+    }
+
+    progress.send_replace(Progress::phase("Applying low-end game options"));
+    apply_low_end_game_options(&game)?;
+
+    let mut details = Vec::new();
+    if installed_count > 0 {
+        details.push(format!("installed {installed_count} mod(s)"));
+    } else {
+        details.push("mods already up to date".to_owned());
+    }
+    if kept_existing > 0 {
+        details.push(format!("kept {kept_existing} existing version(s)"));
+    }
+    if !skipped.is_empty() {
+        details.push(format!("skipped unavailable: {}", skipped.join(", ")));
+    }
+    details.push("tuned options.txt & G1GC flags".to_owned());
+    Ok(format!("Low-End preset applied ({}).", details.join(", ")))
+}
+
 pub(super) fn file_matches(path: &Path, hashes: &Hashes) -> Result<bool> {
     use sha2::Sha512;
 
@@ -1209,6 +1401,39 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].current_filename, "old.jar");
         assert_eq!(updates[0].new_version_number, "2.0.0");
+    }
+
+    #[test]
+    fn low_end_mod_ids_are_valid() {
+        for (title, id) in LOW_END_MODS {
+            assert!(
+                project_id(id).is_ok(),
+                "invalid Modrinth ID for {title}: {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn low_end_game_options_create_and_preserve_unrelated_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        apply_low_end_game_options(dir.path()).unwrap();
+        let first = fs::read_to_string(dir.path().join("options.txt")).unwrap();
+        assert!(first.contains("renderDistance:6\n"));
+        assert!(first.contains("simulationDistance:5\n"));
+        assert!(first.contains("renderClouds:\"fast\"\n"));
+        assert!(first.contains("entityShadows:false\n"));
+
+        fs::write(
+            dir.path().join("options.txt"),
+            "lang:en_us\nrenderDistance:20\nkey_key.jump:key.keyboard.space\nrenderDistance:18\n",
+        )
+        .unwrap();
+        apply_low_end_game_options(dir.path()).unwrap();
+        let second = fs::read_to_string(dir.path().join("options.txt")).unwrap();
+        assert!(second.contains("lang:en_us\n"));
+        assert!(second.contains("key_key.jump:key.keyboard.space\n"));
+        assert_eq!(second.matches("renderDistance:").count(), 1);
+        assert!(second.contains("renderDistance:6\n"));
     }
 }
 

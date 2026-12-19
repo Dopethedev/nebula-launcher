@@ -4,7 +4,7 @@
 
 # Nebula Launcher
 
-**A fast, open-source Minecraft Java 1.21.1 launcher for Linux and Windows — with offline profiles, Fabric mods, and private world invites.**
+**A fast, open-source Minecraft: Java Edition launcher for Linux and Windows — with offline profiles, custom skins, Modrinth modpacks, and private P2P world invites.**
 
 <p>
   <a href="https://github.com/Dopethedev/nebula-launcher/releases/latest"><img src="https://img.shields.io/github/v/release/Dopethedev/nebula-launcher?style=for-the-badge&color=4fe3ff&labelColor=0d1117" alt="Latest Release" /></a>
@@ -36,13 +36,13 @@ Get the latest installer from the **[Releases page](https://github.com/Dopethede
 
 ## Features
 
-- **Simple setup:** Downloads Minecraft 1.21.1 and Java 21 automatically, with file verification and one-click repair.
-- **Offline profiles:** Play with an offline username — no sign-in required. (Optional Microsoft login is off by default.)
-- **Private world invites:** Share your single-player LAN world with friends over an encrypted peer-to-peer connection (powered by Iroh), with automatic relay fallback if direct connection is blocked.
-- **Built-in Modrinth browser:** Search and install Fabric mods and modpacks with screenshots, versions, and automatic dependency handling.
-- **Isolated setups:** Each modpack or installation keeps its own worlds, mods, settings, and RAM limit so your existing `.minecraft` folder is never touched.
-- **Shareable mod setups:** Export and import lightweight `.nebula-setup` files to sync mod lists with friends (with one-click rollback if anything goes wrong).
-- **Import existing installs:** Bring in worlds, mods, resource packs, and shaders from `~/.minecraft` or Prism Launcher.
+- **Simple setup:** Downloads Minecraft (1.21.1 by default, plus any version via `.mrpack` modpacks) and Java 21 automatically, with file verification and one-click repair.
+- **Offline profiles & custom skins:** Create and switch between multiple offline profiles — no sign-in required. Render custom `64×64` / `64×32` PNG skins (Classic or Slim) in-game and sync them with friends over P2P. (Optional Microsoft login is off by default.)
+- **Private world invites & in-game overlay:** Share your single-player LAN world with friends over an encrypted peer-to-peer connection (powered by Iroh) with automatic relay fallback, host controls (Kick, Lock/Unlock), and an **`F8` Nebula Social** overlay in Fabric/Quilt `1.21.1`.
+- **Built-in Modrinth browser & data packs:** Search and install mods and `.mrpack` modpacks across Vanilla, Fabric, Quilt, Forge, and NeoForge, manage per-world data packs, check/apply updates, and export `.mrpack` packs.
+- **Isolated setups & shared mod cache:** Each modpack or installation keeps its own worlds, mods, settings, RAM limit, and optional wrapper command (e.g. `gamemoderun`, `mangohud`) so your existing `.minecraft` folder is never touched. Shared Modrinth JARs are hardlinked from a SHA-512 cache to save disk space.
+- **World backups & setup sharing:** Create/restore zip backups of `saves/<world>`, upload redacted logs to `mclo.gs`, and export/import lightweight `.nebula-setup` manifests (or auto-sync host mods when joining a friend's invite, with confirmation for custom JARs and rollback on failure).
+- **Verified updates & polish:** Checks GitHub Releases with SHA-256 and Ed25519 signature verification (`SHA256SUMS.txt.sig`) before launching an update, plus an optional skippable cosmic opening animation.
 
 ---
 
@@ -79,7 +79,7 @@ Get the latest installer from the **[Releases page](https://github.com/Dopethede
 
 ## Host a world
 
-Hosting requires **Fabric + Nebula Companion** (included automatically when you pick Fabric). Your friends only need **Vanilla 1.21.1**.
+Hosting supports **Fabric / Quilt 1.21.1 + Nebula Companion** (included automatically) as well as **game-log LAN detection & auto-host** on Vanilla, Forge, NeoForge, Quilt, and other versions. Your friends only need a matching Minecraft version/loader (or can click **Sync & Join** on a friend invite).
 
 1. Launch your single-player world using Nebula's **Fabric** edition.
 2. Inside Minecraft, open the pause menu and click **Open to LAN → Start LAN World**.
@@ -131,11 +131,15 @@ Run checks before committing:
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo deny check   # optional locally; runs in CI (requires cargo-deny)
 ```
 
-For installers (`.deb`, `.AppImage`, `.exe`), Fabric companion builds, and release instructions, see:
+For installers (`.deb`, `.AppImage`, `.exe`), Java companion / skin-agent builds, and release signing, see:
 - **[Building & Packaging Guide](docs/BUILDING.md)**
 - **[Windows Build Notes](docs/WINDOWS.md)**
+- **[Changelog](CHANGELOG.md)**
+- **[QA Checklist](docs/QA_CHECKLIST.md)**
+- **[Quality Audit](docs/AUDIT.md)**
 
 ---
 

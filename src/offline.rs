@@ -40,6 +40,9 @@ pub struct OfflineProfile {
     /// Optional extra JVM arguments per setup.
     #[serde(default)]
     pub jvm_args: String,
+    /// Enable tuned low-overhead G1GC JVM flags for low-end PCs.
+    #[serde(default)]
+    pub low_end_mode: bool,
     /// Optional wrapper command prefix (e.g. `gamemoderun mangohud`).
     #[serde(default)]
     pub wrapper_command: String,
@@ -69,6 +72,7 @@ impl Default for OfflineProfile {
             skin_path: String::new(),
             skin_slim: false,
             jvm_args: String::new(),
+            low_end_mode: false,
             wrapper_command: String::new(),
             window_width: None,
             window_height: None,
@@ -455,6 +459,11 @@ impl OfflineProfile {
             }
         }
 
+        // Low-end G1GC tuning flags (skipped if user supplied a custom GC flag).
+        if self.low_end_mode {
+            command.args(low_end_jvm_args(&self.jvm_args));
+        }
+
         // Extra user-supplied JVM args (before Mojang/loader JVM args).
         for arg in split_shell_args(&self.jvm_args) {
             command.arg(arg);
@@ -584,6 +593,36 @@ impl OfflineProfile {
         }
         Ok(command)
     }
+}
+
+/// Low-overhead G1GC JVM flags tuned for low-end PCs and smaller heaps.
+pub const LOW_END_JVM_ARGS: &[&str] = &[
+    "-XX:+UseG1GC",
+    "-XX:+ParallelRefProcEnabled",
+    "-XX:MaxGCPauseMillis=100",
+    "-XX:+UnlockExperimentalVMOptions",
+    "-XX:+DisableExplicitGC",
+    "-XX:G1NewSizePercent=20",
+    "-XX:G1ReservePercent=15",
+    "-XX:G1HeapRegionSize=16M",
+    "-XX:G1MixedGCCountTarget=4",
+    "-XX:InitiatingHeapOccupancyPercent=20",
+];
+
+/// Returns `LOW_END_JVM_ARGS` unless `existing_jvm_args` already selects a GC algorithm.
+pub fn low_end_jvm_args(existing_jvm_args: &str) -> &'static [&'static str] {
+    let has_custom_gc = split_shell_args(existing_jvm_args).iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "-XX:+UseG1GC"
+                | "-XX:+UseZGC"
+                | "-XX:+UseShenandoahGC"
+                | "-XX:+UseParallelGC"
+                | "-XX:+UseSerialGC"
+                | "-XX:+UseConcMarkSweepGC"
+        )
+    });
+    if has_custom_gc { &[] } else { LOW_END_JVM_ARGS }
 }
 
 fn build_launch_command(wrapper_command: &str, java_bin: &str) -> Command {
@@ -1197,5 +1236,14 @@ mod launch_tests {
             args,
             vec!["env", "MANGOHUD_CONFIG=fps_limit=60", "mangohud", "java"]
         );
+    }
+
+    #[test]
+    fn low_end_jvm_args_respect_custom_gc_flags() {
+        assert!(!OfflineProfile::default().low_end_mode);
+        assert_eq!(low_end_jvm_args(""), LOW_END_JVM_ARGS);
+        assert_eq!(low_end_jvm_args("-Dfoo=bar"), LOW_END_JVM_ARGS);
+        assert!(low_end_jvm_args("-XX:+UseZGC").is_empty());
+        assert!(low_end_jvm_args("-Dfoo=1 -XX:+UseG1GC").is_empty());
     }
 }

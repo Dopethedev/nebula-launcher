@@ -1787,6 +1787,18 @@ impl Nebula {
                                     &mut offline.username,
                                     "Your offline username",
                                 );
+                                ui.add_space(4.0);
+                                ui.checkbox(
+                                    &mut offline.low_end_mode,
+                                    "Low-End Performance Mode (tuned G1GC flags)",
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "Reduces GC stutters and memory pressure on low-end PCs. Automatically skipped if you set custom GC flags below.",
+                                    )
+                                    .small()
+                                    .color(p.muted),
+                                );
                                 egui::CollapsingHeader::new("Advanced paths & JVM args").show(ui, |ui| {
                                     let mut changed = field(ui, "Minecraft installation directory", &mut offline.install_directory, "Folder containing versions, libraries, and assets");
                                     changed |= field(ui, "Version folder name", &mut offline.version, "1.21.1");
@@ -2239,6 +2251,7 @@ impl Nebula {
                 {
                     profile.ram_mb = ram;
                 }
+                profile.low_end_mode = self.profile.offline.low_end_mode;
                 profile.wrapper_command = self.profile.offline.wrapper_command.clone();
                 Ok(profile)
             })
@@ -2300,6 +2313,9 @@ impl Nebula {
                 self.profile.active_instance = None;
                 self.profile.active_pack = id;
                 self.navigate(Page::Play);
+            }
+            Some(mods_page::Action::EnableLowEndMode) => {
+                self.profile.offline.low_end_mode = true;
             }
             None => {}
         }
@@ -3002,7 +3018,9 @@ impl Nebula {
         if let Some(peer) = join_peer {
             self.join_live_invite(&peer);
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        if !self.toasts.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
     }
 
     fn set_message(&mut self, message: impl Into<String>, error: bool) {
@@ -3508,47 +3526,81 @@ impl eframe::App for Nebula {
                             ui.set_width(width);
                             self.header(ui);
                             ui.add_space(9.0);
+                            let page_anim_id = egui::Id::new("nebula_page_transition");
+                            let now = ui.ctx().input(|i| i.time);
+                            let (prev_page, changed_at) = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<(&'static str, f64)>(page_anim_id))
+                                .unwrap_or((self.page.label(), now - 1.0));
+                            let changed_at = if prev_page != self.page.label() {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(page_anim_id, (self.page.label(), now))
+                                });
+                                now
+                            } else {
+                                changed_at
+                            };
+                            let page_ease = if reduce_motion {
+                                1.0_f32
+                            } else {
+                                let raw = ((now - changed_at) / 0.18).clamp(0.0, 1.0) as f32;
+                                if raw < 1.0 {
+                                    ui.ctx().request_repaint_after(Duration::from_millis(16));
+                                }
+                                1.0 - (1.0 - raw).powi(3)
+                            };
                             egui::ScrollArea::vertical()
                                 .id_salt(self.page.label())
-                                .show(ui, |ui| match self.page {
-                                    Page::Play => self.play_page(ui),
-                                    Page::Mods => self.mods_page(ui),
-                                    Page::Worlds => {
-                                        let can_launch = self.can_launch();
-                                        let detected = self.detected_lan_port();
-                                        let nebula_friends = self.host_friend_options();
-                                        if let Some(event) = self.worlds.show(
-                                            ui,
-                                            world_page::WorldView {
-                                                runtime: &self.runtime,
-                                                profile: &self.profile,
-                                                detected_lan: detected,
-                                                nebula_friends: &nebula_friends,
-                                                can_launch,
-                                                setup_busy: self.setup.is_busy()
-                                                    || self.mods.is_busy(),
-                                            },
-                                        ) {
-                                            self.world_event(event);
-                                        }
+                                .show(ui, |ui| {
+                                    if page_ease < 1.0 {
+                                        ui.add_space(6.0 * (1.0 - page_ease));
+                                        ui.set_opacity(0.35 + 0.65 * page_ease);
                                     }
-                                    Page::Invites => {
-                                        let can_launch = self.can_launch();
-                                        let busy = self.setup.is_busy()
-                                            || self.mods.is_busy()
-                                            || self.worlds.is_busy()
-                                            || self.pending_invite_sync.is_some()
-                                            || self.pending_unverified_mod_prompt.is_some();
-                                        let is_joining = self.worlds.is_joining();
-                                        let guest_status = self.worlds.guest_status();
-                                        let (active_target, _, _) = self.active_modrinth_target();
-                                        let active_loader = active_target.loader.label().to_owned();
-                                        let active_pack_project_id = self
-                                            .active_pack()
-                                            .and_then(|p| p.modrinth_project_id.clone());
-                                        let available_setups = self.available_setup_tags();
-                                        let installed_pack_projects: Vec<(String, String, String)> =
-                                            self.mods
+                                    match self.page {
+                                        Page::Play => self.play_page(ui),
+                                        Page::Mods => self.mods_page(ui),
+                                        Page::Worlds => {
+                                            let can_launch = self.can_launch();
+                                            let detected = self.detected_lan_port();
+                                            let nebula_friends = self.host_friend_options();
+                                            if let Some(event) = self.worlds.show(
+                                                ui,
+                                                world_page::WorldView {
+                                                    runtime: &self.runtime,
+                                                    profile: &self.profile,
+                                                    detected_lan: detected,
+                                                    nebula_friends: &nebula_friends,
+                                                    can_launch,
+                                                    setup_busy: self.setup.is_busy()
+                                                        || self.mods.is_busy(),
+                                                },
+                                            ) {
+                                                self.world_event(event);
+                                            }
+                                        }
+                                        Page::Invites => {
+                                            let can_launch = self.can_launch();
+                                            let busy = self.setup.is_busy()
+                                                || self.mods.is_busy()
+                                                || self.worlds.is_busy()
+                                                || self.pending_invite_sync.is_some()
+                                                || self.pending_unverified_mod_prompt.is_some();
+                                            let is_joining = self.worlds.is_joining();
+                                            let guest_status = self.worlds.guest_status();
+                                            let (active_target, _, _) =
+                                                self.active_modrinth_target();
+                                            let active_loader =
+                                                active_target.loader.label().to_owned();
+                                            let active_pack_project_id = self
+                                                .active_pack()
+                                                .and_then(|p| p.modrinth_project_id.clone());
+                                            let available_setups = self.available_setup_tags();
+                                            let installed_pack_projects: Vec<(
+                                                String,
+                                                String,
+                                                String,
+                                            )> = self
+                                                .mods
                                                 .packs()
                                                 .iter()
                                                 .filter_map(|p| {
@@ -3561,80 +3613,89 @@ impl eframe::App for Nebula {
                                                     })
                                                 })
                                                 .collect();
-                                        if let Some(action) = invites_page::show(
-                                            ui,
-                                            invites_page::InvitesView {
-                                                invites: &self.live_invites,
-                                                profile: &self.profile,
-                                                search: &self.world_search,
-                                                active_mc_version: &active_target.mc_version,
-                                                active_loader: &active_loader,
-                                                active_pack_project_id: active_pack_project_id
-                                                    .as_deref(),
-                                                available_setups: &available_setups,
-                                                installed_pack_projects: &installed_pack_projects,
-                                                can_launch,
-                                                busy,
-                                                is_joining,
-                                                joining_peer: self.joining_invite_peer.as_deref(),
-                                                joining_world: self.worlds.world_name(),
-                                                guest_status: guest_status.as_deref(),
-                                            },
-                                        ) {
-                                            match action {
-                                                invites_page::InviteAction::Join(peer) => {
-                                                    self.join_live_invite(&peer);
-                                                }
-                                                invites_page::InviteAction::Dismiss(peer) => {
-                                                    self.live_invites
-                                                        .retain(|invite| invite.peer != peer);
-                                                }
-                                                invites_page::InviteAction::SwitchSetup(peer) => {
-                                                    self.switch_to_invite_setup(&peer);
-                                                }
-                                                invites_page::InviteAction::InstallPack(peer) => {
-                                                    self.install_invite_pack(&peer);
-                                                }
-                                                invites_page::InviteAction::SyncMods(peer) => {
-                                                    self.sync_invite_mods(&peer);
-                                                }
-                                                invites_page::InviteAction::CancelJoin => {
-                                                    if self.worlds.cancel_pending() {
-                                                        self.joining_invite_peer = None;
+                                            if let Some(action) = invites_page::show(
+                                                ui,
+                                                invites_page::InvitesView {
+                                                    invites: &self.live_invites,
+                                                    profile: &self.profile,
+                                                    search: &self.world_search,
+                                                    active_mc_version: &active_target.mc_version,
+                                                    active_loader: &active_loader,
+                                                    active_pack_project_id: active_pack_project_id
+                                                        .as_deref(),
+                                                    available_setups: &available_setups,
+                                                    installed_pack_projects:
+                                                        &installed_pack_projects,
+                                                    can_launch,
+                                                    busy,
+                                                    is_joining,
+                                                    joining_peer: self
+                                                        .joining_invite_peer
+                                                        .as_deref(),
+                                                    joining_world: self.worlds.world_name(),
+                                                    guest_status: guest_status.as_deref(),
+                                                },
+                                            ) {
+                                                match action {
+                                                    invites_page::InviteAction::Join(peer) => {
+                                                        self.join_live_invite(&peer);
+                                                    }
+                                                    invites_page::InviteAction::Dismiss(peer) => {
+                                                        self.live_invites
+                                                            .retain(|invite| invite.peer != peer);
+                                                    }
+                                                    invites_page::InviteAction::SwitchSetup(
+                                                        peer,
+                                                    ) => {
+                                                        self.switch_to_invite_setup(&peer);
+                                                    }
+                                                    invites_page::InviteAction::InstallPack(
+                                                        peer,
+                                                    ) => {
+                                                        self.install_invite_pack(&peer);
+                                                    }
+                                                    invites_page::InviteAction::SyncMods(peer) => {
+                                                        self.sync_invite_mods(&peer);
+                                                    }
+                                                    invites_page::InviteAction::CancelJoin => {
+                                                        if self.worlds.cancel_pending() {
+                                                            self.joining_invite_peer = None;
+                                                            self.set_message(
+                                                                "Connection cancelled.".to_owned(),
+                                                                false,
+                                                            );
+                                                        }
+                                                    }
+                                                    invites_page::InviteAction::DisconnectGuest => {
+                                                        self.worlds.disconnect();
                                                         self.set_message(
-                                                            "Connection cancelled.".to_owned(),
+                                                            "Disconnected from your friend."
+                                                                .to_owned(),
                                                             false,
                                                         );
                                                     }
-                                                }
-                                                invites_page::InviteAction::DisconnectGuest => {
-                                                    self.worlds.disconnect();
-                                                    self.set_message(
-                                                        "Disconnected from your friend.".to_owned(),
-                                                        false,
-                                                    );
-                                                }
-                                                invites_page::InviteAction::OpenFriends => {
-                                                    self.navigate(Page::Friends);
-                                                }
-                                                invites_page::InviteAction::OpenWorlds => {
-                                                    self.navigate(Page::Worlds);
+                                                    invites_page::InviteAction::OpenFriends => {
+                                                        self.navigate(Page::Friends);
+                                                    }
+                                                    invites_page::InviteAction::OpenWorlds => {
+                                                        self.navigate(Page::Worlds);
+                                                    }
                                                 }
                                             }
                                         }
+                                        Page::Friends => self.friends_page(ui),
+                                        Page::Console => {
+                                            let log = self.game_log_path();
+                                            self.console_state.show(
+                                                ui,
+                                                &self.runtime,
+                                                &self.console_buf,
+                                                self.child.is_some(),
+                                                log.as_deref(),
+                                            );
+                                        }
+                                        Page::Settings => self.settings_page(ui),
                                     }
-                                    Page::Friends => self.friends_page(ui),
-                                    Page::Console => {
-                                        let log = self.game_log_path();
-                                        self.console_state.show(
-                                            ui,
-                                            &self.runtime,
-                                            &self.console_buf,
-                                            self.child.is_some(),
-                                            log.as_deref(),
-                                        );
-                                    }
-                                    Page::Settings => self.settings_page(ui),
                                 });
                         },
                     );
