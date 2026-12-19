@@ -584,16 +584,46 @@ impl WorldPage {
             theme::badge_pill(
                 ui,
                 &player_badge,
-                if connected_guests.is_empty() {
+                if connected_guests.len() >= 8 {
+                    p.warn
+                } else if connected_guests.is_empty() {
                     p.muted
                 } else {
                     p.online
                 },
             );
+            theme::badge_pill(
+                ui,
+                &format!("{}/16 slots", connected_guests.len()),
+                if connected_guests.len() >= 16 {
+                    p.error
+                } else if connected_guests.len() >= 5 {
+                    p.warn
+                } else {
+                    p.accent_icon
+                },
+            );
+            if connected_guests.len() >= 5 {
+                theme::badge_pill(ui, "HIGH LOAD", p.warn);
+            }
             if is_locked {
                 theme::badge_pill(ui, "Locked", p.warn);
             }
         });
+        if let Some((critical, warning)) =
+            host_load_warning(connected_guests.len(), cached_free_ram_mb(ui.ctx()), 16)
+        {
+            let tone = if critical { p.error } else { p.warn };
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(tone.gamma_multiply(0.11))
+                .stroke(egui::Stroke::new(1.0_f32, tone.gamma_multiply(0.45)))
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(warning).small().color(tone));
+                });
+        }
         ui.label(
             RichText::new(
                 "Manage connected players, lock new joins, or invite friends with 1 click.",
@@ -958,6 +988,66 @@ impl WorldPage {
     }
 }
 
+/// Returns an optional capacity/performance warning `(is_critical, message)` when
+/// hosting a world over Iroh.
+pub fn host_load_warning(
+    guest_count: usize,
+    free_ram_mb: Option<u32>,
+    max_peers: usize,
+) -> Option<(bool, String)> {
+    if guest_count >= max_peers {
+        return Some((
+            true,
+            format!(
+                "Host tunnel is full ({guest_count}/{max_peers} players). New joins are blocked until someone leaves."
+            ),
+        ));
+    }
+    if guest_count >= 8 {
+        return Some((
+            true,
+            format!(
+                "{guest_count} players connected — Open to LAN shares one JVM thread with your client. Use Dedicated Server Mode below for smoother TPS."
+            ),
+        ));
+    }
+    if guest_count >= 5 {
+        return Some((
+            false,
+            format!(
+                "{guest_count} players connected — lower Simulation Distance (5–6) or switch to Dedicated Server Mode if the world starts to lag."
+            ),
+        ));
+    }
+    if let Some(free) = free_ram_mb
+        && free < 1536
+    {
+        return Some((
+            false,
+            format!(
+                "Low free RAM ({free} MB left). Close background apps or reduce allocated memory while hosting."
+            ),
+        ));
+    }
+    None
+}
+
+fn cached_free_ram_mb(ctx: &Context) -> Option<u32> {
+    let key = egui::Id::new("nebula_free_ram_cache");
+    let now = ctx.input(|i| i.time);
+    if let Some((at, mb)) = ctx.data(|d| d.get_temp::<(f64, Option<u32>)>(key))
+        && now - at < 2.5
+    {
+        return mb;
+    }
+    let mb = sysinfo::System::new().ok().map(|mut sys| {
+        sys.refresh_memory();
+        (sys.available_memory() / (1024 * 1024)) as u32
+    });
+    ctx.data_mut(|d| d.insert_temp(key, (now, mb)));
+    mb
+}
+
 fn format_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -981,6 +1071,26 @@ fn work_error<T>(result: Result<Result<T>, tokio::task::JoinError>) -> Event {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable};
+
+    #[test]
+    fn host_load_warning_triggers_at_capacity_thresholds() {
+        assert!(host_load_warning(2, Some(4096), 16).is_none());
+        let (crit_low_ram, msg_ram) = host_load_warning(1, Some(1024), 16).unwrap();
+        assert!(!crit_low_ram);
+        assert!(msg_ram.contains("1024 MB"));
+
+        let (crit_5, msg_5) = host_load_warning(5, Some(4096), 16).unwrap();
+        assert!(!crit_5);
+        assert!(msg_5.contains("5 players"));
+
+        let (crit_8, msg_8) = host_load_warning(8, Some(4096), 16).unwrap();
+        assert!(crit_8);
+        assert!(msg_8.contains("Dedicated Server Mode"));
+
+        let (crit_16, msg_16) = host_load_warning(16, Some(4096), 16).unwrap();
+        assert!(crit_16);
+        assert!(msg_16.contains("full"));
+    }
 
     #[test]
     fn format_duration_formats_seconds_minutes_hours() {

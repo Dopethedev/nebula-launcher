@@ -1,0 +1,715 @@
+//! One-click headless Fabric Dedicated Server manager (ATLauncher-style).
+//!
+//! Runs a standalone Fabric server (`nogui`) so client rendering never competes
+//! with server ticks for 10–20+ player sessions, then hands its local TCP port
+//! straight to Nebula's existing Iroh private-world tunnel.
+
+use std::{
+    collections::{BTreeSet, VecDeque},
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use eframe::egui::{self, Context as EguiContext, RichText, ScrollArea, TextEdit, Ui};
+use serde::{Deserialize, Serialize};
+use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
+
+use crate::{
+    offline, paths, primary_button,
+    setup::{self, Progress, runtime::resolve_java_executable},
+    theme,
+};
+
+const SERVER_JAR: &str = "fabric-server.jar";
+const SERVER_CONFIG_FILE: &str = "server.json";
+const MAX_SERVER_JAR_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_LOG_LINES: usize = 300;
+const FABRIC_META: &str = "https://meta.fabricmc.net";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub mc_version: String,
+    pub port: u16,
+    pub ram_mb: u32,
+    pub view_distance: u8,
+    pub simulation_distance: u8,
+    pub max_players: u16,
+    pub motd: String,
+    pub low_end_gc: bool,
+    pub eula_accepted: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            mc_version: offline::VANILLA_ID.to_owned(),
+            port: 25565,
+            ram_mb: 2048,
+            view_distance: 8,
+            simulation_distance: 6,
+            max_players: 20,
+            motd: "Nebula Dedicated Server".to_owned(),
+            low_end_gc: true,
+            eula_accepted: false,
+        }
+    }
+}
+
+pub enum ServerAction {
+    SharePort(u16, String),
+    Message(String, bool),
+}
+
+struct RunningServer {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    port: u16,
+    motd: String,
+    ready: Arc<Mutex<bool>>,
+}
+
+struct PrepareTask {
+    task: JoinHandle<Result<PathBuf>>,
+    progress: watch::Receiver<Progress>,
+}
+
+pub struct ServerManager {
+    root: PathBuf,
+    pub config: ServerConfig,
+    running: Option<RunningServer>,
+    preparing: Option<PrepareTask>,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    error: Option<String>,
+}
+
+impl Default for ServerManager {
+    fn default() -> Self {
+        Self::new(paths::data_dir().join("dedicated-server"))
+    }
+}
+
+impl ServerManager {
+    pub fn new(root: PathBuf) -> Self {
+        let config = load_config(&root).unwrap_or_default();
+        Self {
+            root,
+            config,
+            running: None,
+            preparing: None,
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+            error: None,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.preparing.is_some()
+    }
+
+    pub fn save_config(&self) {
+        if fs::create_dir_all(&self.root).is_ok()
+            && let Ok(bytes) = serde_json::to_vec_pretty(&self.config)
+        {
+            let _ = setup::write_atomic(&self.root.join(SERVER_CONFIG_FILE), &bytes);
+        }
+    }
+
+    pub fn poll(
+        &mut self,
+        ctx: &EguiContext,
+        runtime: &Runtime,
+        java_override: &str,
+    ) -> Option<ServerAction> {
+        // Check exited server process.
+        if let Some(running) = &mut self.running {
+            match running.child.try_wait() {
+                Ok(Some(status)) => {
+                    let msg = format!("Dedicated server exited ({status}).");
+                    self.running = None;
+                    push_log(&self.logs, &msg);
+                    ctx.request_repaint();
+                    return Some(ServerAction::Message(msg, !status.success()));
+                }
+                Ok(None) => {
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+                Err(err) => {
+                    self.running = None;
+                    let msg = format!("Could not check dedicated server process: {err}");
+                    self.error = Some(msg.clone());
+                    return Some(ServerAction::Message(msg, true));
+                }
+            }
+        }
+
+        // Poll download/prepare task.
+        let prep = self.preparing.as_ref()?;
+        if !prep.task.is_finished() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            return None;
+        }
+        let prep = self.preparing.take().expect("preparing server task");
+        match runtime.block_on(prep.task) {
+            Ok(Ok(jar_path)) => match self.spawn_server(&jar_path, java_override) {
+                Ok(()) => Some(ServerAction::Message(
+                    format!(
+                        "Starting Fabric dedicated server on port {}…",
+                        self.config.port
+                    ),
+                    false,
+                )),
+                Err(err) => {
+                    let msg = format!("Could not start dedicated server: {err:#}");
+                    self.error = Some(msg.clone());
+                    Some(ServerAction::Message(msg, true))
+                }
+            },
+            Ok(Err(err)) => {
+                let msg = format!("Dedicated server setup failed: {err:#}");
+                self.error = Some(msg.clone());
+                Some(ServerAction::Message(msg, true))
+            }
+            Err(err) => {
+                let msg = format!("Dedicated server setup stopped: {err}");
+                self.error = Some(msg.clone());
+                Some(ServerAction::Message(msg, true))
+            }
+        }
+    }
+
+    fn start_prepare(&mut self, runtime: &Runtime) {
+        if self.preparing.is_some() || self.running.is_some() {
+            return;
+        }
+        if !self.config.eula_accepted {
+            self.error =
+                Some("Accept Mojang's EULA checkbox before starting the server.".to_owned());
+            return;
+        }
+        self.error = None;
+        self.save_config();
+        if let Ok(mut logs) = self.logs.lock() {
+            logs.clear();
+        }
+        let root = self.root.clone();
+        let cfg = self.config.clone();
+        let (tx, rx) = watch::channel(Progress::phase("Preparing Fabric server"));
+        self.preparing = Some(PrepareTask {
+            task: runtime.spawn(prepare_server(root, cfg, tx)),
+            progress: rx,
+        });
+    }
+
+    fn spawn_server(&mut self, jar_path: &Path, java_override: &str) -> Result<()> {
+        let java = resolve_java_executable(java_override)
+            .context("Java 21 not found. Install Minecraft once or set a Java path in Settings.")?;
+        let mut cmd = Command::new(java);
+        cmd.current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.args(build_server_args(
+            self.config.ram_mb,
+            self.config.low_end_gc,
+            jar_path,
+        ));
+        let mut child = cmd
+            .spawn()
+            .context("Failed to launch Fabric dedicated server Java process.")?;
+        let stdin = child.stdin.take();
+        let ready = Arc::new(Mutex::new(false));
+
+        if let Some(stdout) = child.stdout.take() {
+            let logs = self.logs.clone();
+            let ready_flag = ready.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if is_server_ready_line(&line)
+                        && let Ok(mut r) = ready_flag.lock()
+                    {
+                        *r = true;
+                    }
+                    push_log(&logs, &line);
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let logs = self.logs.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    push_log(&logs, &format!("[stderr] {line}"));
+                }
+            });
+        }
+
+        self.running = Some(RunningServer {
+            child,
+            stdin,
+            port: self.config.port,
+            motd: self.config.motd.clone(),
+            ready,
+        });
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut running) = self.running.take() {
+            if let Some(mut stdin) = running.stdin.take() {
+                let _ = stdin.write_all(b"stop\n");
+                let _ = stdin.flush();
+            }
+            push_log(&self.logs, "Sent 'stop' command to dedicated server…");
+            // Give the server a brief chance to flush chunks, then force-stop if stuck.
+            let mut exited = false;
+            for _ in 0..20 {
+                if matches!(running.child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            if !exited {
+                let _ = running.child.kill();
+                let _ = running.child.wait();
+            }
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        runtime: &Runtime,
+        is_sharing: bool,
+    ) -> Option<ServerAction> {
+        let p = theme::palette(ui.ctx());
+        let mut action = None;
+        let server_ready = self
+            .running
+            .as_ref()
+            .and_then(|r| r.ready.lock().ok().map(|v| *v))
+            .unwrap_or(false);
+
+        theme::glass_card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::CollapsingHeader::new(theme::semibold(
+                "Dedicated Server Mode (10–20+ players)",
+            ))
+            .default_open(self.is_running() || self.is_busy())
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    theme::badge_pill(ui, "HEADLESS · NO CLIENT LAG", p.accent_icon);
+                    if self.is_running() {
+                        theme::badge_pill(
+                            ui,
+                            if server_ready { "ONLINE" } else { "STARTING" },
+                            if server_ready { p.online } else { p.warn },
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Runs a separate headless Fabric server (no client rendering competing with server ticks) and shares it over Nebula's encrypted Iroh tunnel.",
+                    )
+                    .small()
+                    .color(p.muted),
+                );
+                ui.add_space(6.0);
+
+                let editable = !self.is_running() && !self.is_busy();
+                ui.add_enabled_ui(editable, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("MC version:");
+                        ui.add(
+                            TextEdit::singleline(&mut self.config.mc_version)
+                                .desired_width(82.0),
+                        );
+                        ui.label("Port:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.port)
+                                .range(1024..=65535)
+                                .speed(1),
+                        );
+                        ui.label("Max players:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.max_players)
+                                .range(2..=100)
+                                .speed(1),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("RAM:");
+                        let max_ram = offline::ram_max_mb();
+                        ui.add(
+                            egui::Slider::new(&mut self.config.ram_mb, 1024..=max_ram)
+                                .step_by(512.0)
+                                .text("MB"),
+                        );
+                        ui.label("View:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.view_distance)
+                                .range(4..=32),
+                        );
+                        ui.label("Sim:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.simulation_distance)
+                                .range(4..=16),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("MOTD:");
+                        ui.add(
+                            TextEdit::singleline(&mut self.config.motd)
+                                .desired_width(240.0),
+                        );
+                        ui.checkbox(&mut self.config.low_end_gc, "Low-end G1GC flags");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.checkbox(
+                            &mut self.config.eula_accepted,
+                            "I agree to Mojang's Minecraft EULA",
+                        );
+                        ui.hyperlink_to("(aka.ms/MinecraftEULA)", "https://aka.ms/MinecraftEULA");
+                    });
+                });
+
+                ui.add_space(6.0);
+                if let Some(prep) = &self.preparing {
+                    let prog = *prep.progress.borrow();
+                    ui.label(RichText::new(format!("{}…", prog.label)).color(p.accent_icon));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(running) = &self.running {
+                            if ui
+                                .add_enabled(
+                                    server_ready && !is_sharing,
+                                    primary_button("Share via Iroh"),
+                                )
+                                .on_hover_text(
+                                    "Expose this dedicated server through Nebula's private invite codes.",
+                                )
+                                .clicked()
+                            {
+                                action = Some(ServerAction::SharePort(
+                                    running.port,
+                                    running.motd.clone(),
+                                ));
+                            }
+                            if ui.button("Stop Server").clicked() {
+                                self.stop();
+                                action = Some(ServerAction::Message(
+                                    "Dedicated server stopped.".to_owned(),
+                                    false,
+                                ));
+                            }
+                            if ui.button("Open folder").clicked() {
+                                let _ = fs::create_dir_all(&self.root);
+                                crate::open_folder(&self.root);
+                            }
+                        } else if ui
+                            .add_enabled(
+                                self.config.eula_accepted,
+                                primary_button("Install & Start Server"),
+                            )
+                            .on_disabled_hover_text("Check the Minecraft EULA box above first.")
+                            .clicked()
+                        {
+                            self.start_prepare(runtime);
+                        }
+                    });
+                }
+
+                if let Some(err) = &self.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).small().color(p.error));
+                }
+
+                if let Ok(logs) = self.logs.lock()
+                    && !logs.is_empty()
+                {
+                    ui.add_space(6.0);
+                    egui::Frame::new()
+                        .fill(p.sidebar)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("dedicated_server_logs")
+                                .max_height(140.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in logs.iter() {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.muted),
+                                        );
+                                    }
+                                });
+                        });
+                }
+            });
+        });
+        action
+    }
+}
+
+impl Drop for ServerManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn load_config(root: &Path) -> Result<ServerConfig> {
+    let bytes = fs::read(root.join(SERVER_CONFIG_FILE))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn push_log(logs: &Arc<Mutex<VecDeque<String>>>, line: &str) {
+    if let Ok(mut buf) = logs.lock() {
+        buf.push_back(line.to_owned());
+        while buf.len() > MAX_LOG_LINES {
+            buf.pop_front();
+        }
+    }
+}
+
+fn is_server_ready_line(line: &str) -> bool {
+    line.contains("Done (") && line.contains("For help, type")
+}
+
+fn build_server_args(ram_mb: u32, low_end_gc: bool, jar_path: &Path) -> Vec<String> {
+    let mut args = vec!["-Xms512m".to_owned(), format!("-Xmx{}M", ram_mb.max(1024))];
+    if low_end_gc {
+        args.extend(offline::LOW_END_JVM_ARGS.iter().map(|s| (*s).to_owned()));
+    }
+    args.push("-jar".to_owned());
+    args.push(jar_path.display().to_string());
+    args.push("nogui".to_owned());
+    args
+}
+
+fn write_eula(root: &Path, accepted: bool) -> Result<()> {
+    ensure!(accepted, "Minecraft EULA must be accepted before starting.");
+    fs::create_dir_all(root)?;
+    let content = format!("eula={}\n", if accepted { "true" } else { "false" });
+    setup::write_atomic(&root.join("eula.txt"), content.as_bytes())?;
+    Ok(())
+}
+
+fn write_server_properties(root: &Path, cfg: &ServerConfig) -> Result<()> {
+    fs::create_dir_all(root)?;
+    let path = root.join("server.properties");
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let updates: Vec<(&str, String)> = vec![
+        ("online-mode", "false".to_owned()),
+        ("server-port", cfg.port.to_string()),
+        ("view-distance", cfg.view_distance.to_string()),
+        ("simulation-distance", cfg.simulation_distance.to_string()),
+        ("max-players", cfg.max_players.to_string()),
+        ("motd", cfg.motd.replace(['\r', '\n'], " ")),
+        ("white-list", "false".to_owned()),
+    ];
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for line in existing.lines() {
+        if let Some((key, _)) = line.split_once('=')
+            && let Some((_, val)) = updates.iter().find(|(k, _)| *k == key)
+        {
+            if seen.insert(key) {
+                out.push(format!("{key}={val}"));
+            }
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+    for (key, val) in &updates {
+        if !seen.contains(key) {
+            out.push(format!("{key}={val}"));
+        }
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    setup::write_atomic(&path, text.as_bytes())?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct FabricLoaderEntry {
+    loader: FabricVersion,
+}
+
+#[derive(Deserialize)]
+struct FabricInstallerEntry {
+    version: String,
+    stable: bool,
+}
+
+#[derive(Deserialize)]
+struct FabricVersion {
+    version: String,
+    stable: bool,
+}
+
+async fn prepare_server(
+    root: PathBuf,
+    cfg: ServerConfig,
+    progress: watch::Sender<Progress>,
+) -> Result<PathBuf> {
+    write_eula(&root, cfg.eula_accepted)?;
+    write_server_properties(&root, &cfg)?;
+    let jar_path = root.join(SERVER_JAR);
+    if jar_path.is_file() && jar_path.metadata()?.len() > 100 * 1024 {
+        return Ok(jar_path);
+    }
+
+    progress.send_replace(Progress::phase("Querying Fabric server metadata"));
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(concat!("NebulaLauncher/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(60))
+        .build()?;
+
+    let mc = cfg.mc_version.trim();
+    ensure!(
+        !mc.is_empty()
+            && mc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'),
+        "Invalid Minecraft version string."
+    );
+    let loaders: Vec<FabricLoaderEntry> = client
+        .get(format!("{FABRIC_META}/v2/versions/loader/{mc}"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let loader_ver = loaders
+        .iter()
+        .find(|e| e.loader.stable)
+        .or_else(|| loaders.first())
+        .map(|e| e.loader.version.clone())
+        .context("No Fabric loader version available for that Minecraft version.")?;
+
+    let installers: Vec<FabricInstallerEntry> = client
+        .get(format!("{FABRIC_META}/v2/versions/installer"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let installer_ver = installers
+        .iter()
+        .find(|e| e.stable)
+        .or_else(|| installers.first())
+        .map(|e| e.version.clone())
+        .context("No Fabric installer version available.")?;
+
+    let url =
+        format!("{FABRIC_META}/v2/versions/loader/{mc}/{loader_ver}/{installer_ver}/server/jar");
+    progress.send_replace(Progress::phase("Downloading Fabric server launcher"));
+    let mut resp = client.get(&url).send().await?.error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(
+            (bytes.len() + chunk.len()) as u64 <= MAX_SERVER_JAR_BYTES,
+            "Fabric server JAR exceeded 64 MiB limit."
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    ensure!(
+        bytes.starts_with(b"PK\x03\x04"),
+        "Downloaded server JAR is not a valid archive."
+    );
+    setup::write_atomic(&jar_path, &bytes)?;
+    if jar_path.is_file() {
+        Ok(jar_path)
+    } else {
+        bail!("Failed to persist Fabric server JAR.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_eula_requires_explicit_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(write_eula(dir.path(), false).is_err());
+        assert!(!dir.path().join("eula.txt").exists());
+        write_eula(dir.path(), true).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("eula.txt")).unwrap(),
+            "eula=true\n"
+        );
+    }
+
+    #[test]
+    fn write_server_properties_updates_and_preserves_custom_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("server.properties"),
+            "level-name=my_smp\nview-distance=16\nonline-mode=true\npvp=false\n",
+        )
+        .unwrap();
+        let cfg = ServerConfig {
+            port: 25577,
+            max_players: 25,
+            view_distance: 8,
+            simulation_distance: 6,
+            motd: "Friends SMP".to_owned(),
+            ..ServerConfig::default()
+        };
+        write_server_properties(dir.path(), &cfg).unwrap();
+        let text = fs::read_to_string(dir.path().join("server.properties")).unwrap();
+        assert!(text.contains("level-name=my_smp\n"));
+        assert!(text.contains("pvp=false\n"));
+        assert!(text.contains("online-mode=false\n"));
+        assert!(text.contains("server-port=25577\n"));
+        assert!(text.contains("view-distance=8\n"));
+        assert!(text.contains("simulation-distance=6\n"));
+        assert!(text.contains("max-players=25\n"));
+        assert!(text.contains("motd=Friends SMP\n"));
+        assert_eq!(text.matches("view-distance=").count(), 1);
+    }
+
+    #[test]
+    fn build_server_args_includes_nogui_and_low_end_gc() {
+        let args = build_server_args(2048, true, Path::new("/srv/fabric-server.jar"));
+        assert!(args.contains(&"-Xmx2048M".to_owned()));
+        assert!(args.contains(&"-XX:+UseG1GC".to_owned()));
+        assert!(args.contains(&"nogui".to_owned()));
+        let plain = build_server_args(512, false, Path::new("/srv/fabric-server.jar"));
+        assert!(plain.contains(&"-Xmx1024M".to_owned()));
+        assert!(!plain.contains(&"-XX:+UseG1GC".to_owned()));
+    }
+
+    #[test]
+    fn detects_server_ready_log_line() {
+        assert!(is_server_ready_line(
+            "[12:00:01 INFO]: Done (4.213s)! For help, type \"help\""
+        ));
+        assert!(!is_server_ready_line(
+            "[12:00:00 INFO]: Preparing spawn area: 45%"
+        ));
+    }
+}

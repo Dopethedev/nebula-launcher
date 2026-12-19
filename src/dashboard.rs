@@ -397,17 +397,79 @@ impl Nebula {
             if let Some(progress) = progress
                 && progress_width > 0.0
             {
-                let fraction = if progress.total == 0 {
-                    0.0
+                let fraction = (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0);
+                let now = ui.ctx().input(|i| i.time);
+                let stats_id = egui::Id::new("nebula_progress_stats");
+                let (prev_label, started_at) = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(String, f64)>(stats_id))
+                    .unwrap_or_else(|| (String::new(), now));
+                let started_at = if prev_label != progress.label || progress.done == 0 {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(stats_id, (progress.label.to_owned(), now)));
+                    now
                 } else {
-                    (progress.done as f32 / progress.total as f32).clamp(0.0, 1.0)
+                    started_at
                 };
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(progress_width)
-                        .desired_height(6.0),
-                )
-                .on_hover_text(format!("{} of {} files", progress.done, progress.total));
+                let elapsed = (now - started_at).max(0.05);
+                let rate = if progress.done > 0 {
+                    progress.done as f64 / elapsed
+                } else {
+                    0.0
+                };
+                let eta_text = if rate > 0.0 && progress.done < progress.total {
+                    let remaining_secs = (progress.total - progress.done) as f64 / rate;
+                    format!(" · {rate:.1}/s · {}", format_eta(remaining_secs))
+                } else {
+                    String::new()
+                };
+                let smooth_fraction = ui.ctx().animate_value_with_time(
+                    egui::Id::new("nebula_progress_frac"),
+                    fraction,
+                    ui.style().animation_time.max(0.001),
+                );
+                let (bar_rect, bar_resp) =
+                    ui.allocate_exact_size(Vec2::new(progress_width, 7.0), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(bar_rect, 3.5, p.elevated);
+                let fill_w = (bar_rect.width() * smooth_fraction).max(if fraction > 0.0 {
+                    6.0
+                } else {
+                    0.0
+                });
+                if fill_w > 0.0 {
+                    let fill_rect = egui::Rect::from_min_size(
+                        bar_rect.min,
+                        Vec2::new(fill_w, bar_rect.height()),
+                    );
+                    painter.rect_filled(
+                        fill_rect,
+                        3.5,
+                        p.accent.lerp_to_gamma(p.accent_icon, 0.35),
+                    );
+                    if !self.profile.reduce_motion {
+                        let shimmer_x = ((now as f32 * 0.9) % 1.0) * fill_w;
+                        let glow_pos = egui::pos2(bar_rect.left() + shimmer_x, bar_rect.center().y);
+                        painter.circle_filled(glow_pos, 5.5, p.accent_icon.gamma_multiply(0.55));
+                        ui.ctx().request_repaint_after(Duration::from_millis(33));
+                    }
+                    painter.circle_filled(
+                        egui::pos2(fill_rect.right() - 2.5, fill_rect.center().y),
+                        3.5,
+                        p.accent_icon,
+                    );
+                }
+                bar_resp.on_hover_text(format!(
+                    "{} of {} files{eta_text}",
+                    progress.done, progress.total
+                ));
+                if !eta_text.is_empty() && ui.available_width() > version_width + 135.0 {
+                    ui.label(
+                        RichText::new(eta_text.trim_start_matches(" · "))
+                            .small()
+                            .color(p.muted),
+                    );
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(version_text).small().color(p.muted));
@@ -1002,6 +1064,17 @@ fn rail_button(ui: &mut Ui, label: &str) -> egui::Response {
         [ui.available_width(), 34.0],
         Button::new(label).fill(p.elevated).corner_radius(7),
     )
+}
+
+fn format_eta(secs: f64) -> String {
+    let total = secs.ceil().max(1.0) as u64;
+    if total < 60 {
+        format!("~{total}s left")
+    } else if total < 3600 {
+        format!("~{}m {:02}s left", total / 60, total % 60)
+    } else {
+        format!("~{}h {:02}m left", total / 3600, (total % 3600) / 60)
+    }
 }
 
 fn dashboard_column(parent: &mut Ui, id: &'static str, rect: egui::Rect) -> Ui {

@@ -38,6 +38,7 @@ mod offline;
 mod overlay;
 mod paths;
 mod regression_tests;
+mod server;
 mod setup;
 mod setup_page;
 mod skin;
@@ -317,6 +318,7 @@ struct Nebula {
     artwork: Option<egui::TextureHandle>,
     world_shelf: dashboard::WorldShelf,
     world_backups: world_backup::WorldBackupManager,
+    server: server::ServerManager,
     world_search: String,
     new_account_name: String,
     first_run: first_run::FirstRun,
@@ -464,6 +466,7 @@ impl Nebula {
             artwork: background::load(&creation.egui_ctx),
             world_shelf: dashboard::WorldShelf::default(),
             world_backups: world_backup::WorldBackupManager::default(),
+            server: server::ServerManager::default(),
             world_search: String::new(),
             new_account_name: String::new(),
             first_run: first_run::FirstRun::new(),
@@ -3577,6 +3580,24 @@ impl eframe::App for Nebula {
                                             ) {
                                                 self.world_event(event);
                                             }
+                                            ui.add_space(10.0);
+                                            let sharing = self.worlds.is_sharing();
+                                            if let Some(action) =
+                                                self.server.show(ui, &self.runtime, sharing)
+                                            {
+                                                match action {
+                                                    server::ServerAction::SharePort(port, motd) => {
+                                                        self.worlds.share(
+                                                            &self.runtime,
+                                                            port,
+                                                            Some(motd),
+                                                        );
+                                                    }
+                                                    server::ServerAction::Message(msg, err) => {
+                                                        self.set_message(msg, err);
+                                                    }
+                                                }
+                                            }
                                         }
                                         Page::Invites => {
                                             let can_launch = self.can_launch();
@@ -3846,6 +3867,18 @@ impl eframe::App for Nebula {
         }
         if let Some(event) = self.worlds.poll(ui.ctx(), &self.runtime) {
             self.world_event(event);
+            ui.ctx().request_repaint();
+        }
+        if let Some(action) = self
+            .server
+            .poll(ui.ctx(), &self.runtime, &self.profile.offline.java)
+        {
+            match action {
+                server::ServerAction::SharePort(port, motd) => {
+                    self.worlds.share(&self.runtime, port, Some(motd));
+                }
+                server::ServerAction::Message(msg, err) => self.set_message(msg, err),
+            }
             ui.ctx().request_repaint();
         }
         let is_sharing_now = self.worlds.is_sharing();

@@ -85,7 +85,7 @@ impl Default for Target {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Project {
     pub project_id: String,
     pub title: String,
@@ -108,13 +108,64 @@ impl Project {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct SearchResults {
     pub hits: Vec<Project>,
     pub total_hits: usize,
 }
 
 pub const PAGE_SIZE: usize = 12;
+
+const SEARCH_CACHE_TTL_SECS: u64 = 600;
+const DETAILS_CACHE_TTL_SECS: u64 = 3600;
+
+#[derive(Deserialize, Serialize)]
+struct CachedJson<T> {
+    cached_at_unix: u64,
+    data: T,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn metadata_cache_dir() -> PathBuf {
+    crate::paths::cache_dir().join("modrinth-cache")
+}
+
+fn metadata_cache_path(dir: &Path, key: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(key.as_bytes());
+    dir.join(format!("{}.json", hex::encode(digest)))
+}
+
+fn cache_get<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    key: &str,
+    max_age_secs: u64,
+) -> Option<(T, bool)> {
+    let bytes = fs::read(metadata_cache_path(dir, key)).ok()?;
+    let entry: CachedJson<T> = serde_json::from_slice(&bytes).ok()?;
+    let age = unix_now_secs().saturating_sub(entry.cached_at_unix);
+    let fresh = age <= max_age_secs;
+    Some((entry.data, fresh))
+}
+
+fn cache_put<T: Serialize>(dir: &Path, key: &str, data: &T) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let entry = CachedJson {
+        cached_at_unix: unix_now_secs(),
+        data,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let _ = crate::setup::write_atomic(&metadata_cache_path(dir, key), &bytes);
+    }
+}
 
 pub async fn search_for(
     kind: Kind,
@@ -154,13 +205,33 @@ pub async fn search_for(
         "client_side:unknown".to_owned(),
     ]);
     let facets = serde_json::to_string(&facet_groups)?;
+    let cache_dir = metadata_cache_dir();
+    let cache_key = format!("search:{}:{query}:{facets}:{limit}:{offset}", kind.name());
+    let stale_fallback =
+        match cache_get::<SearchResults>(&cache_dir, &cache_key, SEARCH_CACHE_TTL_SECS) {
+            Some((data, true)) => return Ok(data),
+            Some((data, false)) => Some(data),
+            None => None,
+        };
     let request = client()?.get(format!("{API}search")).query(&[
         ("query", query),
         ("facets", facets),
         ("limit", limit.to_string()),
         ("offset", offset.to_string()),
     ]);
-    read_json(request).await.context("Modrinth search failed.")
+    match read_json::<SearchResults>(request).await {
+        Ok(results) => {
+            cache_put(&cache_dir, &cache_key, &results);
+            Ok(results)
+        }
+        Err(err) => {
+            if let Some(cached) = stale_fallback {
+                Ok(cached)
+            } else {
+                Err(err).context("Modrinth search failed.")
+            }
+        }
+    }
 }
 
 pub async fn load_project_artwork(
@@ -324,13 +395,13 @@ fn project_id(id: &str) -> Result<&str> {
     Ok(id)
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct GalleryItem {
     #[serde(default)]
     pub url: String,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ProjectDependency {
     #[serde(default)]
     pub project_id: Option<String>,
@@ -342,7 +413,7 @@ pub struct ProjectDependency {
 
 /// In-app Modrinth project details with screenshots, compatible versions and
 /// dependencies. Fetched on demand; never bundled.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ProjectDetails {
     #[serde(default)]
     pub title: String,
@@ -365,7 +436,27 @@ pub struct ProjectDetails {
 pub async fn project_details(id: String) -> Result<ProjectDetails> {
     let client = client()?;
     let id = project_id(&id)?;
-    read_json(client.get(format!("{API}project/{id}"))).await
+    let cache_dir = metadata_cache_dir();
+    let cache_key = format!("project:{id}");
+    let stale_fallback =
+        match cache_get::<ProjectDetails>(&cache_dir, &cache_key, DETAILS_CACHE_TTL_SECS) {
+            Some((data, true)) => return Ok(data),
+            Some((data, false)) => Some(data),
+            None => None,
+        };
+    match read_json::<ProjectDetails>(client.get(format!("{API}project/{id}"))).await {
+        Ok(details) => {
+            cache_put(&cache_dir, &cache_key, &details);
+            Ok(details)
+        }
+        Err(err) => {
+            if let Some(cached) = stale_fallback {
+                Ok(cached)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 /// Compatible versions for a project (newest first).
@@ -1401,6 +1492,29 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].current_filename, "old.jar");
         assert_eq!(updates[0].new_version_number, "2.0.0");
+    }
+
+    #[test]
+    fn metadata_cache_round_trips_and_tracks_freshness() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(cache_get::<String>(dir.path(), "k1", 60).is_none());
+        cache_put(dir.path(), "k1", &"hello".to_owned());
+        let (val, fresh) = cache_get::<String>(dir.path(), "k1", 60).unwrap();
+        assert_eq!(val, "hello");
+        assert!(fresh);
+
+        let expired = CachedJson {
+            cached_at_unix: unix_now_secs().saturating_sub(120),
+            data: "stale".to_owned(),
+        };
+        fs::write(
+            metadata_cache_path(dir.path(), "k2"),
+            serde_json::to_vec(&expired).unwrap(),
+        )
+        .unwrap();
+        let (val, fresh) = cache_get::<String>(dir.path(), "k2", 60).unwrap();
+        assert_eq!(val, "stale");
+        assert!(!fresh);
     }
 
     #[test]

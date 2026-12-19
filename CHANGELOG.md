@@ -5,6 +5,17 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.17] - 2026-12-19
+
+### Added
+- **Headless Fabric Dedicated Server Mode** (`src/server.rs`, `src/main.rs`): added a collapsible **Dedicated Server Mode (10–20+ players)** card on **Worlds** that downloads the official Fabric server launcher JAR from `meta.fabricmc.net` (HTTPS-only, 64 MiB cap, PK header check), requires explicit Mojang EULA acceptance, writes tuned `server.properties` (`online-mode=false`, preserving custom keys), launches headless (`nogui`) with optional low-end G1GC flags, streams live logs, stops gracefully, and connects directly to Nebula's existing **Iroh** tunnel via **Share via Iroh**.
+- **Local Modrinth Disk Cache** (`src/content/modrinth.rs`): added SHA-256-keyed atomic JSON caching under `<cache_dir>/modrinth-cache/` (10 min TTL for searches, 1 hour TTL for project details) with stale-cache fallback on network/API errors.
+- **Animated Progress Bar with Speed & ETA** (`src/dashboard.rs`): upgraded the status-bar progress indicator to a smooth animated gradient bar with leading-edge glow (respecting `reduce_motion`) plus live throughput (`X.X/s`) and ETA (`~12s left`).
+- **Host Capacity Warnings & Telemetry** (`src/world_page.rs`): added live `X/16 slots` and `HIGH LOAD` badges plus threshold warnings at 5+ players, 8+ players, 16/16 full tunnel, and low free RAM (<1536 MB, cached every 2.5s).
+
+### Changed
+- **Website Download Links & Release Hardening** (`website/index.html`, `.github/workflows/release.yml`, `docs/WINDOWS.md`, `docs/screenshots/`, `website/assets/screenshots/`): updated download links and copy snippets to `v0.1.17`, refreshed full-bleed `1150×740` screenshots, and hardened Authenticode signing to sign and verify both `nebula-launcher.exe` and the NSIS installer.
+
 ## [0.1.16] - 2026-12-19
 
 ### Added
