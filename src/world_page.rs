@@ -562,15 +562,13 @@ impl WorldPage {
         event: &mut Option<Event>,
     ) {
         let p = theme::palette(ui.ctx());
-        let (connected_guests, invited_names, is_locked) = {
+        let (connected_guests, invited_names, is_locked, net_info) = {
             let Some(host) = &self.host else {
                 return;
             };
-            (
-                host.connected_guests(),
-                host.invited_usernames(),
-                host.is_locked(),
-            )
+            let guests = host.connected_guests();
+            let net = host.network_info(&guests);
+            (guests, host.invited_usernames(), host.is_locked(), net)
         };
         let world = self.world_name.as_deref().unwrap_or("your world");
         let player_badge = match connected_guests.len() {
@@ -608,6 +606,23 @@ impl WorldPage {
             }
             if is_locked {
                 theme::badge_pill(ui, "Locked", p.warn);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut net_parts = vec![
+                format!("Direct endpoints: {}", net_info.direct_addrs),
+                format!("Relays: {}", net_info.relay_count),
+            ];
+            if let Some(avg) = net_info.avg_rtt_ms {
+                net_parts.push(format!("Avg RTT: {avg} ms"));
+            }
+            ui.label(RichText::new(net_parts.join(" · ")).small().color(p.muted));
+            if net_info.relayed_guests > 0 {
+                theme::badge_pill(
+                    ui,
+                    &format!("{} relayed (NAT)", net_info.relayed_guests),
+                    p.warn,
+                );
             }
         });
         if let Some((critical, warning)) =
@@ -701,14 +716,17 @@ impl WorldPage {
             for guest in &connected_guests {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&guest.username).strong());
+                    let route_color = match (guest.is_relay, guest.rtt_ms) {
+                        (_, Some(ms)) if ms >= 150 => p.error,
+                        (true, _) => p.warn,
+                        (false, Some(_)) => p.online,
+                        (false, None) => p.muted,
+                    };
+                    theme::badge_pill(ui, &guest.route, route_color);
                     ui.label(
-                        RichText::new(format!(
-                            "{} · {}",
-                            guest.route,
-                            format_duration(guest.connected_secs)
-                        ))
-                        .color(MUTED)
-                        .size(12.0),
+                        RichText::new(format_duration(guest.connected_secs))
+                            .color(MUTED)
+                            .size(12.0),
                     );
                     if ui
                         .small_button("Kick")

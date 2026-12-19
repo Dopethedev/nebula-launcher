@@ -44,6 +44,8 @@ pub struct ServerConfig {
     pub motd: String,
     pub low_end_gc: bool,
     pub eula_accepted: bool,
+    pub network_compression_threshold: i32,
+    pub sync_chunk_writes: bool,
 }
 
 impl Default for ServerConfig {
@@ -58,6 +60,8 @@ impl Default for ServerConfig {
             motd: "Nebula Dedicated Server".to_owned(),
             low_end_gc: true,
             eula_accepted: false,
+            network_compression_threshold: 256,
+            sync_chunk_writes: false,
         }
     }
 }
@@ -80,11 +84,18 @@ struct PrepareTask {
     progress: watch::Receiver<Progress>,
 }
 
+struct OptimizeTask {
+    task: JoinHandle<Result<String>>,
+    progress: watch::Receiver<Progress>,
+}
+
 pub struct ServerManager {
     root: PathBuf,
     pub config: ServerConfig,
     running: Option<RunningServer>,
     preparing: Option<PrepareTask>,
+    optimizing: Option<OptimizeTask>,
+    optimize_status: Option<String>,
     logs: Arc<Mutex<VecDeque<String>>>,
     error: Option<String>,
 }
@@ -103,6 +114,8 @@ impl ServerManager {
             config,
             running: None,
             preparing: None,
+            optimizing: None,
+            optimize_status: None,
             logs: Arc::new(Mutex::new(VecDeque::new())),
             error: None,
         }
@@ -113,7 +126,7 @@ impl ServerManager {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.preparing.is_some()
+        self.preparing.is_some() || self.optimizing.is_some()
     }
 
     pub fn save_config(&self) {
@@ -152,6 +165,32 @@ impl ServerManager {
             }
         }
 
+        // Poll server optimization mod-bundle task.
+        if let Some(opt) = self.optimizing.as_ref() {
+            if !opt.task.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            } else if let Some(opt) = self.optimizing.take() {
+                match runtime.block_on(opt.task) {
+                    Ok(Ok(msg)) => {
+                        self.optimize_status = Some(msg.clone());
+                        self.error = None;
+                        push_log(&self.logs, &msg);
+                        return Some(ServerAction::Message(msg, false));
+                    }
+                    Ok(Err(err)) => {
+                        let msg = format!("Server optimization failed: {err:#}");
+                        self.error = Some(msg.clone());
+                        return Some(ServerAction::Message(msg, true));
+                    }
+                    Err(err) => {
+                        let msg = format!("Server optimization stopped: {err}");
+                        self.error = Some(msg.clone());
+                        return Some(ServerAction::Message(msg, true));
+                    }
+                }
+            }
+        }
+
         // Poll download/prepare task.
         let prep = self.preparing.as_ref()?;
         if !prep.task.is_finished() {
@@ -185,6 +224,35 @@ impl ServerManager {
                 Some(ServerAction::Message(msg, true))
             }
         }
+    }
+
+    fn start_optimize(&mut self, runtime: &Runtime) {
+        if self.is_busy() || self.is_running() {
+            return;
+        }
+        self.error = None;
+        self.optimize_status = None;
+        // Tune server.properties defaults for smoother 10–20+ player hosting.
+        self.config.view_distance = self.config.view_distance.min(8);
+        self.config.simulation_distance = self.config.simulation_distance.min(5);
+        self.config.network_compression_threshold = 256;
+        self.config.sync_chunk_writes = false;
+        self.config.low_end_gc = true;
+        self.save_config();
+        let _ = write_server_properties(&self.root, &self.config);
+
+        let target = crate::content::ModrinthTarget {
+            mc_version: self.config.mc_version.trim().to_owned(),
+            loader: crate::setup::loaders::LoaderKind::Fabric,
+        };
+        let root = self.root.clone();
+        let (tx, rx) = watch::channel(Progress::phase("Checking server optimization mods"));
+        self.optimizing = Some(OptimizeTask {
+            task: runtime.spawn(crate::content::install_server_optimization_mods(
+                target, root, tx,
+            )),
+            progress: rx,
+        });
     }
 
     fn start_prepare(&mut self, runtime: &Runtime) {
@@ -364,6 +432,15 @@ impl ServerManager {
                             egui::DragValue::new(&mut self.config.simulation_distance)
                                 .range(4..=16),
                         );
+                        ui.label("Compress:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.config.network_compression_threshold)
+                                .range(-1..=1024)
+                                .speed(8),
+                        )
+                        .on_hover_text(
+                            "network-compression-threshold in server.properties (256 recommended for multiplayer).",
+                        );
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("MOTD:");
@@ -372,6 +449,8 @@ impl ServerManager {
                                 .desired_width(240.0),
                         );
                         ui.checkbox(&mut self.config.low_end_gc, "Low-end G1GC flags");
+                        ui.checkbox(&mut self.config.sync_chunk_writes, "Sync chunk writes")
+                            .on_hover_text("Keep unchecked for async disk I/O (much smoother multiplayer).");
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(
@@ -386,6 +465,16 @@ impl ServerManager {
                 if let Some(prep) = &self.preparing {
                     let prog = *prep.progress.borrow();
                     ui.label(RichText::new(format!("{}…", prog.label)).color(p.accent_icon));
+                } else if let Some(opt) = &self.optimizing {
+                    let prog = *opt.progress.borrow();
+                    let count = if prog.total > 0 {
+                        format!(" ({}/{})", prog.done, prog.total)
+                    } else {
+                        String::new()
+                    };
+                    ui.label(
+                        RichText::new(format!("{}…{count}", prog.label)).color(p.accent_icon),
+                    );
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         if let Some(running) = &self.running {
@@ -415,17 +504,37 @@ impl ServerManager {
                                 let _ = fs::create_dir_all(&self.root);
                                 crate::open_folder(&self.root);
                             }
-                        } else if ui
-                            .add_enabled(
-                                self.config.eula_accepted,
-                                primary_button("Install & Start Server"),
-                            )
-                            .on_disabled_hover_text("Check the Minecraft EULA box above first.")
-                            .clicked()
-                        {
-                            self.start_prepare(runtime);
+                        } else {
+                            if ui
+                                .add_enabled(
+                                    self.config.eula_accepted,
+                                    primary_button("Install & Start Server"),
+                                )
+                                .on_disabled_hover_text("Check the Minecraft EULA box above first.")
+                                .clicked()
+                            {
+                                self.start_prepare(runtime);
+                            }
+                            if ui
+                                .button("Optimize Server")
+                                .on_hover_text(
+                                    "Install Lithium, FerriteCore, ModernFix, ScalableLux, Krypton, ServerCore & VMP and tune server.properties for 10–20+ players.",
+                                )
+                                .clicked()
+                            {
+                                self.start_optimize(runtime);
+                            }
+                            if ui.button("Open folder").clicked() {
+                                let _ = fs::create_dir_all(&self.root);
+                                crate::open_folder(&self.root);
+                            }
                         }
                     });
+                }
+
+                if let Some(status) = &self.optimize_status {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(status).small().color(p.online));
                 }
 
                 if let Some(err) = &self.error {
@@ -490,7 +599,8 @@ fn is_server_ready_line(line: &str) -> bool {
 }
 
 fn build_server_args(ram_mb: u32, low_end_gc: bool, jar_path: &Path) -> Vec<String> {
-    let mut args = vec!["-Xms512m".to_owned(), format!("-Xmx{}M", ram_mb.max(1024))];
+    let heap = ram_mb.max(1024);
+    let mut args = vec![format!("-Xms{heap}M"), format!("-Xmx{heap}M")];
     if low_end_gc {
         args.extend(offline::LOW_END_JVM_ARGS.iter().map(|s| (*s).to_owned()));
     }
@@ -524,6 +634,19 @@ fn write_server_properties(root: &Path, cfg: &ServerConfig) -> Result<()> {
         ("max-players", cfg.max_players.to_string()),
         ("motd", cfg.motd.replace(['\r', '\n'], " ")),
         ("white-list", "false".to_owned()),
+        (
+            "network-compression-threshold",
+            cfg.network_compression_threshold.to_string(),
+        ),
+        (
+            "sync-chunk-writes",
+            if cfg.sync_chunk_writes {
+                "true"
+            } else {
+                "false"
+            }
+            .to_owned(),
+        ),
     ];
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
@@ -689,6 +812,8 @@ mod tests {
         assert!(text.contains("simulation-distance=6\n"));
         assert!(text.contains("max-players=25\n"));
         assert!(text.contains("motd=Friends SMP\n"));
+        assert!(text.contains("network-compression-threshold=256\n"));
+        assert!(text.contains("sync-chunk-writes=false\n"));
         assert_eq!(text.matches("view-distance=").count(), 1);
     }
 

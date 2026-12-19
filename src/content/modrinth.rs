@@ -1117,7 +1117,53 @@ pub const LOW_END_MODS: &[(&str, &str)] = &[
     ("FerriteCore", "uXXizFIs"),
     ("Entity Culling", "NNAgCjsB"),
     ("ImmediatelyFast", "5ZwdcRci"),
+    ("ModernFix", "nmDcB62a"),
+    ("ScalableLux", "Ps1zyz6x"),
+    ("Krypton", "fQEb0iXm"),
+    ("BadOptimizations", "g96Z4WVZ"),
 ];
+
+/// Verified server-safe Modrinth project IDs for headless Fabric dedicated servers
+/// (no client-only rendering mods).
+pub const SERVER_OPT_MODS: &[(&str, &str)] = &[
+    ("Lithium", "gvQqBUqZ"),
+    ("FerriteCore", "uXXizFIs"),
+    ("ModernFix", "nmDcB62a"),
+    ("ScalableLux", "Ps1zyz6x"),
+    ("Krypton", "fQEb0iXm"),
+    ("ServerCore", "4WWQxlQP"),
+    ("Very Many Players", "wnEe9KBa"),
+];
+
+const MOD_LOCKS: &str = ".nebula-mod-locks.json";
+
+/// Load the set of mod filenames locked (pinned) against bulk updates or accidental removal.
+pub fn load_mod_locks(game: &Path) -> BTreeSet<String> {
+    match fs::read(game.join(MOD_LOCKS)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => BTreeSet::new(),
+    }
+}
+
+fn save_mod_locks(game: &Path, locks: &BTreeSet<String>) -> Result<()> {
+    let json = serde_json::to_vec_pretty(locks)?;
+    crate::setup::write_atomic(&game.join(MOD_LOCKS), &json)?;
+    Ok(())
+}
+
+/// Toggle the update-lock flag for `filename` and return its new locked state.
+pub fn toggle_mod_lock(game: &Path, filename: &str) -> Result<bool> {
+    ensure!(portable_name(filename), "Invalid mod filename.");
+    let mut locks = load_mod_locks(game);
+    let now_locked = if locks.remove(filename) {
+        false
+    } else {
+        locks.insert(filename.to_owned());
+        true
+    };
+    save_mod_locks(game, &locks)?;
+    Ok(now_locked)
+}
 
 const LOW_END_GAME_OPTIONS: &[(&str, &str)] = &[
     ("renderDistance", "6"),
@@ -1171,38 +1217,36 @@ pub fn apply_low_end_game_options(game: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Install Nebula's verified Low-End / Performance Modrinth mod bundle and apply
-/// low-end `options.txt` defaults for a modded instance.
-pub async fn install_low_end_preset_for(
-    target: Target,
-    game: PathBuf,
-    progress: watch::Sender<Progress>,
+/// Install a curated Modrinth mod bundle into `game/mods` with locking,
+/// dependency resolution, and SHA-512 hardlink caching.
+async fn install_mod_bundle_for(
+    bundle_name: &str,
+    mods: &[(&str, &str)],
+    target: &Target,
+    game: &Path,
+    progress: &watch::Sender<Progress>,
 ) -> Result<String> {
-    ensure!(
-        target.loader.is_modded(),
-        "Low-End preset requires a modded instance (Fabric, Quilt, Forge, or NeoForge)."
-    );
     let client = client()?;
     let directory = game.join("mods");
     let _lock = installation_lock(&game.join(".nebula-content.lock"))?;
     fs::create_dir_all(&directory)?;
-    let mut index = installed_index(&game)?;
+    let mut index = installed_index(game)?;
     index.retain(|_, entry| {
         portable_name(&entry.filename) && directory.join(&entry.filename).is_file()
     });
 
     let mut chosen = Vec::new();
     let mut skipped = Vec::new();
-    for (idx, (title, id)) in LOW_END_MODS.iter().enumerate() {
+    for (idx, (title, id)) in mods.iter().enumerate() {
         progress.send_replace(Progress {
             label: "Checking performance mods",
             done: idx,
-            total: LOW_END_MODS.len(),
+            total: mods.len(),
         });
         if index.contains_key(*id) {
             continue;
         }
-        match best_release_for(&client, id, Kind::Mod, &target).await {
+        match best_release_for(&client, id, Kind::Mod, target).await {
             Ok(release) => chosen.push(release),
             Err(_) => skipped.push(*title),
         }
@@ -1211,8 +1255,8 @@ pub async fn install_low_end_preset_for(
     let mut installed_count = 0usize;
     let mut kept_existing = 0usize;
     if !chosen.is_empty() {
-        let releases = resolve_mods_for(&client, chosen, BTreeSet::new(), &index, &target).await?;
-        let staging = tempfile::tempdir_in(&game)?;
+        let releases = resolve_mods_for(&client, chosen, BTreeSet::new(), &index, target).await?;
+        let staging = tempfile::tempdir_in(game)?;
         let mut incoming = BTreeMap::new();
         for release in releases.into_values() {
             if let Some(installed) = index.get(&release.project_id) {
@@ -1275,16 +1319,13 @@ pub async fn install_low_end_preset_for(
             }
         }
         result?;
-    } else if skipped.len() == LOW_END_MODS.len() {
+    } else if skipped.len() == mods.len() {
         bail!(
-            "No Low-End preset mods are available for {} {}.",
+            "No {bundle_name} mods are available for {} {}.",
             target.loader.label(),
             target.mc_version
         );
     }
-
-    progress.send_replace(Progress::phase("Applying low-end game options"));
-    apply_low_end_game_options(&game)?;
 
     let mut details = Vec::new();
     if installed_count > 0 {
@@ -1298,8 +1339,49 @@ pub async fn install_low_end_preset_for(
     if !skipped.is_empty() {
         details.push(format!("skipped unavailable: {}", skipped.join(", ")));
     }
-    details.push("tuned options.txt & G1GC flags".to_owned());
-    Ok(format!("Low-End preset applied ({}).", details.join(", ")))
+    Ok(details.join(", "))
+}
+
+/// Install Nebula's verified Low-End / Performance Modrinth mod bundle and apply
+/// low-end `options.txt` defaults for a modded instance.
+pub async fn install_low_end_preset_for(
+    target: Target,
+    game: PathBuf,
+    progress: watch::Sender<Progress>,
+) -> Result<String> {
+    ensure!(
+        target.loader.is_modded(),
+        "Low-End preset requires a modded instance (Fabric, Quilt, Forge, or NeoForge)."
+    );
+    let summary =
+        install_mod_bundle_for("Low-End preset", LOW_END_MODS, &target, &game, &progress).await?;
+    progress.send_replace(Progress::phase("Applying low-end game options"));
+    apply_low_end_game_options(&game)?;
+    Ok(format!(
+        "Low-End preset applied ({summary}, tuned options.txt & G1GC flags)."
+    ))
+}
+
+/// Install Nebula's verified server-safe optimization bundle into a Fabric
+/// dedicated server's `mods/` directory.
+pub async fn install_server_optimization_mods(
+    target: Target,
+    server_root: PathBuf,
+    progress: watch::Sender<Progress>,
+) -> Result<String> {
+    ensure!(
+        target.loader == LoaderKind::Fabric,
+        "Dedicated server optimization stack targets Fabric."
+    );
+    let summary = install_mod_bundle_for(
+        "Server optimization",
+        SERVER_OPT_MODS,
+        &target,
+        &server_root,
+        &progress,
+    )
+    .await?;
+    Ok(format!("Server optimized ({summary})."))
 }
 
 pub(super) fn file_matches(path: &Path, hashes: &Hashes) -> Result<bool> {
@@ -1518,13 +1600,31 @@ mod tests {
     }
 
     #[test]
-    fn low_end_mod_ids_are_valid() {
-        for (title, id) in LOW_END_MODS {
+    fn low_end_and_server_mod_ids_are_valid() {
+        for (title, id) in LOW_END_MODS.iter().chain(SERVER_OPT_MODS.iter()) {
             assert!(
                 project_id(id).is_ok(),
                 "invalid Modrinth ID for {title}: {id}"
             );
         }
+        // Server stack must not include client-only rendering mods.
+        for client_only in ["AANobbMI", "NNAgCjsB", "5ZwdcRci", "g96Z4WVZ"] {
+            assert!(
+                SERVER_OPT_MODS.iter().all(|(_, id)| *id != client_only),
+                "client-only mod {client_only} must not be in SERVER_OPT_MODS"
+            );
+        }
+    }
+
+    #[test]
+    fn mod_locks_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_mod_locks(dir.path()).is_empty());
+        assert!(toggle_mod_lock(dir.path(), "sodium.jar").unwrap());
+        assert!(load_mod_locks(dir.path()).contains("sodium.jar"));
+        assert!(!toggle_mod_lock(dir.path(), "sodium.jar").unwrap());
+        assert!(load_mod_locks(dir.path()).is_empty());
+        assert!(toggle_mod_lock(dir.path(), "../evil.jar").is_err());
     }
 
     #[test]

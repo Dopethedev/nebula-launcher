@@ -319,6 +319,8 @@ struct Nebula {
     world_shelf: dashboard::WorldShelf,
     world_backups: world_backup::WorldBackupManager,
     server: server::ServerManager,
+    confirm_close_host: bool,
+    force_close: bool,
     world_search: String,
     new_account_name: String,
     first_run: first_run::FirstRun,
@@ -467,6 +469,8 @@ impl Nebula {
             world_shelf: dashboard::WorldShelf::default(),
             world_backups: world_backup::WorldBackupManager::default(),
             server: server::ServerManager::default(),
+            confirm_close_host: false,
+            force_close: false,
             world_search: String::new(),
             new_account_name: String::new(),
             first_run: first_run::FirstRun::new(),
@@ -1795,9 +1799,23 @@ impl Nebula {
                                     &mut offline.low_end_mode,
                                     "Low-End Performance Mode (tuned G1GC flags)",
                                 );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("JVM GC preset:");
+                                    egui::ComboBox::from_id_salt("jvm_gc_preset_combo")
+                                        .selected_text(offline.jvm_preset.label())
+                                        .show_ui(ui, |ui| {
+                                            for &preset in offline::JvmPreset::ALL {
+                                                ui.selectable_value(
+                                                    &mut offline.jvm_preset,
+                                                    preset,
+                                                    preset.label(),
+                                                );
+                                            }
+                                        });
+                                });
                                 ui.label(
                                     RichText::new(
-                                        "Reduces GC stutters and memory pressure on low-end PCs. Automatically skipped if you set custom GC flags below.",
+                                        "Matches -Xms and -Xmx to eliminate heap-resize stutters. Auto selects Low-End G1GC (≤4 GB), Standard G1GC (4–8 GB), or Gen ZGC (10 GB+), and enables Compact Object Headers on Java 25+.",
                                     )
                                     .small()
                                     .color(p.muted),
@@ -2255,6 +2273,7 @@ impl Nebula {
                     profile.ram_mb = ram;
                 }
                 profile.low_end_mode = self.profile.offline.low_end_mode;
+                profile.jvm_preset = self.profile.offline.jvm_preset;
                 profile.wrapper_command = self.profile.offline.wrapper_command.clone();
                 Ok(profile)
             })
@@ -3357,6 +3376,13 @@ impl Nebula {
 
 impl eframe::App for Nebula {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let hosting_active = self.worlds.is_sharing() || self.server.is_running();
+        if !self.force_close && hosting_active && ui.ctx().input(|i| i.viewport().close_requested())
+        {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close_host = true;
+        }
         let reduce_motion = self.profile.reduce_motion;
         self.egui_ctx = Some(ui.ctx().clone());
         theme::apply_visuals(
@@ -3707,13 +3733,51 @@ impl eframe::App for Nebula {
                                         Page::Friends => self.friends_page(ui),
                                         Page::Console => {
                                             let log = self.game_log_path();
-                                            self.console_state.show(
+                                            if let Some(fix) = self.console_state.show(
                                                 ui,
                                                 &self.runtime,
                                                 &self.console_buf,
                                                 self.child.is_some(),
                                                 log.as_deref(),
-                                            );
+                                            ) {
+                                                match fix {
+                                                    console::CrashFixAction::BumpRam4Gb => {
+                                                        self.profile.offline.ram_mb =
+                                                            self.profile.offline.ram_mb.max(4096);
+                                                        if let Some(id) = self
+                                                            .profile
+                                                            .active_instance
+                                                            .as_deref()
+                                                        {
+                                                            self.instances.update_ram(
+                                                                id,
+                                                                self.profile.offline.ram_mb,
+                                                            );
+                                                        }
+                                                        self.set_message(
+                                                            format!(
+                                                                "Allocated RAM set to {} MB. Try launching again.",
+                                                                self.profile.offline.ram_mb
+                                                            ),
+                                                            false,
+                                                        );
+                                                    }
+                                                    console::CrashFixAction::OpenSettings => {
+                                                        self.navigate(Page::Settings);
+                                                    }
+                                                    console::CrashFixAction::OpenMods => {
+                                                        self.navigate(Page::Mods);
+                                                    }
+                                                    console::CrashFixAction::EnableLowEnd => {
+                                                        self.profile.offline.low_end_mode = true;
+                                                        self.set_message(
+                                                            "Low-End Performance Mode enabled."
+                                                                .to_owned(),
+                                                            false,
+                                                        );
+                                                    }
+                                                }
+                                            }
                                         }
                                         Page::Settings => self.settings_page(ui),
                                     }
@@ -3724,6 +3788,55 @@ impl eframe::App for Nebula {
             });
         self.instances
             .show_modals(ui.ctx(), &self.runtime, &mut self.profile.active_instance);
+        if self.confirm_close_host {
+            let hosting_desc = match (self.worlds.is_sharing(), self.server.is_running()) {
+                (true, true) => "a shared Iroh world and a dedicated server",
+                (true, false) => "a shared Iroh world",
+                (false, true) => "a dedicated server",
+                (false, false) => "",
+            };
+            if hosting_desc.is_empty() {
+                self.confirm_close_host = false;
+            } else {
+                let mut open = true;
+                let p = theme::palette(ui.ctx());
+                egui::Window::new("Keep hosting?")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(360.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "You are currently hosting {hosting_desc}. Closing Nebula will disconnect connected players."
+                            ))
+                            .color(p.text),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(primary_button("Minimize & keep hosting")).clicked() {
+                                self.confirm_close_host = false;
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                            if ui.button("Stop & exit").clicked() {
+                                self.confirm_close_host = false;
+                                self.force_close = true;
+                                self.worlds.stop_sharing();
+                                self.server.stop();
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_close_host = false;
+                            }
+                        });
+                    });
+                if !open {
+                    self.confirm_close_host = false;
+                }
+            }
+        }
         let backup_game_dir = self.active_game_dir();
         let can_modify_backups = self.child.is_none()
             && !self.setup.is_busy()

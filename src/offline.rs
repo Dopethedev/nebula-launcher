@@ -43,6 +43,9 @@ pub struct OfflineProfile {
     /// Enable tuned low-overhead G1GC JVM flags for low-end PCs.
     #[serde(default)]
     pub low_end_mode: bool,
+    /// Smart garbage-collector preset (`Auto`, `LowEndG1`, `StandardG1`, `HighEndZgc`).
+    #[serde(default)]
+    pub jvm_preset: JvmPreset,
     /// Optional wrapper command prefix (e.g. `gamemoderun mangohud`).
     #[serde(default)]
     pub wrapper_command: String,
@@ -73,6 +76,7 @@ impl Default for OfflineProfile {
             skin_slim: false,
             jvm_args: String::new(),
             low_end_mode: false,
+            jvm_preset: JvmPreset::Auto,
             wrapper_command: String::new(),
             window_width: None,
             window_height: None,
@@ -336,7 +340,11 @@ impl OfflineProfile {
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let ram_mb = self.ram_mb.max(RAM_MIN_MB);
-        command.args(["-Xms512m".to_owned(), format!("-Xmx{ram_mb}M")]);
+        let java_major = detect_java_major(Path::new(&java_bin));
+        let use_matched_xms =
+            self.low_end_mode || self.jvm_preset != JvmPreset::Auto || ram_mb >= 2048;
+        let xms_mb = if use_matched_xms { ram_mb } else { 512 };
+        command.args([format!("-Xms{xms_mb}M"), format!("-Xmx{ram_mb}M")]);
 
         if let Some(logging) = base
             .logging
@@ -459,9 +467,15 @@ impl OfflineProfile {
             }
         }
 
-        // Low-end G1GC tuning flags (skipped if user supplied a custom GC flag).
-        if self.low_end_mode {
-            command.args(low_end_jvm_args(&self.jvm_args));
+        // Smart JVM GC preset flags (skipped if user supplied a custom GC flag).
+        if self.low_end_mode || self.jvm_preset != JvmPreset::Auto {
+            command.args(jvm_preset_args(
+                self.jvm_preset,
+                ram_mb,
+                self.low_end_mode,
+                &self.jvm_args,
+                java_major,
+            ));
         }
 
         // Extra user-supplied JVM args (before Mojang/loader JVM args).
@@ -595,6 +609,53 @@ impl OfflineProfile {
     }
 }
 
+/// Hardware-aware JVM garbage-collector presets.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum JvmPreset {
+    /// Picks LowEndG1 (≤4 GB or low-end mode), HighEndZgc (≥10 GB), or StandardG1.
+    #[default]
+    Auto,
+    /// Tuned low-overhead G1GC for low-end PCs and 2–4 GB heaps.
+    LowEndG1,
+    /// Modern Aikar-style G1GC baseline for 4–8 GB modded setups and servers.
+    StandardG1,
+    /// Generational ZGC for 10 GB+ heaps on modern multi-core CPUs.
+    HighEndZgc,
+}
+
+impl JvmPreset {
+    pub const ALL: &[Self] = &[
+        Self::Auto,
+        Self::LowEndG1,
+        Self::StandardG1,
+        Self::HighEndZgc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Recommended)",
+            Self::LowEndG1 => "Low-End G1GC (2–4 GB)",
+            Self::StandardG1 => "Standard G1GC (4–8 GB)",
+            Self::HighEndZgc => "High-End Gen ZGC (10 GB+)",
+        }
+    }
+
+    pub fn resolve(self, ram_mb: u32, low_end_mode: bool) -> Self {
+        match self {
+            Self::Auto => {
+                if low_end_mode || ram_mb <= 4096 {
+                    Self::LowEndG1
+                } else if ram_mb >= 10_240 {
+                    Self::HighEndZgc
+                } else {
+                    Self::StandardG1
+                }
+            }
+            explicit => explicit,
+        }
+    }
+}
+
 /// Low-overhead G1GC JVM flags tuned for low-end PCs and smaller heaps.
 pub const LOW_END_JVM_ARGS: &[&str] = &[
     "-XX:+UseG1GC",
@@ -609,9 +670,37 @@ pub const LOW_END_JVM_ARGS: &[&str] = &[
     "-XX:InitiatingHeapOccupancyPercent=20",
 ];
 
-/// Returns `LOW_END_JVM_ARGS` unless `existing_jvm_args` already selects a GC algorithm.
-pub fn low_end_jvm_args(existing_jvm_args: &str) -> &'static [&'static str] {
-    let has_custom_gc = split_shell_args(existing_jvm_args).iter().any(|arg| {
+/// Modern Aikar-style G1GC baseline for medium/modded setups (4–8 GB).
+pub const STANDARD_G1_JVM_ARGS: &[&str] = &[
+    "-XX:+UseG1GC",
+    "-XX:+ParallelRefProcEnabled",
+    "-XX:MaxGCPauseMillis=200",
+    "-XX:+UnlockExperimentalVMOptions",
+    "-XX:+DisableExplicitGC",
+    "-XX:+AlwaysPreTouch",
+    "-XX:G1NewSizePercent=30",
+    "-XX:G1MaxNewSizePercent=40",
+    "-XX:G1HeapRegionSize=8M",
+    "-XX:G1ReservePercent=20",
+    "-XX:G1HeapWastePercent=5",
+    "-XX:G1MixedGCCountTarget=4",
+    "-XX:InitiatingHeapOccupancyPercent=15",
+    "-XX:G1MixedGCLiveThresholdPercent=90",
+    "-XX:G1RSetUpdatingPauseTimePercent=5",
+    "-XX:SurvivorRatio=32",
+];
+
+/// Generational ZGC preset for high-RAM modern PCs (10 GB+).
+pub const HIGH_END_ZGC_JVM_ARGS: &[&str] = &[
+    "-XX:+UseZGC",
+    "-XX:+ZGenerational",
+    "-XX:+AlwaysPreTouch",
+    "-XX:+UnlockExperimentalVMOptions",
+];
+
+/// Returns `true` if `existing_jvm_args` already explicitly selects a GC algorithm.
+fn has_custom_gc_flag(existing_jvm_args: &str) -> bool {
+    split_shell_args(existing_jvm_args).iter().any(|arg| {
         matches!(
             arg.as_str(),
             "-XX:+UseG1GC"
@@ -621,8 +710,64 @@ pub fn low_end_jvm_args(existing_jvm_args: &str) -> &'static [&'static str] {
                 | "-XX:+UseSerialGC"
                 | "-XX:+UseConcMarkSweepGC"
         )
-    });
-    if has_custom_gc { &[] } else { LOW_END_JVM_ARGS }
+    })
+}
+
+/// Returns `LOW_END_JVM_ARGS` unless `existing_jvm_args` already selects a GC algorithm.
+#[cfg(test)]
+pub fn low_end_jvm_args(existing_jvm_args: &str) -> &'static [&'static str] {
+    if has_custom_gc_flag(existing_jvm_args) {
+        &[]
+    } else {
+        LOW_END_JVM_ARGS
+    }
+}
+
+/// Compute JVM tuning flags for the selected preset, adding `-XX:+UseCompactObjectHeaders`
+/// on Java 25+ runtimes. Returns empty if the user already specified a GC algorithm.
+pub fn jvm_preset_args(
+    preset: JvmPreset,
+    ram_mb: u32,
+    low_end_mode: bool,
+    existing_jvm_args: &str,
+    java_major: Option<u32>,
+) -> Vec<&'static str> {
+    if has_custom_gc_flag(existing_jvm_args) {
+        return Vec::new();
+    }
+    let mut args: Vec<&'static str> = match preset.resolve(ram_mb, low_end_mode) {
+        JvmPreset::LowEndG1 | JvmPreset::Auto => LOW_END_JVM_ARGS.to_vec(),
+        JvmPreset::StandardG1 => STANDARD_G1_JVM_ARGS.to_vec(),
+        JvmPreset::HighEndZgc => HIGH_END_ZGC_JVM_ARGS.to_vec(),
+    };
+    if java_major.is_some_and(|v| v >= 25) {
+        args.push("-XX:+UseCompactObjectHeaders");
+    }
+    args
+}
+
+/// Parse the major Java version number from `java -version` output (e.g. `21`, `25`, `8`).
+pub fn parse_java_major(version_output: &str) -> Option<u32> {
+    let quoted = version_output.split('"').nth(1)?;
+    if let Some(rest) = quoted.strip_prefix("1.") {
+        rest.split('.').next()?.parse::<u32>().ok()
+    } else {
+        quoted
+            .split(['.', '-', '+', '_'])
+            .next()?
+            .parse::<u32>()
+            .ok()
+    }
+}
+
+fn detect_java_major(java_bin: &Path) -> Option<u32> {
+    let out = Command::new(java_bin).arg("-version").output().ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    parse_java_major(&combined)
 }
 
 fn build_launch_command(wrapper_command: &str, java_bin: &str) -> Command {
@@ -1245,5 +1390,43 @@ mod launch_tests {
         assert_eq!(low_end_jvm_args("-Dfoo=bar"), LOW_END_JVM_ARGS);
         assert!(low_end_jvm_args("-XX:+UseZGC").is_empty());
         assert!(low_end_jvm_args("-Dfoo=1 -XX:+UseG1GC").is_empty());
+    }
+
+    #[test]
+    fn jvm_presets_resolve_and_add_java25_compact_headers() {
+        assert_eq!(JvmPreset::Auto.resolve(3072, false), JvmPreset::LowEndG1);
+        assert_eq!(JvmPreset::Auto.resolve(6144, false), JvmPreset::StandardG1);
+        assert_eq!(JvmPreset::Auto.resolve(12288, false), JvmPreset::HighEndZgc);
+        assert_eq!(JvmPreset::Auto.resolve(12288, true), JvmPreset::LowEndG1);
+
+        let zgc = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(25));
+        assert!(zgc.contains(&"-XX:+UseZGC"));
+        assert!(zgc.contains(&"-XX:+ZGenerational"));
+        assert!(zgc.contains(&"-XX:+UseCompactObjectHeaders"));
+
+        let std_g1 = jvm_preset_args(JvmPreset::StandardG1, 6144, false, "", Some(21));
+        assert!(std_g1.contains(&"-XX:+UseG1GC"));
+        assert!(!std_g1.contains(&"-XX:+UseCompactObjectHeaders"));
+
+        assert!(
+            jvm_preset_args(
+                JvmPreset::HighEndZgc,
+                12288,
+                false,
+                "-XX:+UseG1GC",
+                Some(25)
+            )
+            .is_empty()
+        );
+
+        assert_eq!(
+            parse_java_major(r#"openjdk version "21.0.4" 2024-07-16"#),
+            Some(21)
+        );
+        assert_eq!(
+            parse_java_major(r#"openjdk version "25-ea" 2025-09-16"#),
+            Some(25)
+        );
+        assert_eq!(parse_java_major(r#"java version "1.8.0_421""#), Some(8));
     }
 }

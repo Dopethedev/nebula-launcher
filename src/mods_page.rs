@@ -227,6 +227,7 @@ pub struct ModsPage {
     pack_update_check_task: Option<JoinHandle<Result<Vec<PackUpdate>>>>,
     pack_update_status: Option<String>,
     mods_list: Vec<InstalledEntry>,
+    mod_locks: std::collections::BTreeSet<String>,
     resource_packs_list: Vec<InstalledEntry>,
     shaders_list: Vec<InstalledEntry>,
     worlds_list: Vec<String>,
@@ -276,6 +277,7 @@ impl ModsPage {
             pack_update_check_task: None,
             pack_update_status: None,
             mods_list: Vec::new(),
+            mod_locks: std::collections::BTreeSet::new(),
             resource_packs_list: Vec::new(),
             shaders_list: Vec::new(),
             worlds_list: Vec::new(),
@@ -861,7 +863,12 @@ impl ModsPage {
                 && let Some(root) = self.root.clone()
             {
                 self.pack_updates.retain(|u| u.pack_id != pack.id);
+                let backup_dir = pack.game_dir();
                 self.start(runtime, move |report| async move {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::world_backup::auto_backup_all_worlds(&backup_dir, 5)
+                    })
+                    .await;
                     content::update_installed_pack(root, pack, upd.new_version_id, report)
                         .await
                         .map(|updated| Completion::PackUpdated(Box::new(updated)))
@@ -897,11 +904,19 @@ impl ModsPage {
                     {
                         run_check_updates = true;
                     }
-                    if !self.mod_updates.is_empty()
+                    let unlocked_count = self
+                        .mod_updates
+                        .iter()
+                        .filter(|u| !self.mod_locks.contains(&u.current_filename))
+                        .count();
+                    if unlocked_count > 0
                         && ui
                             .add_enabled(
                                 game.is_some() && can_install,
-                                primary_button(&format!("Update all ({})", self.mod_updates.len())),
+                                primary_button(&format!("Update all ({unlocked_count})")),
+                            )
+                            .on_hover_text(
+                                "Auto-backs up worlds first and skips any pinned/locked mods.",
                             )
                             .clicked()
                     {
@@ -928,6 +943,7 @@ impl ModsPage {
                     ui.label(RichText::new("Installed mods will appear here.").color(p.muted));
                 }
                 for entry in &self.mods_list {
+                    let is_locked = self.mod_locks.contains(&entry.filename);
                     let update = self
                         .mod_updates
                         .iter()
@@ -939,6 +955,9 @@ impl ModsPage {
                             if entry.enabled { "ON" } else { "OFF" },
                             if entry.enabled { p.online } else { p.muted },
                         );
+                        if is_locked {
+                            theme::badge_pill(ui, "LOCKED", p.warn);
+                        }
                         ui.label(RichText::new(&entry.filename).color(if entry.enabled {
                             p.text
                         } else {
@@ -948,13 +967,17 @@ impl ModsPage {
                             theme::badge_pill(
                                 ui,
                                 &format!("-> {}", upd.new_version_number),
-                                p.online,
+                                if is_locked { p.muted } else { p.online },
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(game_dir) = game {
                                 if ui
-                                    .add_enabled(can_install, Button::new("Remove").small())
+                                    .add_enabled(
+                                        can_install && !is_locked,
+                                        Button::new("Remove").small(),
+                                    )
+                                    .on_disabled_hover_text("Unlock this mod before removing.")
                                     .clicked()
                                 {
                                     match content::remove_installed_file(
@@ -968,6 +991,34 @@ impl ModsPage {
                                             self.update_status =
                                                 Some(format!("Removed {}.", entry.filename));
                                             reload_list = true;
+                                        }
+                                        Err(err) => {
+                                            self.update_status = Some(format!("{err:#}"));
+                                        }
+                                    }
+                                }
+                                let lock_label = if is_locked { "Unlock" } else { "Lock" };
+                                if ui
+                                    .add(Button::new(lock_label).small())
+                                    .on_hover_text(if is_locked {
+                                        "Allow bulk updates and removal for this mod."
+                                    } else {
+                                        "Pin this mod version so Update all skips it."
+                                    })
+                                    .clicked()
+                                {
+                                    match content::toggle_mod_lock(game_dir, &entry.filename) {
+                                        Ok(now_locked) => {
+                                            if now_locked {
+                                                self.mod_locks.insert(entry.filename.clone());
+                                            } else {
+                                                self.mod_locks.remove(&entry.filename);
+                                            }
+                                            self.update_status = Some(format!(
+                                                "{} {}.",
+                                                if now_locked { "Locked" } else { "Unlocked" },
+                                                entry.filename
+                                            ));
                                         }
                                         Err(err) => {
                                             self.update_status = Some(format!("{err:#}"));
@@ -1003,7 +1054,11 @@ impl ModsPage {
                                 }
                                 if let Some(upd) = update
                                     && ui
-                                        .add_enabled(can_install, Button::new("Update").small())
+                                        .add_enabled(
+                                            can_install && !is_locked,
+                                            Button::new("Update").small(),
+                                        )
+                                        .on_disabled_hover_text("Unlock this mod before updating.")
                                         .clicked()
                                 {
                                     single_update = Some(upd);
@@ -1034,12 +1089,32 @@ impl ModsPage {
                 && !self.mod_updates.is_empty()
                 && let Some(game_dir) = game.map(Path::to_owned)
             {
-                let updates = std::mem::take(&mut self.mod_updates);
-                self.start(runtime, move |report| async move {
-                    content::apply_mod_updates(game_dir, updates, report)
+                let locks = self.mod_locks.clone();
+                let mut updates = Vec::new();
+                let mut kept_locked = Vec::new();
+                for upd in std::mem::take(&mut self.mod_updates) {
+                    if locks.contains(&upd.current_filename) {
+                        kept_locked.push(upd);
+                    } else {
+                        updates.push(upd);
+                    }
+                }
+                self.mod_updates = kept_locked;
+                if !updates.is_empty() {
+                    self.start(runtime, move |report| async move {
+                        let backup_dir = game_dir.clone();
+                        let backed_up = tokio::task::spawn_blocking(move || {
+                            crate::world_backup::auto_backup_all_worlds(&backup_dir, 5)
+                        })
                         .await
-                        .map(Completion::Imported)
-                });
+                        .unwrap_or(0);
+                        let mut msg = content::apply_mod_updates(game_dir, updates, report).await?;
+                        if backed_up > 0 {
+                            msg.push_str(&format!(" (auto-backed up {backed_up} world(s))"));
+                        }
+                        Ok(Completion::Imported(msg))
+                    });
+                }
             }
 
             ui.add_space(13.0);
@@ -1192,6 +1267,7 @@ impl ModsPage {
         }
         self.viewed_game = game.map(Path::to_owned);
         self.mods_list = game.map(content::installed_mod_entries).unwrap_or_default();
+        self.mod_locks = game.map(content::load_mod_locks).unwrap_or_default();
         self.resource_packs_list = game
             .map(|game| content::installed_entries(content::Kind::ResourcePack, game))
             .unwrap_or_default();

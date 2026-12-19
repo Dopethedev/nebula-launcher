@@ -178,10 +178,42 @@ fn detect_level(line: &str) -> LogLevel {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashFixAction {
+    BumpRam4Gb,
+    OpenSettings,
+    OpenMods,
+    EnableLowEnd,
+}
+
+impl CrashFixAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BumpRam4Gb => "Bump RAM to 4 GB",
+            Self::OpenSettings => "Open Settings (Java)",
+            Self::OpenMods => "Open Mods",
+            Self::EnableLowEnd => "Enable Low-End Mode",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CrashDiagnosis {
     pub title: String,
     pub suggestion: String,
+    pub fix: Option<CrashFixAction>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MclogsInsights {
+    pub software: Option<String>,
+    pub problems: Vec<(String, Vec<String>)>,
+}
+
+#[derive(Clone, Debug)]
+struct UploadResult {
+    url: String,
+    insights: Option<MclogsInsights>,
 }
 
 pub fn format_exit_code(status: std::process::ExitStatus) -> String {
@@ -206,12 +238,14 @@ pub fn analyze_crash(lines: &[LogLine]) -> Vec<CrashDiagnosis> {
         findings.push(CrashDiagnosis {
             title: "Out of Memory (RAM exhausted)".to_owned(),
             suggestion: "Increase allocated RAM for this setup in its card or Settings (e.g. 4–6 GB for modpacks).".to_owned(),
+            fix: Some(CrashFixAction::BumpRam4Gb),
         });
     }
     if lower.contains("unsupportedclassversionerror") || lower.contains("class file version") {
         findings.push(CrashDiagnosis {
             title: "Incompatible Java Version".to_owned(),
             suggestion: "This Minecraft or mod version needs a different Java release (Java 8 for ≤1.16.5, Java 17 for 1.17–1.20.4, Java 21 for ≥1.20.5). Clear Java override or run Repair.".to_owned(),
+            fix: Some(CrashFixAction::OpenSettings),
         });
     }
     if lower.contains("modresolutionexception")
@@ -221,6 +255,7 @@ pub fn analyze_crash(lines: &[LogLine]) -> Vec<CrashDiagnosis> {
         findings.push(CrashDiagnosis {
             title: "Missing Mod Dependency".to_owned(),
             suggestion: "Check the highlighted error lines for the missing mod (such as Fabric API or a library mod) and install it from Mods.".to_owned(),
+            fix: Some(CrashFixAction::OpenMods),
         });
     }
     if lower.contains("duplicate mods") || lower.contains("provides the same mod") {
@@ -228,6 +263,7 @@ pub fn analyze_crash(lines: &[LogLine]) -> Vec<CrashDiagnosis> {
             title: "Duplicate Mod Detected".to_owned(),
             suggestion: "Remove the older duplicate .jar from the instance's mods folder."
                 .to_owned(),
+            fix: Some(CrashFixAction::OpenMods),
         });
     }
     if lower.contains("glfw error")
@@ -238,6 +274,7 @@ pub fn analyze_crash(lines: &[LogLine]) -> Vec<CrashDiagnosis> {
             title: "Graphics / OpenGL Driver Fault".to_owned(),
             suggestion: "Update your GPU drivers or disable incompatible shader/rendering mods."
                 .to_owned(),
+            fix: Some(CrashFixAction::EnableLowEnd),
         });
     }
     findings
@@ -251,8 +288,9 @@ pub struct ConsoleState {
     show_debug: bool,
     auto_scroll: bool,
     pub last_crash: Option<(String, Vec<CrashDiagnosis>)>,
-    upload_task: Option<tokio::task::JoinHandle<Result<String>>>,
+    upload_task: Option<tokio::task::JoinHandle<Result<UploadResult>>>,
     uploaded_url: Option<String>,
+    uploaded_insights: Option<MclogsInsights>,
     upload_error: Option<String>,
 }
 
@@ -268,6 +306,7 @@ impl Default for ConsoleState {
             last_crash: None,
             upload_task: None,
             uploaded_url: None,
+            uploaded_insights: None,
             upload_error: None,
         }
     }
@@ -284,9 +323,10 @@ impl ConsoleState {
         }
         if let Some(handle) = self.upload_task.take() {
             match runtime.block_on(handle) {
-                Ok(Ok(url)) => {
-                    ui.ctx().copy_text(url.clone());
-                    self.uploaded_url = Some(url);
+                Ok(Ok(res)) => {
+                    ui.ctx().copy_text(res.url.clone());
+                    self.uploaded_url = Some(res.url);
+                    self.uploaded_insights = res.insights;
                     self.upload_error = None;
                 }
                 Ok(Err(err)) => {
@@ -306,10 +346,11 @@ impl ConsoleState {
         buffer: &LogBuffer,
         is_running: bool,
         latest_log: Option<&Path>,
-    ) {
+    ) -> Option<CrashFixAction> {
         self.poll_upload(ui, runtime);
         let p = theme::palette(ui.ctx());
         let all_lines = buffer.snapshot();
+        let mut requested_fix = None;
 
         let mut dismiss_crash = false;
         if let Some((code_text, diagnoses)) = &self.last_crash {
@@ -335,7 +376,14 @@ impl ConsoleState {
                 } else {
                     for d in diagnoses {
                         ui.add_space(4.0);
-                        ui.label(theme::semibold(&d.title).color(p.warn));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(theme::semibold(&d.title).color(p.warn));
+                            if let Some(fix) = d.fix
+                                && ui.small_button(fix.label()).clicked()
+                            {
+                                requested_fix = Some(fix);
+                            }
+                        });
                         ui.label(RichText::new(&d.suggestion).color(p.muted));
                     }
                 }
@@ -408,6 +456,7 @@ impl ConsoleState {
                     buffer.clear();
                     self.last_crash = None;
                     self.uploaded_url = None;
+                    self.uploaded_insights = None;
                     self.upload_error = None;
                 }
                 if let Some(log) = latest_log
@@ -441,8 +490,42 @@ impl ConsoleState {
                     }
                     if ui.small_button("Dismiss").clicked() {
                         self.uploaded_url = None;
+                        self.uploaded_insights = None;
                     }
                 });
+                if let Some(insights) = &self.uploaded_insights
+                    && (insights.software.is_some() || !insights.problems.is_empty())
+                {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            if let Some(sw) = &insights.software {
+                                ui.label(
+                                    theme::semibold(format!("mclo.gs detected: {sw}"))
+                                        .size(12.0)
+                                        .color(p.accent_icon),
+                                );
+                            }
+                            for (problem, solutions) in &insights.problems {
+                                ui.label(
+                                    RichText::new(format!("• {problem}"))
+                                        .size(12.0)
+                                        .color(p.warn),
+                                );
+                                for sol in solutions {
+                                    ui.label(
+                                        RichText::new(format!("  -> {sol}"))
+                                            .size(11.5)
+                                            .color(p.muted),
+                                    );
+                                }
+                            }
+                        });
+                }
             } else if let Some(err) = &self.upload_error {
                 ui.add_space(6.0);
                 ui.label(
@@ -511,6 +594,7 @@ impl ConsoleState {
                     }
                 });
         });
+        requested_fix
     }
 }
 
@@ -552,11 +636,73 @@ pub fn prepare_mclogs_payload(raw: &str) -> Result<String> {
 #[derive(Deserialize)]
 struct MclogsResponse {
     success: bool,
+    id: Option<String>,
     url: Option<String>,
     error: Option<String>,
 }
 
-async fn upload_to_mclogs(content: String) -> Result<String> {
+#[derive(Deserialize, Default)]
+struct MclogsInsightsResponse {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    analysis: Option<MclogsAnalysis>,
+}
+
+#[derive(Deserialize, Default)]
+struct MclogsAnalysis {
+    #[serde(default)]
+    problems: Vec<MclogsProblem>,
+}
+
+#[derive(Deserialize, Default)]
+struct MclogsProblem {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    solutions: Vec<MclogsSolution>,
+}
+
+#[derive(Deserialize, Default)]
+struct MclogsSolution {
+    #[serde(default)]
+    message: String,
+}
+
+fn parse_mclogs_insights(raw: MclogsInsightsResponse) -> MclogsInsights {
+    let software = match (raw.name, raw.version) {
+        (Some(name), Some(ver)) if !name.trim().is_empty() && !ver.trim().is_empty() => {
+            Some(format!("{name} {ver}"))
+        }
+        (Some(name), _) if !name.trim().is_empty() => Some(name),
+        _ => None,
+    };
+    let problems = raw
+        .analysis
+        .map(|a| {
+            a.problems
+                .into_iter()
+                .filter(|p| !p.message.trim().is_empty())
+                .take(5)
+                .map(|p| {
+                    let sols = p
+                        .solutions
+                        .into_iter()
+                        .map(|s| s.message)
+                        .filter(|s| !s.trim().is_empty())
+                        .take(3)
+                        .collect();
+                    (p.message, sols)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    MclogsInsights { software, problems }
+}
+
+async fn upload_to_mclogs(content: String) -> Result<UploadResult> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .https_only(true)
@@ -585,7 +731,24 @@ async fn upload_to_mclogs(content: String) -> Result<String> {
         url.starts_with("https://mclo.gs/"),
         "Unexpected mclo.gs URL returned."
     );
-    Ok(url)
+    let log_id = body
+        .id
+        .or_else(|| url.strip_prefix("https://mclo.gs/").map(str::to_owned))
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()));
+    let insights = if let Some(id) = log_id {
+        let insights_url = format!("https://api.mclo.gs/1/insights/{id}");
+        match client.get(insights_url).send().await {
+            Ok(r) if r.status().is_success() => r
+                .json::<MclogsInsightsResponse>()
+                .await
+                .ok()
+                .map(parse_mclogs_insights),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(UploadResult { url, insights })
 }
 
 #[cfg(test)]
@@ -607,7 +770,28 @@ mod tests {
             level: LogLevel::Error,
         }];
         let diagnoses = analyze_crash(&lines);
-        assert!(diagnoses.iter().any(|d| d.title.contains("Out of Memory")));
+        assert!(diagnoses.iter().any(
+            |d| d.title.contains("Out of Memory") && d.fix == Some(CrashFixAction::BumpRam4Gb)
+        ));
+    }
+
+    #[test]
+    fn parses_mclogs_insights_defensively() {
+        let json = serde_json::json!({
+            "name": "Fabric",
+            "version": "1.21.1",
+            "analysis": {
+                "problems": [{
+                    "message": "Missing dependency fabric-api",
+                    "solutions": [{"message": "Install Fabric API"}]
+                }]
+            }
+        });
+        let raw: MclogsInsightsResponse = serde_json::from_value(json).unwrap();
+        let parsed = parse_mclogs_insights(raw);
+        assert_eq!(parsed.software.as_deref(), Some("Fabric 1.21.1"));
+        assert_eq!(parsed.problems.len(), 1);
+        assert_eq!(parsed.problems[0].1, vec!["Install Fabric API"]);
     }
 
     #[test]

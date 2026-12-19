@@ -415,6 +415,48 @@ pub fn list_backups(game_dir: &Path, world: &str) -> Vec<BackupInfo> {
 }
 
 pub fn create_backup(game_dir: &Path, world: &str) -> Result<BackupInfo> {
+    create_backup_with_prefix(game_dir, world, "")
+}
+
+/// Automatically create rolling `auto-` backups of every valid world under
+/// `game_dir/saves/` (keeping at most `keep_last` auto-backups per world)
+/// before risky operations such as mod or modpack updates.
+pub fn auto_backup_all_worlds(game_dir: &Path, keep_last: usize) -> usize {
+    let saves = game_dir.join("saves");
+    let Ok(entries) = fs::read_dir(saves) else {
+        return 0;
+    };
+    let mut created = 0usize;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !valid_world_name(&name) || !entry.path().join("level.dat").is_file() {
+            continue;
+        }
+        if create_backup_with_prefix(game_dir, &name, "auto-").is_ok() {
+            created += 1;
+            prune_auto_backups(game_dir, &name, keep_last);
+        }
+    }
+    created
+}
+
+fn prune_auto_backups(game_dir: &Path, world: &str, keep_last: usize) {
+    let mut autos: Vec<BackupInfo> = list_backups(game_dir, world)
+        .into_iter()
+        .filter(|b| b.filename.starts_with("auto-"))
+        .collect();
+    if autos.len() <= keep_last {
+        return;
+    }
+    // `list_backups` returns newest first.
+    for old in autos.drain(keep_last..) {
+        let _ = fs::remove_file(old.path);
+    }
+}
+
+fn create_backup_with_prefix(game_dir: &Path, world: &str, prefix: &str) -> Result<BackupInfo> {
     ensure!(valid_world_name(world), "Invalid Minecraft world name.");
     let world_dir = game_dir.join("saves").join(world);
     ensure!(
@@ -427,11 +469,11 @@ pub fn create_backup(game_dir: &Path, world: &str) -> Result<BackupInfo> {
     fs::create_dir_all(&dest_dir).context("Could not create backups directory.")?;
 
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let mut filename = format!("{stamp}.zip");
+    let mut filename = format!("{prefix}{stamp}.zip");
     let mut dest_path = dest_dir.join(&filename);
     let mut suffix = 1usize;
     while dest_path.exists() {
-        filename = format!("{stamp}-{suffix}.zip");
+        filename = format!("{prefix}{stamp}-{suffix}.zip");
         dest_path = dest_dir.join(&filename);
         suffix += 1;
     }
@@ -682,6 +724,28 @@ mod tests {
         }
         assert!(restore_backup(dir.path(), "Demo", &slip).is_err());
         assert!(!dir.path().join("saves/escape.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn auto_backup_all_worlds_creates_and_prunes_rolling_backups() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let world_dir = dir.path().join("saves/SMP");
+        fs::create_dir_all(&world_dir)?;
+        fs::write(world_dir.join("level.dat"), b"world-data")?;
+        let manual = create_backup(dir.path(), "SMP")?;
+
+        assert_eq!(auto_backup_all_worlds(dir.path(), 2), 1);
+        assert_eq!(auto_backup_all_worlds(dir.path(), 2), 1);
+        assert_eq!(auto_backup_all_worlds(dir.path(), 2), 1);
+
+        let all = list_backups(dir.path(), "SMP");
+        let auto_count = all
+            .iter()
+            .filter(|b| b.filename.starts_with("auto-"))
+            .count();
+        assert_eq!(auto_count, 2);
+        assert!(all.iter().any(|b| b.filename == manual.filename));
         Ok(())
     }
 }

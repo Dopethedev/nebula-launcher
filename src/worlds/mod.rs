@@ -87,7 +87,18 @@ struct ActiveGuestEntry {
 pub struct ConnectedGuest {
     pub username: String,
     pub route: String,
+    pub is_relay: bool,
+    pub rtt_ms: Option<u64>,
     pub connected_secs: u64,
+}
+
+/// Host NAT/relay telemetry summary for diagnostics UI.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostNetworkInfo {
+    pub direct_addrs: usize,
+    pub relay_count: usize,
+    pub relayed_guests: usize,
+    pub avg_rtt_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,14 +268,38 @@ impl Host {
         guests.retain(|_, entry| entry.connection.close_reason().is_none());
         let mut list: Vec<ConnectedGuest> = guests
             .values()
-            .map(|entry| ConnectedGuest {
-                username: entry.username.clone(),
-                route: format_connection_route(&entry.connection),
-                connected_secs: entry.connected_at.elapsed().as_secs(),
+            .map(|entry| {
+                let (route, is_relay, rtt_ms) = inspect_connection_route(&entry.connection);
+                ConnectedGuest {
+                    username: entry.username.clone(),
+                    route,
+                    is_relay,
+                    rtt_ms,
+                    connected_secs: entry.connected_at.elapsed().as_secs(),
+                }
             })
             .collect();
         list.sort_by_key(|a| a.username.to_lowercase());
         list
+    }
+
+    pub fn network_info(&self, guests: &[ConnectedGuest]) -> HostNetworkInfo {
+        let addr = self.endpoint.addr();
+        let direct_addrs = addr.ip_addrs().count();
+        let relay_count = addr.relay_urls().count();
+        let relayed_guests = guests.iter().filter(|g| g.is_relay).count();
+        let rtts: Vec<u64> = guests.iter().filter_map(|g| g.rtt_ms).collect();
+        let avg_rtt_ms = if rtts.is_empty() {
+            None
+        } else {
+            Some(rtts.iter().sum::<u64>() / rtts.len() as u64)
+        };
+        HostNetworkInfo {
+            direct_addrs,
+            relay_count,
+            relayed_guests,
+            avg_rtt_ms,
+        }
     }
 
     pub fn connected_count(&self) -> usize {
@@ -349,19 +384,21 @@ impl Guest {
     }
 }
 
-fn format_connection_route(connection: &Connection) -> String {
+fn inspect_connection_route(connection: &Connection) -> (String, bool, Option<u64>) {
     let paths = connection.paths();
     match paths.iter().find(|path| path.is_selected()) {
         Some(path) => {
-            let route = if path.remote_addr().is_relay() {
-                "Relayed"
-            } else {
-                "Direct"
-            };
-            format!("{route} · {} ms", path.rtt().as_millis())
+            let is_relay = path.remote_addr().is_relay();
+            let route = if is_relay { "Relayed" } else { "Direct" };
+            let rtt_ms = path.rtt().as_millis() as u64;
+            (format!("{route} · {rtt_ms} ms"), is_relay, Some(rtt_ms))
         }
-        None => "Connecting".to_owned(),
+        None => ("Connecting".to_owned(), false, None),
     }
+}
+
+fn format_connection_route(connection: &Connection) -> String {
+    inspect_connection_route(connection).0
 }
 
 impl Drop for Guest {
