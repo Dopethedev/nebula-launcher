@@ -370,6 +370,13 @@ img {
   color: transparent;
 }
 
+@media (forced-colors: active) {
+  .hero h1 span {
+    background: none;
+    color: CanvasText;
+  }
+}
+
 .hero-subtitle {
   margin: 1.25rem auto 0;
   max-width: 38rem;
@@ -849,8 +856,9 @@ img {
 
 .checksum-links {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 1.25rem;
+  gap: 0.65rem 1.25rem;
   font-size: 0.88rem;
   font-weight: 500;
 }
@@ -928,6 +936,9 @@ img {
 }
 
 @media (max-width: 44rem) {
+  [id] {
+    scroll-margin-top: 7.75rem;
+  }
   .shell {
     width: calc(100% - 1.75rem);
   }

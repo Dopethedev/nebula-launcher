@@ -388,12 +388,14 @@
           t.setAttribute("tabindex", active ? "0" : "-1");
         });
         if (panel) panel.setAttribute("aria-labelledby", tab.id);
-        img.src = data.src;
-        img.alt = data.alt;
-        winTitle.textContent = data.windowTitle;
-        capTitle.textContent = data.title;
-        capText.textContent = data.text;
-        badge.textContent = data.badge;
+        if (img) {
+          img.src = data.src;
+          img.alt = data.alt;
+        }
+        if (winTitle) winTitle.textContent = data.windowTitle;
+        if (capTitle) capTitle.textContent = data.title;
+        if (capText) capText.textContent = data.text;
+        if (badge) badge.textContent = data.badge;
         if (moveFocus) tab.focus();
       }
 
@@ -439,11 +441,13 @@
       }
 
       function showCopyFeedback(btn, label, ok) {
+        if (btn._copyTimer) clearTimeout(btn._copyTimer);
         btn.textContent = label;
         btn.classList.toggle("copied", ok);
-        setTimeout(function () {
+        btn._copyTimer = setTimeout(function () {
           btn.textContent = "Copy";
           btn.classList.remove("copied");
+          btn._copyTimer = null;
         }, 1800);
       }
 
