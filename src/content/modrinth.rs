@@ -1139,6 +1139,7 @@ async fn install_chosen(
 
 /// Verified Modrinth project IDs for Nebula's one-click Low-End / Performance preset.
 pub const LOW_END_MODS: &[(&str, &str)] = &[
+    ("Fabric API", "P7dR8mSH"),
     ("Sodium", "AANobbMI"),
     ("Lithium", "gvQqBUqZ"),
     ("FerriteCore", "uXXizFIs"),
@@ -1151,8 +1152,9 @@ pub const LOW_END_MODS: &[(&str, &str)] = &[
 ];
 
 /// Verified server-safe Modrinth project IDs for headless Fabric dedicated servers
-/// (no client-only rendering mods).
+/// (no client-only rendering mods; includes Fabric API required by ServerCore).
 pub const SERVER_OPT_MODS: &[(&str, &str)] = &[
+    ("Fabric API", "P7dR8mSH"),
     ("Lithium", "gvQqBUqZ"),
     ("FerriteCore", "uXXizFIs"),
     ("ModernFix", "nmDcB62a"),

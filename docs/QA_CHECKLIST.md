@@ -1,6 +1,6 @@
 # Nebula Launcher — QA Checklist
 
-Current candidate version from `Cargo.toml` (`0.1.19`). Run on **Windows 10, Windows 11, and Linux** and record each result with notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
+Current candidate version from `Cargo.toml` (`0.1.20`). Run on **Windows 10, Windows 11, and Linux** and record each result with notes. "Cannot verify here" = needs manual test on a real machine. **Fix everything verifiable**; honest limits below.
 
 > Sections A–J retain the baseline checklist and `v0.1.4-rc.1` verification record; Section K covers features and security hardening added in `v0.1.5–v0.1.15`.
 

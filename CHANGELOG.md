@@ -5,6 +5,14 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.20] - 2026-12-20
+
+### Fixed
+- **Missing Fabric API in Server Optimization & Low-End Bundles** (`src/content/modrinth.rs`): added **Fabric API (`P7dR8mSH`)** to both `SERVER_OPT_MODS` and `LOW_END_MODS`. Live Fabric `1.21.1` server boot testing caught that `ServerCore` requires `fabric-api-base`, `fabric-command-api-v2`, and `fabric-lifecycle-events-v1` even though Modrinth's API reports zero required dependencies for it (and `Entity Culling` / `Sodium` depend on Fabric API modules on Fabric). Re-verified with a full headless Fabric `1.21.1` server boot (`56 mods loaded`, `Done (4.172s)`, TCP accepted, graceful exit `0`, `0` errors).
+
+### Changed
+- **Website Download Links & QA Checklist** (`website/index.html`, `docs/QA_CHECKLIST.md`): updated download links, checksum link, release notes link, and copy snippets to `v0.1.20`.
+
 ## [0.1.19] - 2026-12-19
 
 ### Fixed
