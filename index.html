@@ -40,7 +40,7 @@
           A fast, native Rust launcher for Minecraft: Java Edition. Run isolated Vanilla, Fabric, Quilt, Forge, or NeoForge setups, wear custom offline skins, and share private P2P worlds without port forwarding.
         </p>
         <div class="hero-actions">
-          <a class="button button-primary" href="#download">Download v0.1.18</a>
+          <a class="button button-primary" href="#download">Download v0.1.19</a>
           <a class="button button-secondary" href="#preview">Explore the launcher</a>
         </div>
         <div class="hero-highlights" aria-label="Key highlights">
@@ -72,14 +72,14 @@
       </div>
 
       <div class="showcase-tabs" role="tablist" aria-label="Launcher screens">
-        <button class="tab-btn" type="button" role="tab" aria-selected="true" data-tab="play">Play</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="mods">Mods &amp; Modpacks</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="worlds">Worlds</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="friends">Friends</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="settings">Settings</button>
+        <button class="tab-btn" id="tab-play" type="button" role="tab" aria-selected="true" aria-controls="preview-panel" tabindex="0" data-tab="play">Play</button>
+        <button class="tab-btn" id="tab-mods" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="mods">Mods &amp; Modpacks</button>
+        <button class="tab-btn" id="tab-worlds" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="worlds">Worlds</button>
+        <button class="tab-btn" id="tab-friends" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="friends">Friends</button>
+        <button class="tab-btn" id="tab-settings" type="button" role="tab" aria-selected="false" aria-controls="preview-panel" tabindex="-1" data-tab="settings">Settings</button>
       </div>
 
-      <div class="window-frame">
+      <div class="window-frame" id="preview-panel" role="tabpanel" aria-labelledby="tab-play">
         <div class="window-bar">
           <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
           <div class="window-title" id="preview-window-title">Nebula Launcher — Play</div>
@@ -205,7 +205,7 @@
       <div class="shell">
         <div class="section-header">
           <div>
-            <p class="section-kicker">Stable Release · v0.1.18</p>
+            <p class="section-kicker">Stable Release · v0.1.19</p>
             <h2 id="download-title">Download Nebula Launcher</h2>
             <p class="section-lead">Native binaries for Windows and Linux. Minecraft files and Java 21 download directly from Mojang on first setup.</p>
           </div>
@@ -223,7 +223,7 @@
             </div>
 
             <div class="download-actions">
-              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.18/Nebula-Setup-0.1.18-x64.exe">
+              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.19/Nebula-Setup-0.1.19-x64.exe">
                 Download Windows Installer (.exe)
               </a>
             </div>
@@ -231,8 +231,8 @@
             <p class="download-desc">Installs for your current user without administrator privileges, with Start menu and desktop shortcuts.</p>
 
             <div class="code-block">
-              <button class="copy-btn" type="button" data-copy="Get-FileHash .\Nebula-Setup-0.1.18-x64.exe -Algorithm SHA256">Copy</button>
-              <pre><code>Get-FileHash .\Nebula-Setup-0.1.18-x64.exe -Algorithm SHA256</code></pre>
+              <button class="copy-btn" type="button" data-copy="Get-FileHash .\Nebula-Setup-0.1.19-x64.exe -Algorithm SHA256">Copy</button>
+              <pre><code>Get-FileHash .\Nebula-Setup-0.1.19-x64.exe -Algorithm SHA256</code></pre>
             </div>
 
             <details class="download-details">
@@ -251,10 +251,10 @@
             </div>
 
             <div class="download-actions">
-              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.18/Nebula-0.1.18-x86_64.AppImage">
+              <a class="button button-download" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.19/Nebula-0.1.19-x86_64.AppImage">
                 Download AppImage
               </a>
-              <a class="button button-secondary" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.18/Nebula-0.1.18-x86_64.deb">
+              <a class="button button-secondary" href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.19/Nebula-0.1.19-x86_64.deb">
                 Download .deb
               </a>
             </div>
@@ -262,14 +262,14 @@
             <p class="download-desc">Run the portable AppImage anywhere without installing, or install system-wide via <code>.deb</code> on Ubuntu and Debian.</p>
 
             <div class="code-block">
-              <button class="copy-btn" type="button" data-copy="chmod +x Nebula-0.1.18-x86_64.AppImage&#10;./Nebula-0.1.18-x86_64.AppImage">Copy</button>
-              <pre><code>chmod +x Nebula-0.1.18-x86_64.AppImage
-./Nebula-0.1.18-x86_64.AppImage</code></pre>
+              <button class="copy-btn" type="button" data-copy="chmod +x Nebula-0.1.19-x86_64.AppImage&#10;./Nebula-0.1.19-x86_64.AppImage">Copy</button>
+              <pre><code>chmod +x Nebula-0.1.19-x86_64.AppImage
+./Nebula-0.1.19-x86_64.AppImage</code></pre>
             </div>
 
             <details class="download-details">
               <summary>Debian / Ubuntu .deb install command</summary>
-              <p>Install via your software manager or run <code>sudo apt install ./Nebula-0.1.18-x86_64.deb</code> in your Downloads folder.</p>
+              <p>Install via your software manager or run <code>sudo apt install ./Nebula-0.1.19-x86_64.deb</code> in your Downloads folder.</p>
             </details>
           </article>
         </div>
@@ -277,8 +277,8 @@
         <div class="checksum-bar">
           <p>Verify every installer or package before running using the official release checksums.</p>
           <div class="checksum-links">
-            <a href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.18/SHA256SUMS.txt">SHA256SUMS.txt ↗</a>
-            <a href="https://github.com/Dopethedev/nebula-launcher/releases/tag/v0.1.18">v0.1.18 Release Notes ↗</a>
+            <a href="https://github.com/Dopethedev/nebula-launcher/releases/download/v0.1.19/SHA256SUMS.txt">SHA256SUMS.txt ↗</a>
+            <a href="https://github.com/Dopethedev/nebula-launcher/releases/tag/v0.1.19">v0.1.19 Release Notes ↗</a>
           </div>
         </div>
       </div>
@@ -369,43 +369,99 @@
         }
       };
 
-      var tabs = document.querySelectorAll("[data-tab]");
+      var tabs = Array.prototype.slice.call(document.querySelectorAll("[data-tab]"));
+      var panel = document.getElementById("preview-panel");
       var img = document.getElementById("preview-image");
       var winTitle = document.getElementById("preview-window-title");
       var capTitle = document.getElementById("preview-caption-title");
       var capText = document.getElementById("preview-caption-text");
       var badge = document.getElementById("preview-badge");
 
-      tabs.forEach(function (tab) {
-        tab.addEventListener("click", function () {
-          var key = tab.getAttribute("data-tab");
-          var data = screens[key];
-          if (!data) return;
+      function selectTab(tab, moveFocus) {
+        var key = tab.getAttribute("data-tab");
+        var data = screens[key];
+        if (!data) return;
 
-          tabs.forEach(function (t) {
-            t.setAttribute("aria-selected", t === tab ? "true" : "false");
-          });
-          img.src = data.src;
-          img.alt = data.alt;
-          winTitle.textContent = data.windowTitle;
-          capTitle.textContent = data.title;
-          capText.textContent = data.text;
-          badge.textContent = data.badge;
+        tabs.forEach(function (t) {
+          var active = t === tab;
+          t.setAttribute("aria-selected", active ? "true" : "false");
+          t.setAttribute("tabindex", active ? "0" : "-1");
+        });
+        if (panel) panel.setAttribute("aria-labelledby", tab.id);
+        img.src = data.src;
+        img.alt = data.alt;
+        winTitle.textContent = data.windowTitle;
+        capTitle.textContent = data.title;
+        capText.textContent = data.text;
+        badge.textContent = data.badge;
+        if (moveFocus) tab.focus();
+      }
+
+      tabs.forEach(function (tab, index) {
+        tab.addEventListener("click", function () {
+          selectTab(tab, false);
+        });
+        tab.addEventListener("keydown", function (event) {
+          var next = index;
+          if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+          else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+          else if (event.key === "Home") next = 0;
+          else if (event.key === "End") next = tabs.length - 1;
+          else return;
+          event.preventDefault();
+          selectTab(tabs[next], true);
         });
       });
+
+      // Preload remaining tab screenshots so switching feels instant.
+      Object.keys(screens).forEach(function (key) {
+        if (key === "play") return;
+        var preload = new Image();
+        preload.src = screens[key].src;
+      });
+
+      function fallbackCopy(text) {
+        var textarea = document.createElement("textarea");
+        textarea.value = text;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        var ok = false;
+        try {
+          ok = document.execCommand("copy");
+        } catch (err) {
+          ok = false;
+        }
+        document.body.removeChild(textarea);
+        return ok;
+      }
+
+      function showCopyFeedback(btn, label, ok) {
+        btn.textContent = label;
+        btn.classList.toggle("copied", ok);
+        setTimeout(function () {
+          btn.textContent = "Copy";
+          btn.classList.remove("copied");
+        }, 1800);
+      }
 
       document.querySelectorAll(".copy-btn").forEach(function (btn) {
         btn.addEventListener("click", function () {
           var text = btn.getAttribute("data-copy");
-          if (!text || !navigator.clipboard) return;
-          navigator.clipboard.writeText(text).then(function () {
-            btn.textContent = "Copied";
-            btn.classList.add("copied");
-            setTimeout(function () {
-              btn.textContent = "Copy";
-              btn.classList.remove("copied");
-            }, 1800);
-          });
+          if (!text) return;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              showCopyFeedback(btn, "Copied", true);
+            }).catch(function () {
+              var ok = fallbackCopy(text);
+              showCopyFeedback(btn, ok ? "Copied" : "Failed", ok);
+            });
+          } else {
+            var ok = fallbackCopy(text);
+            showCopyFeedback(btn, ok ? "Copied" : "Failed", ok);
+          }
         });
       });
     })();
