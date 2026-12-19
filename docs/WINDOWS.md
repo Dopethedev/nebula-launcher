@@ -43,5 +43,26 @@ Prefer building on Windows / CI.
 - WebView not used; native window. Offline usernames and custom skins work locally; serverless Friends (Iroh) need internet
   + **two internet connections** for a real cross-network test; Prism Launcher optional
   (`prismlauncher.exe`). Your real Minecraft saves are kept separate.
-- **Code signing:** Release CI includes an optional Authenticode `signtool` hook (`WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD`). When no certificate is configured, Windows SmartScreen may warn "unknown publisher" → *More info → Run anyway*.
+- **Code signing:** See **Code signing** below. When no certificate is configured, Windows SmartScreen may warn "unknown publisher" → *More info → Run anyway*.
 - **Updates:** Checks GitHub Releases in-app and verifies `SHA256SUMS.txt` plus Ed25519 signature (`SHA256SUMS.txt.sig`) before offering a one-click **Launch update** button (never updates silently). Not tested on every Windows version/GPU here.
+
+## Code signing (removing SmartScreen warnings)
+
+Removing Windows SmartScreen warnings requires a **CA-issued Authenticode certificate** (a self-signed certificate will still trigger SmartScreen). Common options:
+
+- **Open-source (free):** [SignPath Foundation](https://signpath.org/) (recommended for MIT-licensed OSS projects)
+- **Cloud signing:** Microsoft **Azure Trusted Signing**
+- **Standard `.pfx` cert:** OV/EV code-signing certificate from a trusted CA (e.g., Certum, DigiCert, Sectigo)
+
+The [release workflow](../.github/workflows/release.yml) automatically signs **both** `nebula-launcher.exe` (before NSIS packaging) and `Nebula-Setup-<version>-x64.exe` (after packaging), retries timestamp servers (DigiCert → Sectigo), runs `signtool verify /pa /v`, and deletes the temporary `.pfx` in a `finally` block.
+
+To enable it with a `.pfx` certificate:
+
+1. Base64-encode the certificate locally (do **not** commit the `.pfx` or paste it in chat):
+   ```powershell
+   [Convert]::ToBase64String([IO.File]::ReadAllBytes("path\to\codesign.pfx")) | Set-Clipboard
+   ```
+2. In GitHub → **Settings → Secrets and variables → Actions**, add:
+   - `WINDOWS_CERT_PFX` — the base64 string from step 1
+   - `WINDOWS_CERT_PASSWORD` — the `.pfx` password
+3. Push the next `vX.Y.Z` release tag; CI signs and verifies both Windows binaries before generating `SHA256SUMS.txt`.

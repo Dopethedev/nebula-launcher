@@ -156,6 +156,34 @@ jobs:
         env:
           NEBULA_UPDATE_PUBKEY: ${{ vars.NEBULA_UPDATE_PUBKEY }}
         run: cargo build --release --locked
+      - name: Sign launcher executable if Authenticode cert configured
+        env:
+          CERT_PFX_B64: ${{ secrets.WINDOWS_CERT_PFX }}
+          CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_PFX_B64)) {
+            Write-Host "No WINDOWS_CERT_PFX configured; skipping executable Authenticode signing."
+            exit 0
+          }
+          $exe = "target\release\nebula-launcher.exe"
+          if (-not (Test-Path $exe)) { throw "Release executable not found: $exe" }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found on runner." }
+          $pfx = Join-Path $env:RUNNER_TEMP "nebula-codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_B64.Trim()))
+            $signed = $false
+            foreach ($ts in @("http://timestamp.digicert.com", "http://timestamp.sectigo.com")) {
+              & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr $ts /td SHA256 $exe
+              if ($LASTEXITCODE -eq 0) { $signed = $true; break }
+            }
+            if (-not $signed) { throw "signtool failed for $exe against all timestamp servers." }
+            & $signtool.FullName verify /pa /v $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe." }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfx
+          }
       - name: Version from Cargo.toml
         id: ver
         shell: pwsh
@@ -189,8 +217,14 @@ jobs:
           $pfx = Join-Path $env:RUNNER_TEMP "nebula-codesign.pfx"
           try {
             [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_PFX_B64.Trim()))
-            & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $exe
-            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+            $signed = $false
+            foreach ($ts in @("http://timestamp.digicert.com", "http://timestamp.sectigo.com")) {
+              & $signtool.FullName sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr $ts /td SHA256 $exe
+              if ($LASTEXITCODE -eq 0) { $signed = $true; break }
+            }
+            if (-not $signed) { throw "signtool failed for $exe against all timestamp servers." }
+            & $signtool.FullName verify /pa /v $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe." }
           } finally {
             Remove-Item -Force -ErrorAction SilentlyContinue $pfx
           }
