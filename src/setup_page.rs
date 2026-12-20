@@ -8,7 +8,7 @@ use eframe::egui::{self, Button, Context, Margin, RichText, TextEdit, Ui};
 use tokio::{runtime::Runtime, sync::watch, task::JoinHandle};
 
 use crate::{
-    MUTED, field,
+    field,
     launcher::valid_username,
     offline::OfflineProfile,
     primary_button,
@@ -81,8 +81,9 @@ impl SetupPage {
         let Some(progress) = self.progress() else {
             return false;
         };
+        let p = crate::theme::palette(ui.ctx());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(progress.label).color(MUTED));
+            ui.label(RichText::new(progress.label).color(p.muted));
             if ui.add(Button::new("Cancel")).clicked() {
                 self.cancel();
             }
@@ -94,10 +95,11 @@ impl SetupPage {
         if !self.has_retry() {
             return None;
         }
+        let p = crate::theme::palette(ui.ctx());
         ui.add_space(crate::theme::SPACING);
-        ui.label(RichText::new("Install failed").color(crate::ERROR));
+        ui.label(RichText::new("Install failed").color(p.error));
         if let Some(error) = self.last_error() {
-            ui.label(RichText::new(error).color(MUTED).size(13.0));
+            ui.label(RichText::new(error).color(p.muted).size(13.0));
         }
         if ui.add(primary_button("Retry")).clicked() {
             return self.retry(runtime);
@@ -150,7 +152,10 @@ impl SetupPage {
                     .margin(Margin::symmetric(10, 8)),
             );
             if !valid_username(profile.username.trim()) {
-                ui.label(RichText::new("Use 3–16 letters, numbers, or underscores.").color(MUTED));
+                let p = crate::theme::palette(ui.ctx());
+                ui.label(
+                    RichText::new("Use 3–16 letters, numbers, or underscores.").color(p.muted),
+                );
             }
             return None;
         }
@@ -170,10 +175,11 @@ impl SetupPage {
         let response = ui.add_enabled(enabled, button);
         // soft hover glow
         if response.hovered() && enabled {
+            let p = crate::theme::palette(ui.ctx());
             ui.painter().rect_stroke(
                 response.rect.expand(1.5),
                 egui::CornerRadius::same(10),
-                egui::Stroke::new(2.0_f32, crate::theme::ACCENT_ICON.gamma_multiply(0.5)),
+                egui::Stroke::new(2.0_f32, p.accent_icon.gamma_multiply(0.5)),
                 egui::StrokeKind::Outside,
             );
         }
@@ -235,12 +241,13 @@ impl SetupPage {
             ui.selectable_value(&mut self.edition, Edition::Vanilla, Edition::Vanilla.name());
             ui.selectable_value(&mut self.edition, Edition::Fabric, Edition::Fabric.name());
         });
+        let p = crate::theme::palette(ui.ctx());
         ui.label(
             RichText::new(match self.edition {
                 Edition::Vanilla => "Play solo or join a friend's vanilla world.",
                 Edition::Fabric => "Includes Nebula Companion for hosting private worlds.",
             })
-            .color(MUTED),
+            .color(p.muted),
         );
 
         let mut event = None;

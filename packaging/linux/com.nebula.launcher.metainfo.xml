@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.nebula.launcher</id>
+  <name>Nebula Launcher</name>
+  <summary>Fast, open-source Minecraft: Java Edition launcher with P2P co-op</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <developer id="io.github.dopethedev">
+    <name>Dopethedev</name>
+  </developer>
+  <description>
+    <p>
+      Nebula Launcher is a native Rust desktop launcher for Minecraft: Java Edition on Linux and Windows.
+      It supports isolated instances across Vanilla, Fabric, Quilt, Forge, and NeoForge, a built-in
+      Modrinth browser, custom offline skins, 8 pixel-art themes, 1-click low-end PC optimization,
+      and encrypted peer-to-peer world sharing powered by Iroh without port forwarding.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.nebula.launcher.desktop</launchable>
+  <url type="homepage">https://dopethedev.github.io/nebula-launcher/</url>
+  <url type="bugtracker">https://github.com/Dopethedev/nebula-launcher/issues</url>
+  <url type="vcs-browser">https://github.com/Dopethedev/nebula-launcher</url>
+  <content_rating type="oars-1.1" />
+  <categories>
+    <category>Game</category>
+  </categories>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Play screen (Obsidian theme)</caption>
+      <image>https://raw.githubusercontent.com/Dopethedev/nebula-launcher/main/docs/screenshots/play.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Friends and private P2P co-op (Twilight theme)</caption>
+      <image>https://raw.githubusercontent.com/Dopethedev/nebula-launcher/main/docs/screenshots/friends.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Settings and 8 pixel-art themes (Smash theme)</caption>
+      <image>https://raw.githubusercontent.com/Dopethedev/nebula-launcher/main/docs/screenshots/settings.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.22" date="2026-12-20">
+      <description>
+        <p>Pixel-art UI redesign, 8 themes, WCAG contrast fixes, dedicated server loopback hardening, and safer JVM/loader/modpack handling.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -21,7 +21,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -35,14 +35,14 @@ jobs:
     name: Security & Reproducible JARs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
       - name: Run cargo-deny (RustSec advisories, licenses, bans, sources)
         run: cargo deny check
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -80,7 +80,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-packager
@@ -114,6 +114,8 @@ jobs:
             mv "release-dist/nebula-launcher_${V}_x86_64.AppImage" "release-dist/Nebula-${V}-x86_64.AppImage"
           else
             D=release-dist/.cargo-packager/appimage/nebula-launcher.AppDir
+            mkdir -p "$D/usr/share/metainfo"
+            cp packaging/linux/com.nebula.launcher.metainfo.xml "$D/usr/share/metainfo/nebula-launcher.appdata.xml"
             chmod -R a+rX "$D" 2>/dev/null || true
             chmod a+x "$D/AppRun" 2>/dev/null || true
             PLUG="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage/linuxdeploy-plugin-appimage.AppImage"
@@ -130,10 +132,10 @@ jobs:
           sha256sum "Nebula-${V}-x86_64.deb" "Nebula-${V}-x86_64.AppImage" > SHA256SUMS-linux.txt
           cat SHA256SUMS-linux.txt
       - name: Attest Linux artifacts
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: release-dist/Nebula-${{ steps.ver.outputs.version }}-x86_64.*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: linux
           if-no-files-found: error
@@ -151,7 +153,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -251,10 +253,10 @@ jobs:
           "$hash  Nebula-Setup-$v-x64.exe" | Set-Content (Join-Path release-dist "SHA256SUMS-windows.txt")
           Get-Content (Join-Path release-dist "SHA256SUMS-windows.txt")
       - name: Attest Windows installer
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: release-dist/Nebula-Setup-${{ steps.ver.outputs.version }}-x64.exe
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           if-no-files-found: error
@@ -269,7 +271,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
       - name: Combine SHA-256 checksums

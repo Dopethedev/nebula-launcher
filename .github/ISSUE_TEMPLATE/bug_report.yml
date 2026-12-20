@@ -1,0 +1,51 @@
+name: Bug report
+description: Report a crash, visual glitch, or unexpected behavior in Nebula Launcher.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Nebula Launcher version
+      placeholder: e.g. v0.1.22
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Linux — AppImage (x86_64)
+        - Linux — .deb (Ubuntu/Debian)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: mc
+    attributes:
+      label: Minecraft version & loader (if applicable)
+      placeholder: e.g. 1.21.1 Fabric / Vanilla / NeoForge 1.20.1
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Nebula Launcher
+        2. Go to ...
+        3. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs / mclo.gs link (optional)
+      description: You can use **Console → Upload to mclo.gs** or **Copy redacted log** — sensitive tokens are masked automatically.
+      placeholder: Paste link or relevant lines here...

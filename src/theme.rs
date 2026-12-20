@@ -42,23 +42,14 @@ pub fn live_button_radius() -> u8 {
     }
 }
 
-/// Default Obsidian neutral-graphite palette (used as static fallback).
-pub const PANEL_BASE: Color32 = Color32::from_rgb(22, 22, 26);
-pub const GLASS: Color32 = PANEL_BASE;
-pub const GLASS_ELEVATED: Color32 = Color32::from_rgb(31, 31, 37);
-pub const GLASS_BORDER: Color32 = Color32::from_rgb(44, 44, 52);
+/// Default Obsidian neutral-graphite fallback constants.
 pub const GLASS_BORDER_GLOW: Color32 = Color32::from_rgb(132, 146, 255);
 /// Primary action fill with crisp white text.
 pub const ACCENT: Color32 = Color32::from_rgb(99, 102, 241);
-/// Crisp high-contrast accent for icons, links, and active rails.
-pub const ACCENT_ICON: Color32 = Color32::from_rgb(148, 158, 255);
-pub const TEXT: Color32 = Color32::from_rgb(244, 244, 246);
 pub const MUTED: Color32 = Color32::from_rgb(156, 156, 168);
 pub const ERROR: Color32 = Color32::from_rgb(248, 113, 133);
 
 pub const SPACING: f32 = 8.0;
-/// Base card corner radius (tight, crafted — never bloated 16px bubbles).
-pub const CARD_RADIUS: u8 = 4;
 
 /// UI geometry style: crisp pixel-sharp corners vs sleek modern soft corners.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -663,14 +654,6 @@ pub fn apply_visuals_with_style(
         style.spacing.item_spacing = vec2(7.0, 7.0);
         style.spacing.button_padding = vec2(11.0, 6.0);
     });
-}
-
-pub fn glass() -> Frame {
-    Frame::new()
-        .fill(GLASS)
-        .stroke(Stroke::new(1.0_f32, GLASS_BORDER.gamma_multiply(0.65)))
-        .corner_radius(CARD_RADIUS)
-        .inner_margin(Margin::same(14))
 }
 
 pub fn glass_for(ctx: &Context) -> Frame {

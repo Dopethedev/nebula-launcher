@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/Dopethedev/nebula-launcher/security/advisories/new
+    about: Please report security issues privately instead of opening a public issue.
+  - name: Latest Release & Downloads
+    url: https://github.com/Dopethedev/nebula-launcher/releases/latest
+    about: Download the newest version and check release notes before reporting a bug.

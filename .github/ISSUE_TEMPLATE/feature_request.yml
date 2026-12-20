@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest an improvement, theme, or new feature for Nebula Launcher.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      placeholder: Describe what you're trying to do today and what feels difficult or missing.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      placeholder: Describe how you'd like it to work in Nebula Launcher.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Play / Instances / Launch
+        - Mods & Modpacks (Modrinth)
+        - Private P2P Worlds / Dedicated Server
+        - Friends / Chat / Invites
+        - UI / Themes / Animations
+        - Performance / Low-End PC mode
+        - Other

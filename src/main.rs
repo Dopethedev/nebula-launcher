@@ -65,7 +65,6 @@ use world_page::{Event as WorldEvent, WorldPage};
 
 const MUTED: Color32 = theme::MUTED;
 const PRIMARY: Color32 = theme::ACCENT;
-const ERROR: Color32 = theme::ERROR;
 
 /// Install the rustls crypto provider before any HTTP clients are created.
 /// Required when reqwest is built with "rustls-no-provider".

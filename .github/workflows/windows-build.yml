@@ -14,7 +14,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !startsWith(github.ref, 'refs/heads/rc/')
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -27,7 +27,7 @@ jobs:
       - name: Package
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: nebula-launcher-windows-x86_64
           path: dist/*.zip
@@ -38,7 +38,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -62,7 +62,7 @@ jobs:
           Rename-Item $installers[0].FullName $name
           $hash = (Get-FileHash -Algorithm SHA256 (Join-Path candidate-dist $name)).Hash.ToLower()
           "$hash  $name" | Set-Content (Join-Path candidate-dist 'SHA256SUMS-windows.txt') -Encoding ascii
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-candidate-installer
           if-no-files-found: error

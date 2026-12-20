@@ -20,6 +20,8 @@ cargo packager -f appimage -r -o "$OUT" || true
 IMG="$OUT/nebula-launcher_${VERSION}_x86_64.AppImage"
 if [ ! -f "$IMG" ]; then
     D="$APP/nebula-launcher.AppDir"
+    mkdir -p "$D/usr/share/metainfo"
+    cp packaging/linux/com.nebula.launcher.metainfo.xml "$D/usr/share/metainfo/nebula-launcher.appdata.xml"
     chmod -R a+rX "$D" 2>/dev/null || true
     chmod a+x "$D/AppRun" 2>/dev/null || true
     TOOL=appimagetool
