@@ -5,6 +5,19 @@ All notable changes to Nebula Launcher will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.22] - 2026-12-20
+
+### Added
+- **Pixel-Art UI Redesign & 8 Handcrafted Themes** (`src/theme.rs`, `src/background.rs`, `src/dashboard.rs`, `src/library.rs`, `src/mods_page.rs`, `src/main.rs`, `assets/pixel-*.jpg`): embedded crisp nearest-neighbor pixel-art hero banners (`Nebula`, `Smash`, `Moss`) and cabin instance thumbnail, crisp 9×9 pixel-art bitmap icons and ringed-planet logo, **8 live-previewed themes** (`Obsidian` with `Midnight` config alias, `Smash`, `Ender`, `Nether`, `Moss`, `Twilight`, `OLED Black`, `Paper`), `Pixel Sharp` / `Modern Soft` corner style toggle, animated sliding `toggle_switch`, smooth exponential hover/nav/page transitions, and a top-bar quick theme swatch switcher.
+
+### Fixed
+- **WCAG Contrast & Light (`Paper`) Theme Polish** (`src/theme.rs`, `src/background.rs`, `src/dashboard.rs`, `src/console.rs`, `src/world_page.rs`, `src/friends_page.rs`, `src/main.rs`): switched button/badge contrast to WCAG relative luminance with `on_accent_color()`, gave `Paper` a terracotta accent (`#C2410C`), clipped rounded hero scrim via a cached gradient texture (wider fade on `Paper`), showed the header search bar on `Invites`, styled `Console` `Info`/`Warn`/`Error`/`Debug` filters semantically, replaced legacy checkboxes on `Worlds`/`Console` with `toggle_switch`, fixed the invisible `Disconnect` button on `Worlds` in light mode, made `Saved server addresses` full-width when Friends is off, fixed `theme_card` overflow/inner notches, and improved `toggle_switch` hit-area/focus/disabled/a11y.
+- **Dedicated Server Loopback & Version Tracking** (`src/server.rs`): enforces `server-ip=127.0.0.1` so `online-mode=false` dedicated servers never bind to `0.0.0.0` outside Iroh's tunnel, and tracks `fabric-server.meta` so changing `mc_version` fetches the right server JAR.
+- **JVM, Loader, Modpack & Instance Safety** (`src/offline.rs`, `src/setup/loaders.rs`, `src/content/modrinth.rs`, `src/content/pack.rs`, `src/instances.rs`): prevents `JvmPreset::Auto` and `-XX:+ZGenerational` from crashing Java 8/11/17/unknown, fixes NeoForge `1.20.1` prefix (`47.1.`), verifies Forge/NeoForge installer SHA-1 sidecars via `sha1_smol`, rejects invalid explicit `pack_release` IDs instead of silently falling back, fixes Windows case-insensitive companion/rename checks, writes `.nebula-pack.json` inside the rollback-protected swap block, and adds two-step delete confirmation for instances.
+
+### Changed
+- **Packaging, Website & Download Links** (`Cargo.toml`, `website/index.html`, `docs/QA_CHECKLIST.md`): removed stale `assets/hero-solar-flare.jpg` resource, updated website theme copy, and updated all download links, checksum link, release notes link, and copy snippets to `v0.1.22`.
+
 ## [0.1.21] - 2026-12-20
 
 ### Fixed
