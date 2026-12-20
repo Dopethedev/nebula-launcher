@@ -64,12 +64,15 @@ pub struct Profile {
     /// Per-setup favorites / RAM, keyed by pack id or `main` for the base setup.
     #[serde(default)]
     pub setups: std::collections::BTreeMap<String, SetupPrefs>,
-    /// UI theme preset (Midnight / OLED / Light).
+    /// UI theme preset (Obsidian / Smash / Ender / Nether / Moss / Twilight / OLED / Paper).
     #[serde(default)]
     pub theme_preset: crate::theme::ThemePreset,
     /// UI accent color preset.
     #[serde(default)]
     pub accent_preset: crate::theme::AccentPreset,
+    /// UI corner style (`Pixel Sharp` vs `Modern Soft`).
+    #[serde(default)]
+    pub corner_style: crate::theme::CornerStyle,
     /// Installed library view mode (`true` = Grid, `false` = List).
     #[serde(default = "default_true")]
     pub library_grid_view: bool,
@@ -111,6 +114,7 @@ impl Default for Profile {
             setups: std::collections::BTreeMap::new(),
             theme_preset: crate::theme::ThemePreset::default(),
             accent_preset: crate::theme::AccentPreset::default(),
+            corner_style: crate::theme::CornerStyle::default(),
             library_grid_view: true,
             active_instance: None,
             saved_accounts: Vec::new(),

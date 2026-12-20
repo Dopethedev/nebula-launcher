@@ -167,7 +167,7 @@ fn show_active_world_strip(
                 p.border_glow
             },
         ))
-        .corner_radius(theme::CARD_RADIUS)
+        .corner_radius(p.card_radius())
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -480,7 +480,7 @@ fn show_requests_card(
     Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.2_f32, p.border_glow))
-        .corner_radius(theme::CARD_RADIUS)
+        .corner_radius(p.card_radius())
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());

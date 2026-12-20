@@ -27,6 +27,7 @@ use crate::{
 };
 
 const SERVER_JAR: &str = "fabric-server.jar";
+const SERVER_JAR_META: &str = "fabric-server.meta";
 const SERVER_CONFIG_FILE: &str = "server.json";
 const MAX_SERVER_JAR_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 300;
@@ -745,6 +746,7 @@ fn write_server_properties(root: &Path, cfg: &ServerConfig) -> Result<()> {
     };
     let updates: Vec<(&str, String)> = vec![
         ("online-mode", "false".to_owned()),
+        ("server-ip", "127.0.0.1".to_owned()),
         ("server-port", cfg.port.to_string()),
         ("view-distance", cfg.view_distance.to_string()),
         ("simulation-distance", cfg.simulation_distance.to_string()),
@@ -820,8 +822,21 @@ async fn prepare_server(
 ) -> Result<PathBuf> {
     write_eula(&root, cfg.eula_accepted)?;
     write_server_properties(&root, &cfg)?;
+    let mc = cfg.mc_version.trim();
+    ensure!(
+        !mc.is_empty()
+            && mc
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'),
+        "Invalid Minecraft version string."
+    );
     let jar_path = root.join(SERVER_JAR);
-    if jar_path.is_file() && jar_path.metadata()?.len() > 100 * 1024 {
+    let meta_path = root.join(SERVER_JAR_META);
+    let cached_mc = fs::read_to_string(&meta_path).ok();
+    if jar_path.is_file()
+        && jar_path.metadata()?.len() > 100 * 1024
+        && cached_mc.as_deref().map(str::trim) == Some(mc)
+    {
         return Ok(jar_path);
     }
 
@@ -833,15 +848,6 @@ async fn prepare_server(
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(60))
         .build()?;
-
-    let mc = cfg.mc_version.trim();
-    ensure!(
-        !mc.is_empty()
-            && mc
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_'),
-        "Invalid Minecraft version string."
-    );
     let loaders: Vec<FabricLoaderEntry> = client
         .get(format!("{FABRIC_META}/v2/versions/loader/{mc}"))
         .send()
@@ -887,6 +893,7 @@ async fn prepare_server(
         "Downloaded server JAR is not a valid archive."
     );
     setup::write_atomic(&jar_path, &bytes)?;
+    setup::write_atomic(&meta_path, mc.as_bytes())?;
     if jar_path.is_file() {
         Ok(jar_path)
     } else {
@@ -931,6 +938,7 @@ mod tests {
         assert!(text.contains("level-name=my_smp\n"));
         assert!(text.contains("pvp=false\n"));
         assert!(text.contains("online-mode=false\n"));
+        assert!(text.contains("server-ip=127.0.0.1\n"));
         assert!(text.contains("server-port=25577\n"));
         assert!(text.contains("view-distance=8\n"));
         assert!(text.contains("simulation-distance=6\n"));
@@ -940,16 +948,19 @@ mod tests {
         assert!(text.contains("sync-chunk-writes=false\n"));
         assert_eq!(text.matches("view-distance=").count(), 1);
 
-        // Existing white-list=true and spaced keys must be preserved/updated cleanly.
+        // Existing white-list=true and spaced keys must be preserved/updated cleanly;
+        // exposed server-ip=0.0.0.0 must be forced back to loopback.
         fs::write(
             dir.path().join("server.properties"),
-            "white-list=true\nview-distance = 12\n",
+            "white-list=true\nview-distance = 12\nserver-ip=0.0.0.0\n",
         )
         .unwrap();
         write_server_properties(dir.path(), &cfg).unwrap();
         let text2 = fs::read_to_string(dir.path().join("server.properties")).unwrap();
         assert!(text2.contains("white-list=true\n"));
         assert!(!text2.contains("white-list=false\n"));
+        assert!(text2.contains("server-ip=127.0.0.1\n"));
+        assert!(!text2.contains("server-ip=0.0.0.0\n"));
         assert_eq!(text2.matches("view-distance=").count(), 1);
     }
 

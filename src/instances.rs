@@ -307,6 +307,7 @@ pub struct InstanceManager {
     edit_draft: Option<InstanceConfig>,
     edit_width_str: String,
     edit_height_str: String,
+    confirm_delete_id: Option<String>,
     pending_error: Option<String>,
 }
 
@@ -337,6 +338,7 @@ impl InstanceManager {
             edit_draft: None,
             edit_width_str: String::new(),
             edit_height_str: String::new(),
+            confirm_delete_id: None,
             pending_error: None,
         }
     }
@@ -506,6 +508,9 @@ impl InstanceManager {
         if self.edit_id.as_deref() == Some(id) {
             self.edit_id = None;
             self.edit_draft = None;
+        }
+        if self.confirm_delete_id.as_deref() == Some(id) {
+            self.confirm_delete_id = None;
         }
         Ok(())
     }
@@ -1063,7 +1068,28 @@ impl InstanceManager {
                         if ui.button("Open folder").clicked() {
                             crate::open_folder(&draft.game_dir(&self.root));
                         }
-                        if ui
+                        if self.confirm_delete_id.as_deref() == Some(draft.id.as_str()) {
+                            ui.label(
+                                RichText::new("Delete forever (worlds & backups)?")
+                                    .color(p.error)
+                                    .size(12.0),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.is_busy(),
+                                    Button::new(
+                                        RichText::new("Confirm delete").color(Color32::WHITE),
+                                    )
+                                    .fill(p.error),
+                                )
+                                .clicked()
+                            {
+                                delete = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_delete_id = None;
+                            }
+                        } else if ui
                             .add_enabled(
                                 !self.is_busy(),
                                 Button::new(RichText::new("Delete").color(Color32::WHITE))
@@ -1071,7 +1097,7 @@ impl InstanceManager {
                             )
                             .clicked()
                         {
-                            delete = true;
+                            self.confirm_delete_id = Some(draft.id.clone());
                         }
                     });
                 });
@@ -1131,6 +1157,7 @@ impl InstanceManager {
                 self.edit_draft = Some(draft);
             } else {
                 self.edit_id = None;
+                self.confirm_delete_id = None;
             }
         }
 

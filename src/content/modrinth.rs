@@ -491,15 +491,17 @@ pub async fn pack_release(
     version_id: Option<&str>,
     preferred_mc: Option<&str>,
 ) -> Result<Release> {
-    if let Some(vid) = version_id.map(str::trim).filter(|v| !v.is_empty())
-        && let Ok(vid) = project_id(vid)
-    {
+    if let Some(vid) = version_id.map(str::trim).filter(|v| !v.is_empty()) {
+        let vid = project_id(vid).context("Invalid modpack version id.")?;
         let req = client.get(format!("{API}version/{vid}"));
-        if let Ok(release) = read_json::<Release>(req).await
-            && release.compatible_pack()
-        {
-            return Ok(release);
-        }
+        let release: Release = read_json(req)
+            .await
+            .with_context(|| format!("Requested modpack version {vid} could not be fetched."))?;
+        ensure!(
+            release.compatible_pack(),
+            "Requested modpack version {vid} is not a compatible .mrpack release."
+        );
+        return Ok(release);
     }
     best_pack_release(client, id, preferred_mc).await
 }
@@ -725,7 +727,9 @@ pub fn toggle_installed_file(game: &Path, kind: Kind, filename: &str) -> Result<
     ensure!(kind != Kind::Pack, "Cannot toggle modpack archives.");
     let companion_disabled = format!("{COMPANION_NAME}.disabled");
     ensure!(
-        portable_name(filename) && filename != COMPANION_NAME && filename != companion_disabled,
+        portable_name(filename)
+            && !filename.eq_ignore_ascii_case(COMPANION_NAME)
+            && !filename.eq_ignore_ascii_case(&companion_disabled),
         "Invalid content filename."
     );
     let ext = kind.extension();
@@ -927,7 +931,7 @@ pub async fn apply_mod_updates(
         let old_path = directory.join(&update.current_filename);
         let new_path = directory.join(&file.filename);
         ensure!(
-            new_path.eq(&old_path) || !new_path.exists(),
+            file.filename.eq_ignore_ascii_case(&update.current_filename) || !new_path.exists(),
             "Cannot update {} because {} already exists.",
             update.current_filename,
             file.filename
@@ -1115,7 +1119,7 @@ async fn install_chosen(
         let file = release.file(Kind::Mod)?;
         let name = &file.filename;
         ensure!(
-            name != COMPANION_NAME,
+            !name.eq_ignore_ascii_case(COMPANION_NAME),
             "The mod uses Nebula's reserved companion filename."
         );
         if directory.join(name).exists() {
@@ -1436,7 +1440,7 @@ async fn install_mod_bundle_for(
             let file = release.file(Kind::Mod)?;
             let name = &file.filename;
             ensure!(
-                name != COMPANION_NAME,
+                !name.eq_ignore_ascii_case(COMPANION_NAME),
                 "A performance mod uses Nebula's reserved companion filename."
             );
             if directory.join(name).exists() {
@@ -1616,7 +1620,11 @@ pub async fn import_mod(source: PathBuf, game: PathBuf) -> Result<String> {
         let filename = source
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| portable_name(name) && name.ends_with(".jar") && *name != COMPANION_NAME)
+            .filter(|name| {
+                portable_name(name)
+                    && name.ends_with(".jar")
+                    && !name.eq_ignore_ascii_case(COMPANION_NAME)
+            })
             .context("Choose a valid .jar filename.")?;
         let directory = game.join("mods");
         let _lock = installation_lock(&game.join(".nebula-content.lock"))?;

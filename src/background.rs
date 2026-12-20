@@ -1,215 +1,178 @@
-//! Solar-flare artwork and the subtle star motion confined to the Play banner.
+//! Crisp pixel-art hero banners and subtle twinkling pixel stars for the Play banner.
 
 use eframe::egui::{
-    self, Color32, ColorImage, Context, Rect, Shape, TextureHandle, TextureOptions, Ui,
-    epaint::{Mesh, RectShape, Vertex, WHITE_UV},
-    pos2, vec2,
+    self, Color32, ColorImage, Context, Pos2, Rect, Shape, TextureHandle, TextureOptions, Ui, Vec2,
+    epaint::RectShape, pos2, vec2,
 };
 
-use crate::theme;
+use crate::theme::{self, HeroVariant};
 
-const ART: &[u8] = include_bytes!("../assets/hero-solar-flare.jpg");
-const ART_START: f32 = 0.18;
+const HERO_NEBULA: &[u8] = include_bytes!("../assets/pixel-hero-nebula.jpg");
+const HERO_SMASH: &[u8] = include_bytes!("../assets/pixel-hero-smash.jpg");
+const HERO_MOSS: &[u8] = include_bytes!("../assets/pixel-hero-moss.jpg");
+const THUMB_CABIN: &[u8] = include_bytes!("../assets/pixel-thumb-cabin.jpg");
 
-pub fn load(ctx: &Context) -> Option<TextureHandle> {
-    let image = image::load_from_memory(ART).ok()?.into_rgba8();
+fn decode_nearest(ctx: &Context, name: &str, bytes: &[u8]) -> Option<TextureHandle> {
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     Some(ctx.load_texture(
-        "solar-flare-nebula",
+        name,
         ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
-        TextureOptions::LINEAR,
+        TextureOptions::NEAREST,
     ))
+}
+
+pub fn load(ctx: &Context) -> Option<TextureHandle> {
+    decode_nearest(ctx, "pixel-thumb-cabin", THUMB_CABIN)
+}
+
+/// Load & cache the pixel-art hero banner matching the active theme variant.
+pub fn load_hero(ctx: &Context, variant: HeroVariant) -> Option<TextureHandle> {
+    let key = egui::Id::new(("nebula_hero_tex", variant));
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
+        return Some(tex);
+    }
+    let (name, bytes) = match variant {
+        HeroVariant::Nebula => ("pixel-hero-nebula", HERO_NEBULA),
+        HeroVariant::Smash => ("pixel-hero-smash", HERO_SMASH),
+        HeroVariant::Moss => ("pixel-hero-moss", HERO_MOSS),
+    };
+    let tex = decode_nearest(ctx, name, bytes)?;
+    ctx.data_mut(|d| d.insert_temp(key, tex.clone()));
+    Some(tex)
 }
 
 pub fn paint(
     ui: &Ui,
     index: egui::layers::ShapeIdx,
     rect: Rect,
-    art: Option<&TextureHandle>,
+    _fallback_art: Option<&TextureHandle>,
     animate: bool,
 ) {
     let rect = rect.shrink(1.0);
     if !rect.is_positive() {
         return;
     }
-    let image_rect = Rect::from_min_max(
-        pos2(rect.left() + rect.width() * ART_START, rect.top()),
-        rect.max,
-    );
-    if !image_rect.is_positive() {
-        return;
-    }
-    let mut shapes = Vec::new();
-    match art {
-        Some(art) => {
-            let ratio = art.aspect_ratio();
-            // fit to cover, right-aligned
-            let crop = image_rect.aspect_ratio();
-            let uv_size = if ratio > crop {
-                vec2(crop / ratio, 1.0)
-            } else {
-                vec2(1.0, ratio / crop)
-            };
-            // Favor the flare and moon on the upper-right of the image.
-            let uv_x = (1.0 - uv_size.x).clamp(0.0, 1.0);
-            let uv_y = (1.0 - uv_size.y) * 0.27;
-            let uv = Rect::from_min_max(pos2(uv_x, uv_y), pos2(uv_x + uv_size.x, uv_y + uv_size.y));
-            shapes.push(Shape::Rect(
-                RectShape::filled(image_rect, 13, Color32::from_gray(238))
-                    .with_texture(art.id(), uv),
-            ));
-        }
-        None => {
-            shapes.extend(procedural_black_hole(image_rect));
-        }
-    }
-    shapes.push(text_scrim(ui.ctx(), rect));
-
     let palette = theme::palette(ui.ctx());
+    let art = load_hero(ui.ctx(), palette.preset.hero_variant());
+    let cr = palette.card_radius().saturating_sub(1);
+    let mut shapes = Vec::new();
+
+    if let Some(art) = art.as_ref() {
+        let ratio = art.aspect_ratio();
+        let crop = rect.aspect_ratio();
+        let uv_size = if ratio > crop {
+            vec2(crop / ratio, 1.0)
+        } else {
+            vec2(1.0, ratio / crop)
+        };
+        // Anchor right edge so the floating voxel island is always framed sharply.
+        let uv_x = (1.0 - uv_size.x).clamp(0.0, 1.0);
+        let uv_y = ((1.0 - uv_size.y) * 0.5).clamp(0.0, 1.0);
+        let uv = Rect::from_min_max(pos2(uv_x, uv_y), pos2(uv_x + uv_size.x, uv_y + uv_size.y));
+        shapes.push(Shape::Rect(
+            RectShape::filled(rect, cr, Color32::WHITE).with_texture(art.id(), uv),
+        ));
+    }
+
+    // Smooth scrim on the left clipped to the exact rounded hero card corners.
+    shapes.push(text_scrim(ui.ctx(), rect, cr));
+
+    // Subtle crisp pixel-square twinkling stars (zero blurry bokeh blobs).
     let t = if animate && ui.ctx().input(|input| input.focused) {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(33));
+            .request_repaint_after(std::time::Duration::from_millis(100));
         ui.ctx().input(|input| input.time) as f32
     } else {
         0.0
     };
-    if !palette.is_light {
-        let drift_x = (t * 0.35).sin() * rect.width() * 0.02;
-        let drift_y = (t * 0.28).cos() * rect.height() * 0.04;
-        shapes.push(Shape::circle_filled(
-            rect.min
-                + vec2(
-                    rect.width() * 0.72 + drift_x,
-                    rect.height() * 0.30 + drift_y,
-                ),
-            rect.height() * 0.58,
-            palette.accent_icon.gamma_multiply(0.055),
-        ));
-        shapes.push(Shape::circle_filled(
-            rect.min
-                + vec2(
-                    rect.width() * 0.86 - drift_x,
-                    rect.height() * 0.72 - drift_y,
-                ),
-            rect.height() * 0.45,
-            Color32::from_rgb(168, 85, 247).gamma_multiply(0.05),
-        ));
-    }
-    for (x, y, phase, radius) in [
-        (0.43, 0.14, 2.2, 1.15),
-        (0.59, 0.78, 0.6, 1.05),
-        (0.81, 0.10, 1.1, 1.35),
-        (0.94, 0.32, 2.8, 1.15),
-        (0.72, 0.45, 1.9, 1.25),
+    let star_color = if palette.is_light {
+        Color32::from_rgb(255, 248, 228)
+    } else {
+        palette.highlight
+    };
+    for (x, y, phase, sz) in [
+        (0.46, 0.16, 0.4, 2.0),
+        (0.55, 0.72, 2.1, 2.0),
+        (0.64, 0.24, 1.3, 3.0),
+        (0.76, 0.12, 3.2, 2.0),
+        (0.88, 0.28, 1.9, 2.0),
+        (0.93, 0.64, 0.9, 3.0),
     ] {
-        let intensity = 0.26 + 0.22 * (t * 1.15 + phase).sin();
-        shapes.push(Shape::circle_filled(
-            rect.min + vec2(rect.width() * x, rect.height() * y),
-            radius,
-            palette.accent_icon.gamma_multiply(intensity),
+        let twinkle = 0.25 + 0.55 * (0.5 + 0.5 * (t * 1.4 + phase).sin());
+        let px = rect.left() + (rect.width() * x).round();
+        let py = rect.top() + (rect.height() * y).round();
+        let drift_y = if animate {
+            ((t * 0.45 + phase).sin() * 2.5).round()
+        } else {
+            0.0
+        };
+        shapes.push(Shape::rect_filled(
+            Rect::from_min_size(pos2(px, py + drift_y), vec2(sz, sz)),
+            0.0,
+            star_color.gamma_multiply(twinkle),
         ));
     }
+
     ui.painter().set(index, Shape::Vec(shapes));
 }
 
-fn text_scrim(ctx: &Context, rect: Rect) -> Shape {
-    let mut mesh = Mesh::default();
+fn text_scrim(ctx: &Context, rect: Rect, cr: u8) -> Shape {
     let p = theme::palette(ctx);
     let [r, g, b, _] = p.panel.to_array();
-    let right_alpha = if p.is_light { 130 } else { 0 };
-    for (x, alpha) in [
-        (ART_START, 255),
-        (
-            if p.is_light { 0.42 } else { 0.35 },
-            if p.is_light { 255 } else { 245 },
-        ),
-        (
-            if p.is_light { 0.58 } else { 0.54 },
-            if p.is_light { 238 } else { 185 },
-        ),
-        (0.68, if p.is_light { 185 } else { 67 }),
-        (0.83, right_alpha),
-        (1.0, right_alpha),
-    ] {
-        let x = rect.left() + rect.width() * x;
-        let color = Color32::from_rgba_unmultiplied(r, g, b, alpha);
-        for y in [rect.top(), rect.bottom()] {
-            mesh.vertices.push(Vertex {
-                pos: pos2(x, y),
-                uv: WHITE_UV,
-                color,
-            });
-        }
-    }
-    for i in (0..mesh.vertices.len() as u32 - 2).step_by(2) {
-        mesh.add_triangle(i, i + 1, i + 2);
-        mesh.add_triangle(i + 2, i + 1, i + 3);
-    }
-    Shape::mesh(mesh)
-}
-
-/// Keep a space motif if the embedded artwork cannot be decoded.
-fn procedural_black_hole(rect: Rect) -> Vec<Shape> {
-    let span = rect.width().max(rect.height());
-    let center = rect.left_top() + vec2(rect.width() * 0.66, rect.height() * 0.5);
-    let horizon = span * 0.20;
-    let ring_rx = horizon * 1.5;
-    let ring_ry = horizon * 0.42; // tilted accretion ring
-    let mut shapes = Vec::new();
-    let mut mesh = Mesh::default();
-    let base = theme::PANEL_BASE;
-    let glow = theme::GLASS_ELEVATED;
-    mesh.vertices.push(Vertex {
-        pos: rect.left_top(),
-        uv: WHITE_UV,
-        color: base,
-    });
-    mesh.vertices.push(Vertex {
-        pos: rect.right_top(),
-        uv: WHITE_UV,
-        color: glow,
-    });
-    mesh.vertices.push(Vertex {
-        pos: rect.right_bottom(),
-        uv: WHITE_UV,
-        color: base,
-    });
-    mesh.vertices.push(Vertex {
-        pos: rect.left_bottom(),
-        uv: WHITE_UV,
-        color: base,
-    });
-    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-    shapes.push(Shape::mesh(mesh));
-    for (scale, opacity) in [(1.7_f32, 0.06), (1.4, 0.09), (1.15, 0.14)] {
-        shapes.push(Shape::circle_filled(
-            center,
-            ring_rx * scale,
-            theme::ACCENT_ICON.gamma_multiply(opacity),
-        ));
-    }
-    // tilted glowing accretion ring (ellipse)
-    shapes.push(Shape::ellipse_stroke(
-        center,
-        vec2(ring_rx, ring_ry),
-        eframe::egui::Stroke::new(7.0_f32, theme::ACCENT_ICON.gamma_multiply(0.3)),
-    ));
-    shapes.push(Shape::ellipse_stroke(
-        center,
-        vec2(ring_rx, ring_ry),
-        eframe::egui::Stroke::new(3.0_f32, theme::ACCENT_ICON.gamma_multiply(0.6)),
-    ));
-    shapes.push(Shape::ellipse_stroke(
-        center,
-        vec2(ring_rx, ring_ry),
-        eframe::egui::Stroke::new(1.4_f32, theme::ACCENT_ICON),
-    ));
-    // event horizon: black disc + bright rim
-    shapes.push(Shape::circle_filled(center, horizon, Color32::BLACK));
-    shapes.push(Shape::circle_stroke(
-        center,
-        horizon,
-        eframe::egui::Stroke::new(2.0_f32, theme::ACCENT_ICON.gamma_multiply(0.55)),
-    ));
-    shapes
+    let stops: &[(f32, f32)] = if p.is_light {
+        &[
+            (0.0, 252.0),
+            (0.42, 232.0),
+            (0.64, 128.0),
+            (0.82, 22.0),
+            (1.0, 0.0),
+        ]
+    } else {
+        &[
+            (0.0, 248.0),
+            (0.38, 224.0),
+            (0.60, 108.0),
+            (0.78, 16.0),
+            (1.0, 0.0),
+        ]
+    };
+    let cache_id = egui::Id::new(("nebula_hero_scrim_tex", p.is_light, r, g, b));
+    let tex = ctx
+        .data(|d| d.get_temp::<TextureHandle>(cache_id))
+        .unwrap_or_else(|| {
+            const W: usize = 64;
+            let mut pixels = Vec::with_capacity(W);
+            for i in 0..W {
+                let x = i as f32 / (W - 1) as f32;
+                let mut alpha = 0.0_f32;
+                for pair in stops.windows(2) {
+                    let (x0, a0) = pair[0];
+                    let (x1, a1) = pair[1];
+                    if x >= x0 && x <= x1 {
+                        let t = (x - x0) / (x1 - x0).max(f32::EPSILON);
+                        alpha = a0 + (a1 - a0) * t;
+                        break;
+                    }
+                }
+                pixels.push(Color32::from_rgba_unmultiplied(
+                    r,
+                    g,
+                    b,
+                    alpha.round() as u8,
+                ));
+            }
+            let image = ColorImage {
+                size: [W, 1],
+                source_size: Vec2::new(W as f32, 1.0),
+                pixels,
+            };
+            let handle = ctx.load_texture("nebula-hero-scrim", image, TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(cache_id, handle.clone()));
+            handle
+        });
+    Shape::Rect(
+        RectShape::filled(rect, cr, Color32::WHITE)
+            .with_texture(tex.id(), Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0))),
+    )
 }

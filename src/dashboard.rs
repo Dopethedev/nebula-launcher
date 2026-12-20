@@ -11,19 +11,19 @@ use eframe::egui::{
 
 use crate::{
     Nebula, Page, background, friends, launcher::LaunchMode, library::LibraryAction,
-    primary_button, setup, theme, truncate_id, world_page::QuickAction,
+    primary_button, setup, theme, world_page::QuickAction,
 };
 
 impl Nebula {
     pub(super) fn navigation(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
-        // small ring logo + "Nebula" (22px bold)
+        // Pixel-art ringed planet logo + crisp "NEBULA" wordmark.
         ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
             theme::mark_with_palette(ui.painter(), rect, p);
-            ui.label(theme::heading("Nebula", 21.0).color(p.text));
+            ui.label(theme::heading("Nebula", 19.0).color(p.text));
         });
-        ui.add_space(20.0);
+        ui.add_space(18.0);
 
         let nav_items = [
             (Page::Play, theme::Icon::Play),
@@ -43,43 +43,52 @@ impl Nebula {
             let button = Button::new(RichText::new(page.label()).color(Color32::TRANSPARENT))
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::NONE);
-            let response = ui.add_sized([width, 38.0], button);
+            let response = ui.add_sized([width, 34.0], button);
             let rect = response.rect;
             let painter = ui.painter();
-            let hover_t = ui.ctx().animate_bool_with_time(
+            let nr = p.widget_radius();
+            let hover_t = theme::smooth_value(
+                ui.ctx(),
                 ui.make_persistent_id(("nav_hover", page.label())),
-                response.hovered() || response.has_focus(),
-                ui.style().animation_time,
+                if response.hovered() || response.has_focus() {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.14,
             );
-            let active_t = ui.ctx().animate_bool_with_time(
+            let active_t = theme::smooth_value(
+                ui.ctx(),
                 ui.make_persistent_id(("nav_active", page.label())),
-                selected,
-                ui.style().animation_time,
+                if selected { 1.0 } else { 0.0 },
+                0.18,
             );
             if active_t > 0.01 {
-                painter.rect_filled(rect, 10, p.elevated.gamma_multiply(active_t));
+                painter.rect_filled(rect, nr, p.elevated.gamma_multiply(active_t));
+            } else if hover_t > 0.01 {
+                painter.rect_filled(rect, nr, p.panel.gamma_multiply(0.85 * hover_t));
             }
+            let tint = active_t.max(hover_t * 0.65);
+            let color = p
+                .muted
+                .lerp_to_gamma(if selected { p.highlight } else { p.accent_icon }, tint);
             if selected {
                 active_center_y = Some(rect.center().y);
                 active_left = rect.left();
-            } else if hover_t > 0.01 {
-                painter.rect_filled(rect, 10, p.elevated.gamma_multiply(0.55 * hover_t));
             }
-            let tint = active_t.max(hover_t * 0.65);
-            let color = p.muted.lerp_to_gamma(p.accent_icon, tint);
             theme::icon(
                 painter,
-                egui::pos2(rect.left() + 18.0, rect.center().y),
+                egui::pos2(rect.left() + 17.0, rect.center().y),
                 icon,
                 color,
             );
             let font_id = if selected {
-                egui::FontId::new(14.0, egui::FontFamily::Name("semibold".into()))
+                egui::FontId::new(13.5, egui::FontFamily::Name("semibold".into()))
             } else {
-                egui::FontId::proportional(14.0)
+                egui::FontId::proportional(13.5)
             };
             painter.text(
-                egui::pos2(rect.left() + 36.0, rect.center().y),
+                egui::pos2(rect.left() + 34.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 page.label(),
                 font_id,
@@ -87,33 +96,31 @@ impl Nebula {
             );
             if page == Page::Invites && !self.live_invites.is_empty() {
                 let count = self.live_invites.len().to_string();
-                let pill_center = egui::pos2(rect.right() - 18.0, rect.center().y);
-                let pill_rect = egui::Rect::from_center_size(pill_center, vec2(22.0, 17.0));
-                painter.rect_filled(pill_rect, 8.5, p.online);
+                let pill_center = egui::pos2(rect.right() - 16.0, rect.center().y);
+                let pill_rect = egui::Rect::from_center_size(pill_center, vec2(20.0, 16.0));
+                painter.rect_filled(pill_rect, p.widget_radius(), p.online);
                 painter.text(
                     pill_center,
                     egui::Align2::CENTER_CENTER,
                     count,
-                    egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())),
-                    Color32::from_rgb(12, 18, 28),
+                    egui::FontId::new(10.5, egui::FontFamily::Name("bold".into())),
+                    theme::on_accent_color(p.online),
                 );
             }
             if response.clicked() {
                 self.navigate(page);
             }
         }
-        // Smoothly sliding indicator rail along the active navigation item
+        // Smoothly sliding pixel indicator rail along the active navigation item.
         if let Some(target_y) = active_center_y {
-            let anim_y = ui.ctx().animate_value_with_time(
-                egui::Id::new("nebula_nav_rail_y"),
-                target_y,
-                ui.style().animation_time.max(0.001),
-            );
+            let anim_y =
+                theme::smooth_value(ui.ctx(), egui::Id::new("nebula_nav_rail_y"), target_y, 0.18);
             let rail = egui::Rect::from_center_size(
-                egui::pos2(active_left + 3.0, anim_y),
-                egui::vec2(3.5, 18.0),
+                egui::pos2(active_left + 2.0, anim_y),
+                egui::vec2(3.0, 16.0),
             );
-            ui.painter().rect_filled(rail, 2, p.accent_icon);
+            ui.painter()
+                .rect_filled(rail, p.widget_radius().min(2), p.highlight);
         }
 
         let username = self.profile.offline.username.trim();
@@ -193,128 +200,164 @@ impl Nebula {
             popup.show(|ui| {
                 self.account_switcher_menu(ui);
             });
-            let _ = response.on_hover_text("Click to switch offline profile or open skin settings");
-            ui.add_space(4.0);
-            if let Some(identity) = &self.identity {
-                let id = identity.id_string();
-                let button = Button::new(RichText::new("Copy Friend ID").small().color(p.muted))
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(8);
-                if ui
-                    .add_sized([width, 28.0], button)
-                    .on_hover_text(format!("Peer ID: {}", truncate_id(&id)))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(id);
-                    self.set_message("Friend ID copied.", false);
-                }
-            }
+            let _ = response.on_hover_text("Switch offline profile or open skin settings");
         });
     }
 
     pub(super) fn header(&mut self, ui: &mut Ui) {
         let p = theme::palette(ui.ctx());
+        let wr = p.widget_radius();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(theme::heading(self.page.label(), 22.0).color(p.text));
+                ui.label(theme::heading(self.page.label(), 21.0).color(p.text));
                 ui.label(
                     RichText::new(self.page.subtitle())
-                        .size(12.5)
+                        .size(12.0)
                         .color(p.muted),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let width = 220.0;
-                ui.allocate_ui_with_layout(
-                    Vec2::new(width, 32.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        egui::Frame::new()
-                            .fill(p.panel)
-                            .stroke(Stroke::new(1.0_f32, p.border))
-                            .corner_radius(8)
-                            .inner_margin(Margin::symmetric(9, 3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        Vec2::splat(15.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    theme::icon(
-                                        ui.painter(),
-                                        rect.center(),
-                                        theme::Icon::Search,
-                                        p.muted,
-                                    );
-                                    ui.add(
-                                        TextEdit::singleline(&mut self.world_search)
-                                            .hint_text(self.page.search_hint())
-                                            .frame(egui::Frame::NONE)
-                                            .desired_width(width - 45.0)
-                                            .margin(Margin::symmetric(2, 6)),
-                                    );
-                                });
-                            });
-                    },
+                // Quick live theme picker button (swatch square + theme name -> popup with all 8 themes).
+                let label = self.profile.theme_preset.label();
+                let font = egui::FontId::new(12.0, egui::FontFamily::Name("medium".into()));
+                let text_w = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), p.text).size().x;
+                let btn_w = (text_w + 34.0).max(86.0);
+                let (btn_rect, theme_resp) =
+                    ui.allocate_exact_size(vec2(btn_w, 30.0), egui::Sense::click());
+                ui.painter().rect_filled(
+                    btn_rect,
+                    wr,
+                    if theme_resp.hovered() { p.elevated } else { p.panel },
                 );
-                // Quick theme preset toggle pill in header
-                let theme_badge = match self.profile.theme_preset {
-                    theme::ThemePreset::Midnight => "Midnight",
-                    theme::ThemePreset::Oled => "OLED",
-                    theme::ThemePreset::Light => "Light",
-                };
-                let theme_btn = Button::new(RichText::new(theme_badge).small().color(p.muted))
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(8)
-                    .min_size(vec2(68.0, 32.0));
-                if ui
-                    .add(theme_btn)
-                    .on_hover_text("Cycle theme (Midnight / OLED / Light)")
-                    .clicked()
-                {
-                    self.profile.theme_preset = match self.profile.theme_preset {
-                        theme::ThemePreset::Midnight => theme::ThemePreset::Oled,
-                        theme::ThemePreset::Oled => theme::ThemePreset::Light,
-                        theme::ThemePreset::Light => theme::ThemePreset::Midnight,
-                    };
-                }
-                // Quick offline profile / skin switcher pill in header
-                let account_label = {
-                    let name = self.profile.offline.username.trim();
-                    match self.profile.mode {
-                        LaunchMode::Offline if !name.is_empty() => format!("{name}   "),
-                        LaunchMode::Offline => "Offline profile   ".to_owned(),
-                        LaunchMode::Prism => "Prism   ".to_owned(),
-                        LaunchMode::Microsoft => {
-                            let ms = self.profile.microsoft_username.trim();
-                            if ms.is_empty() {
-                                "Microsoft   ".to_owned()
-                            } else {
-                                format!("{ms}   ")
-                            }
-                        }
-                    }
-                };
-                let acc_btn = Button::new(RichText::new(account_label).small().color(p.text))
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(8)
-                    .min_size(vec2(86.0, 32.0));
-                let acc_resp = ui
-                    .add(acc_btn)
-                    .on_hover_text("Quick switch offline profile & skin");
-                paint_chevron_down(
-                    ui.painter(),
-                    egui::pos2(acc_resp.rect.right() - 12.0, acc_resp.rect.center().y),
-                    p.muted,
+                ui.painter().rect_stroke(
+                    btn_rect,
+                    wr,
+                    Stroke::new(
+                        1.0_f32,
+                        if theme_resp.hovered() {
+                            p.border_glow.gamma_multiply(0.7)
+                        } else {
+                            p.subtle_border()
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
                 );
-                egui::Popup::from_toggle_button_response(&acc_resp)
+                let theme_resp = theme_resp
+                    .on_hover_text("Switch theme (Obsidian / Smash / Ender / Nether / Moss / Twilight / OLED / Paper)");
+                let dot_rect = egui::Rect::from_center_size(
+                    egui::pos2(btn_rect.left() + 13.0, btn_rect.center().y),
+                    vec2(8.0, 8.0),
+                );
+                ui.painter().rect_filled(
+                    dot_rect,
+                    if p.corner_style == theme::CornerStyle::Pixel { 0.0 } else { 4.0 },
+                    p.accent,
+                );
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(dot_rect.min + vec2(4.0, 0.0), vec2(4.0, 4.0)),
+                    0.0,
+                    p.highlight,
+                );
+                ui.painter().text(
+                    egui::pos2(btn_rect.left() + 24.0, btn_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    font,
+                    p.text,
+                );
+                egui::Popup::from_toggle_button_response(&theme_resp)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
-                        self.account_switcher_menu(ui);
+                        ui.set_min_width(176.0);
+                        ui.label(theme::semibold("Theme").size(12.0).color(p.muted));
+                        ui.add_space(3.0);
+                        for preset in theme::ThemePreset::ALL {
+                            let active = self.profile.theme_preset == preset;
+                            let sw = theme::Palette::from_presets(
+                                preset,
+                                theme::AccentPreset::ThemeDefault,
+                            );
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 26.0),
+                                egui::Sense::click(),
+                            );
+                            if active || row_resp.hovered() {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    wr,
+                                    if active {
+                                        p.elevated
+                                    } else {
+                                        p.elevated.gamma_multiply(0.55)
+                                    },
+                                );
+                            }
+                            let sq = egui::Rect::from_center_size(
+                                egui::pos2(row_rect.left() + 12.0, row_rect.center().y),
+                                vec2(10.0, 10.0),
+                            );
+                            ui.painter().rect_filled(sq, 1.0, sw.accent);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(sq.min + vec2(5.0, 0.0), vec2(5.0, 5.0)),
+                                0.0,
+                                sw.highlight,
+                            );
+                            ui.painter().text(
+                                egui::pos2(row_rect.left() + 26.0, row_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                preset.label(),
+                                egui::FontId::new(
+                                    12.5,
+                                    egui::FontFamily::Name(if active { "semibold" } else { "medium" }.into()),
+                                ),
+                                if active { p.accent_icon } else { p.text },
+                            );
+                            if row_resp.clicked() {
+                                self.profile.theme_preset = preset;
+                                self.profile.accent_preset = theme::AccentPreset::ThemeDefault;
+                            }
+                        }
                     });
+
+                // Contextual search bar on pages that filter content directly.
+                if matches!(
+                    self.page,
+                    Page::Play | Page::Invites | Page::Friends | Page::Settings
+                ) {
+                    let width = 200.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(width, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            egui::Frame::new()
+                                .fill(p.panel)
+                                .stroke(Stroke::new(1.0_f32, p.subtle_border()))
+                                .corner_radius(wr)
+                                .inner_margin(Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        theme::icon(
+                                            ui.painter(),
+                                            rect.center(),
+                                            theme::Icon::Search,
+                                            p.muted,
+                                        );
+                                        ui.add(
+                                            TextEdit::singleline(&mut self.world_search)
+                                                .hint_text(self.page.search_hint())
+                                                .frame(egui::Frame::NONE)
+                                                .desired_width(width - 42.0)
+                                                .margin(Margin::symmetric(2, 5)),
+                                        );
+                                    });
+                                });
+                        },
+                    );
+                }
             });
         });
     }
@@ -431,7 +474,12 @@ impl Nebula {
                 let (bar_rect, bar_resp) =
                     ui.allocate_exact_size(Vec2::new(progress_width, 7.0), egui::Sense::hover());
                 let painter = ui.painter();
-                painter.rect_filled(bar_rect, 3.5, p.elevated);
+                let bar_cr = if p.corner_style == theme::CornerStyle::Pixel {
+                    1.0
+                } else {
+                    3.5
+                };
+                painter.rect_filled(bar_rect, bar_cr, p.elevated);
                 let fill_w = (bar_rect.width() * smooth_fraction).max(if fraction > 0.0 {
                     6.0
                 } else {
@@ -444,19 +492,25 @@ impl Nebula {
                     );
                     painter.rect_filled(
                         fill_rect,
-                        3.5,
-                        p.accent.lerp_to_gamma(p.accent_icon, 0.35),
+                        bar_cr,
+                        p.accent.lerp_to_gamma(p.highlight, 0.25),
                     );
                     if !self.profile.reduce_motion {
-                        let shimmer_x = ((now as f32 * 0.9) % 1.0) * fill_w;
-                        let glow_pos = egui::pos2(bar_rect.left() + shimmer_x, bar_rect.center().y);
-                        painter.circle_filled(glow_pos, 5.5, p.accent_icon.gamma_multiply(0.55));
+                        let shimmer_x = ((now as f32 * 0.85) % 1.0) * fill_w;
+                        let glow_rect = egui::Rect::from_center_size(
+                            egui::pos2(bar_rect.left() + shimmer_x, bar_rect.center().y),
+                            vec2(10.0, bar_rect.height()),
+                        );
+                        painter.rect_filled(glow_rect, bar_cr, p.highlight.gamma_multiply(0.55));
                         ui.ctx().request_repaint_after(Duration::from_millis(33));
                     }
-                    painter.circle_filled(
-                        egui::pos2(fill_rect.right() - 2.5, fill_rect.center().y),
-                        3.5,
-                        p.accent_icon,
+                    painter.rect_filled(
+                        egui::Rect::from_center_size(
+                            egui::pos2(fill_rect.right() - 2.0, fill_rect.center().y),
+                            vec2(4.0, bar_rect.height()),
+                        ),
+                        bar_cr,
+                        p.highlight,
                     );
                 }
                 bar_resp.on_hover_text(format!(
@@ -627,10 +681,10 @@ impl Nebula {
         let p = theme::palette(ui.ctx());
         let mut artwork = None;
         let response = theme::glass_for(ui.ctx())
-            .inner_margin(Margin::symmetric(24, 22))
+            .inner_margin(Margin::symmetric(22, 18))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.set_min_height(230.0);
+                ui.set_min_height(198.0);
                 artwork = Some(ui.painter().add(egui::Shape::Noop));
                 let width = ui.available_width();
                 let details_width = (width * 0.65).max(248.0).min(width);
@@ -658,7 +712,7 @@ impl Nebula {
                         } else {
                             "Minecraft: Java Edition"
                         };
-                        ui.label(theme::bold(title).size(34.0).color(p.text));
+                        ui.label(theme::bold(title).size(29.0).color(p.text));
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
                             if let Some(inst) = &inst {

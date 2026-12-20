@@ -428,11 +428,11 @@ impl ModsPage {
         self.target = target.clone();
         let p = theme::palette(ui.ctx());
         self.show_details_window(ui.ctx());
-        self.share_setup_ui(ui, runtime, destination, enabled && !self.is_busy());
         let can_install = enabled && !self.is_busy() && self.root.is_some();
         let mut action = None;
-        // Tabs fill the selected option with the primary accent.
+        // Sleek pixel-crisp segmented tab bar (keeps mods immediately above the fold).
         ui.horizontal_wrapped(|ui| {
+            let tr = p.widget_radius();
             for tab in [
                 Tab::Mods,
                 Tab::Modpacks,
@@ -442,20 +442,35 @@ impl ModsPage {
                 Tab::Installed,
             ] {
                 let selected = self.tab == tab;
-                let pill = Button::new(RichText::new(tab.label()).color(if selected {
+                let btn = Button::new(RichText::new(tab.label()).size(12.5).color(if selected {
                     egui::Color32::WHITE
                 } else {
                     p.muted
                 }))
-                .fill(if selected { p.accent } else { p.elevated })
-                .stroke(egui::Stroke::new(1.0_f32, p.border))
-                .corner_radius(255);
-                if ui.add(pill).clicked() {
+                .fill(if selected {
+                    p.accent
+                } else {
+                    egui::Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if selected {
+                        p.border_glow.gamma_multiply(0.7)
+                    } else {
+                        p.subtle_border()
+                    },
+                ))
+                .corner_radius(tr);
+                if ui.add(btn).clicked() {
                     self.tab = tab;
                 }
             }
         });
-        ui.add_space(7.0);
+        ui.add_space(6.0);
+        if self.tab == Tab::Installed {
+            self.share_setup_ui(ui, runtime, destination, enabled && !self.is_busy());
+            ui.add_space(6.0);
+        }
         theme::glass_card(ui, |ui| {
             ui.set_min_width(ui.available_width());
             match self.tab {
@@ -1944,9 +1959,10 @@ fn project_cover(
     // Keep the same image area while artwork arrives and when it is unavailable.
     let height = (width * 0.52).clamp(120.0, 200.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let cr = p.card_radius().saturating_sub(1);
     let corners = egui::CornerRadius {
-        nw: theme::CARD_RADIUS - 1,
-        ne: theme::CARD_RADIUS - 1,
+        nw: cr,
+        ne: cr,
         ..egui::CornerRadius::ZERO
     };
     let accent = project.color.map_or(p.accent_icon, |rgb| {

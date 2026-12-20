@@ -302,6 +302,23 @@ pub async fn update_installed_pack(
     fs::rename(&live_game, &backup_game)
         .context("Close Minecraft and try updating the modpack again.")?;
 
+    let updated = Pack {
+        id: existing.id.clone(),
+        name: prepared.manifest.name,
+        release: catalog_release.unwrap_or(prepared.manifest.version_id),
+        mc_version: prepared.mc_version,
+        loader: prepared.loader,
+        loader_kind: Some(prepared.loader_kind),
+        version_id: Some(prepared.version_id),
+        modrinth_project_id: Some(project_id),
+        modrinth_version_id: resolved_vid.or(Some(new_version_id)),
+        java: stored_java_path(&root, prepared.java),
+        root,
+    };
+    let updated_json = serde_json::to_vec_pretty(&updated)?;
+    let meta_path = pack_dir.join(PACK_METADATA);
+    let prev_meta = fs::read(&meta_path).ok();
+
     let mut moved_dirs: Vec<String> = Vec::new();
     let mut moved_packs: Vec<(String, std::ffi::OsString)> = Vec::new();
     let swap_result = (|| -> Result<()> {
@@ -312,9 +329,13 @@ pub async fn update_installed_pack(
             &mut moved_packs,
         )?;
         fs::rename(&prepared.game, &live_game)?;
+        setup::write_atomic(&meta_path, &updated_json)?;
         Ok(())
     })();
     if let Err(err) = swap_result {
+        if let Some(bytes) = prev_meta {
+            let _ = setup::write_atomic(&meta_path, &bytes);
+        }
         // Restore anything moved into `prepared.game` before `staging` is dropped.
         for (folder, name) in moved_packs.into_iter().rev() {
             let from = prepared.game.join(&folder).join(&name);
@@ -349,23 +370,6 @@ pub async fn update_installed_pack(
         return Err(err);
     }
 
-    let updated = Pack {
-        id: existing.id.clone(),
-        name: prepared.manifest.name,
-        release: catalog_release.unwrap_or(prepared.manifest.version_id),
-        mc_version: prepared.mc_version,
-        loader: prepared.loader,
-        loader_kind: Some(prepared.loader_kind),
-        version_id: Some(prepared.version_id),
-        modrinth_project_id: Some(project_id),
-        modrinth_version_id: resolved_vid.or(Some(new_version_id)),
-        java: stored_java_path(&root, prepared.java),
-        root,
-    };
-    setup::write_atomic(
-        &pack_dir.join(PACK_METADATA),
-        &serde_json::to_vec_pretty(&updated)?,
-    )?;
     Ok(updated)
 }
 

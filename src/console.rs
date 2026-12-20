@@ -416,11 +416,46 @@ impl ConsoleState {
                         .hint_text("Filter logs…")
                         .desired_width(210.0),
                 );
-                ui.toggle_value(&mut self.show_info, "Info");
-                ui.toggle_value(&mut self.show_warn, "Warn");
-                ui.toggle_value(&mut self.show_error, "Error");
-                ui.toggle_value(&mut self.show_debug, "Debug");
-                ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+                let wr = p.widget_radius();
+                for (flag, label, color) in [
+                    (&mut self.show_info, "Info", p.accent_icon),
+                    (&mut self.show_warn, "Warn", p.warn),
+                    (&mut self.show_error, "Error", p.error),
+                    (&mut self.show_debug, "Debug", p.muted),
+                ] {
+                    let active = *flag;
+                    let fill = if active {
+                        color.gamma_multiply(if p.is_light { 0.14 } else { 0.20 })
+                    } else {
+                        p.elevated.gamma_multiply(0.45)
+                    };
+                    let stroke = if active {
+                        color.gamma_multiply(0.65)
+                    } else {
+                        p.subtle_border()
+                    };
+                    let text_color = if active {
+                        if p.is_light && theme::contrast_ratio(color, p.panel) < 4.5 {
+                            p.text
+                        } else {
+                            color
+                        }
+                    } else {
+                        p.muted
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(label).size(12.0).color(text_color))
+                                .fill(fill)
+                                .stroke(egui::Stroke::new(1.0_f32, stroke))
+                                .corner_radius(wr),
+                        )
+                        .clicked()
+                    {
+                        *flag = !*flag;
+                    }
+                }
+                theme::toggle_switch(ui, &mut self.auto_scroll, "Auto-scroll");
             });
 
             ui.add_space(6.0);

@@ -6,7 +6,9 @@ use std::fs;
 
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use iroh::{EndpointId, SecretKey};
+#[cfg(test)]
+use iroh::EndpointId;
+use iroh::SecretKey;
 
 pub struct Identity {
     secret_key: SecretKey,
@@ -48,11 +50,13 @@ impl Identity {
     }
 
     /// Public identity shown to friends.
+    #[cfg(test)]
     pub fn id(&self) -> EndpointId {
         self.secret_key.public()
     }
 
     /// String form of the public id (for adding a friend).
+    #[cfg(test)]
     pub fn id_string(&self) -> String {
         self.id().to_string()
     }

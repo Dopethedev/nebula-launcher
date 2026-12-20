@@ -315,7 +315,8 @@ impl WorldPage {
                 );
             }
             if let Some(hint) = &self.recovery {
-                ui.label(RichText::new(hint).color(theme::ERROR).size(12.0));
+                let err_color = crate::theme::palette(ui.ctx()).error;
+                ui.label(RichText::new(hint).color(err_color).size(12.0));
             }
             if self.host.is_some() {
                 ui.add_space(4.0);
@@ -428,9 +429,12 @@ impl WorldPage {
                     ui.ctx().request_repaint_after(Duration::from_secs(1));
                 }
                 let mut auto_host = profile.auto_host_lan;
-                if ui
-                    .checkbox(&mut auto_host, "Auto-host when Open to LAN is detected")
-                    .changed()
+                if crate::theme::toggle_switch(
+                    ui,
+                    &mut auto_host,
+                    "Auto-host when Open to LAN is detected",
+                )
+                .changed()
                 {
                     event = Some(Event::AutoHost(auto_host));
                 }
@@ -486,13 +490,14 @@ impl WorldPage {
                 ui.label(RichText::new(format!("Your username: {name}")).color(MUTED));
             }
             if let Some(guest) = &self.guest {
-                ui.label(RichText::new(guest.connection_status()).color(MUTED));
+                let p = crate::theme::palette(ui.ctx());
+                ui.label(RichText::new(guest.connection_status()).color(p.muted));
                 if ui
                     .add(
-                        egui::Button::new("Disconnect")
-                            .fill(crate::theme::PANEL_BASE)
-                            .stroke(egui::Stroke::new(1.0_f32, crate::theme::GLASS_BORDER))
-                            .corner_radius(8),
+                        egui::Button::new(RichText::new("Disconnect").color(p.text))
+                            .fill(p.elevated)
+                            .stroke(egui::Stroke::new(1.0_f32, p.subtle_border()))
+                            .corner_radius(p.widget_radius()),
                     )
                     .clicked()
                 {

@@ -260,6 +260,7 @@ async fn fetch_neoforge_versions(client: &Client, mc_version: &str) -> Result<Ve
 pub fn neoforge_prefix_for_mc(mc_version: &str) -> Option<String> {
     let parts: Vec<&str> = mc_version.split('.').collect();
     match parts.as_slice() {
+        ["1", "20", "1"] => Some("47.1.".to_owned()),
         ["1", minor, patch] => {
             let minor_num: u32 = minor.parse().ok()?;
             if minor_num < 20 {
@@ -420,6 +421,16 @@ pub async fn install_installer_loader(
 
     progress.send_replace(Progress::phase("Downloading mod loader installer"));
     let installer_bytes = download_installer_bytes(client, &installer_url).await?;
+    let expected_sha1 = fetch_sha1_sidecar(client, &installer_url)
+        .await
+        .with_context(|| {
+            format!("Missing SHA-1 checksum sidecar for {loader_version} installer.")
+        })?;
+    let actual_sha1 = sha1_smol::Sha1::from(&installer_bytes).digest().to_string();
+    ensure!(
+        actual_sha1.eq_ignore_ascii_case(&expected_sha1),
+        "Loader installer checksum mismatch (expected {expected_sha1}, got {actual_sha1})."
+    );
 
     let temp_dir = tempfile::tempdir_in(files.parent().unwrap_or(files))?;
     let installer_path = temp_dir.path().join("installer.jar");
@@ -936,6 +947,7 @@ mod tests {
     fn neoforge_prefix_maps_mc_versions() {
         assert_eq!(neoforge_prefix_for_mc("1.21.1").as_deref(), Some("21.1."));
         assert_eq!(neoforge_prefix_for_mc("1.20.4").as_deref(), Some("20.4."));
+        assert_eq!(neoforge_prefix_for_mc("1.20.1").as_deref(), Some("47.1."));
         assert_eq!(neoforge_prefix_for_mc("1.21").as_deref(), Some("21.0."));
         assert_eq!(neoforge_prefix_for_mc("1.19.4"), None);
     }

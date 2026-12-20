@@ -350,10 +350,11 @@ impl Nebula {
                 ..Default::default()
             });
         theme::install_fonts(&creation.egui_ctx);
-        theme::apply_visuals(
+        theme::apply_visuals_with_style(
             &creation.egui_ctx,
             profile.theme_preset,
             profile.accent_preset,
+            profile.corner_style,
             profile.reduce_motion,
         );
         let setup = SetupPage::new(&profile.offline);
@@ -1324,13 +1325,19 @@ impl Nebula {
             },
         );
 
+        let has_service = service.is_some();
         if let Some(action) = action {
             self.handle_friends_action(ui.ctx(), action, service);
         }
 
-        ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
-            ui.set_max_width(left_w);
-            ui.set_width(left_w);
+        let addr_w = if !has_service {
+            ui.available_width()
+        } else {
+            left_w
+        };
+        ui.allocate_ui_with_layout(Vec2::new(addr_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_max_width(addr_w);
+            ui.set_width(addr_w);
             self.saved_addresses(ui);
         });
     }
@@ -1506,59 +1513,123 @@ impl Nebula {
             && !self.mods.is_busy()
             && !self.instances.is_busy();
 
-        if show_section("theme appearance colors accent oled light midnight motion animation font")
-        {
+        if show_section(
+            "theme appearance colors accent oled light smash ender nether moss twilight obsidian paper pixel motion animation font",
+        ) {
             theme::glass_card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(theme::heading("Appearance & Theme", 20.0));
-                ui.add_space(4.0);
-                ui.label(theme::semibold("Theme preset"));
+                ui.horizontal(|ui| {
+                    ui.label(theme::heading("Appearance & Themes", 18.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        theme::badge_pill(ui, self.profile.theme_preset.label(), p.highlight);
+                    });
+                });
+                ui.label(
+                    RichText::new("Each theme updates the whole palette and pixel-art hero scene.")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                ui.add_space(6.0);
+
+                // Responsive grid of live miniature theme preview cards.
+                let gap = 8.0;
+                let avail = ui.available_width().max(260.0);
+                let cols = if avail >= 660.0 { 4 } else { 2 };
+                let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+                for row in theme::ThemePreset::ALL.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for &preset in row {
+                            let selected = self.profile.theme_preset == preset;
+                            if theme::theme_card(ui, preset, selected, card_w).clicked() {
+                                self.profile.theme_preset = preset;
+                                self.profile.accent_preset = theme::AccentPreset::ThemeDefault;
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    for preset in theme::ThemePreset::ALL {
-                        let selected = self.profile.theme_preset == preset;
-                        let btn = Button::new(RichText::new(preset.label()).color(if selected {
-                            Color32::WHITE
-                        } else {
-                            p.text
-                        }))
+                    ui.label(theme::semibold("UI Style").size(12.5));
+                    for style in theme::CornerStyle::ALL {
+                        let selected = self.profile.corner_style == style;
+                        let btn = Button::new(RichText::new(style.label()).size(12.0).color(
+                            if selected {
+                                theme::on_accent_color(p.accent)
+                            } else {
+                                p.text
+                            },
+                        ))
                         .fill(if selected { p.accent } else { p.elevated })
-                        .stroke(Stroke::new(1.0_f32, p.border))
-                        .corner_radius(255);
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if selected {
+                                p.highlight
+                            } else {
+                                p.subtle_border()
+                            },
+                        ))
+                        .corner_radius(p.widget_radius());
                         if ui.add(btn).clicked() {
-                            self.profile.theme_preset = preset;
+                            self.profile.corner_style = style;
                         }
                     }
                 });
+
                 ui.add_space(6.0);
-                ui.label(theme::semibold("Accent color"));
                 ui.horizontal_wrapped(|ui| {
+                    ui.label(theme::semibold("Accent Override").size(12.5));
                     for preset in theme::AccentPreset::PRESETS {
                         let selected = self.profile.accent_preset == preset;
-                        let [r, g, b] = preset.rgb();
+                        let [r, g, b] = preset.rgb_for(self.profile.theme_preset);
                         let swatch = Color32::from_rgb(r, g, b);
-                        let btn = Button::new(RichText::new(preset.label()).color(Color32::WHITE))
-                            .fill(swatch)
-                            .stroke(Stroke::new(
-                                if selected { 2.5_f32 } else { 1.0_f32 },
-                                if selected { p.text } else { p.border },
-                            ))
-                            .corner_radius(255);
-                        if ui.add(btn).clicked() {
+                        let (sr, sresp) =
+                            ui.allocate_exact_size(Vec2::new(24.0, 22.0), egui::Sense::click());
+                        ui.painter().rect_filled(sr, p.widget_radius(), swatch);
+                        if selected {
+                            ui.painter().rect_stroke(
+                                sr.expand(2.0),
+                                p.widget_radius(),
+                                Stroke::new(2.0_f32, p.text),
+                                egui::StrokeKind::Outside,
+                            );
+                            ui.painter().rect_stroke(
+                                sr,
+                                p.widget_radius(),
+                                Stroke::new(1.5_f32, theme::on_accent_color(swatch)),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else {
+                            ui.painter().rect_stroke(
+                                sr,
+                                p.widget_radius(),
+                                Stroke::new(1.0_f32, p.subtle_border()),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        if sresp.on_hover_text(preset.label()).clicked() {
                             self.profile.accent_preset = preset;
                         }
                     }
-                    let mut custom_rgb = self.profile.accent_preset.rgb();
+                    let mut custom_rgb = self
+                        .profile
+                        .accent_preset
+                        .rgb_for(self.profile.theme_preset);
                     if ui.color_edit_button_srgb(&mut custom_rgb).changed() {
                         self.profile.accent_preset = theme::AccentPreset::Custom(custom_rgb);
                     }
                 });
-                ui.add_space(6.0);
-                ui.checkbox(
+
+                ui.add_space(8.0);
+                theme::toggle_switch(
+                    ui,
                     &mut self.profile.reduce_motion,
                     i18n::tr(&self.profile.language, "settings.reduce_motion"),
                 );
                 ui.horizontal(|ui| {
-                    ui.checkbox(
+                    theme::toggle_switch(
+                        ui,
                         &mut self.profile.show_opening_animation,
                         i18n::tr(&self.profile.language, "settings.opening_animation"),
                     );
@@ -1606,9 +1677,12 @@ impl Nebula {
                                     .map(|f| f.path().to_owned())
                             }));
                         }
-                        if ui
-                            .checkbox(&mut self.profile.offline.skin_slim, "Slim (Alex) arm model")
-                            .changed()
+                        if theme::toggle_switch(
+                            ui,
+                            &mut self.profile.offline.skin_slim,
+                            "Slim (Alex) arm model",
+                        )
+                        .changed()
                         {
                             self.sync_current_account_if_saved();
                             self.on_offline_account_changed(None);
@@ -1700,7 +1774,8 @@ impl Nebula {
                         self.profile.offline.managed_edition = None;
                     }
                     // Phase 7: check for updates on start + from Settings.
-                    ui.checkbox(
+                    theme::toggle_switch(
+                        ui,
                         &mut self.profile.check_for_updates,
                         i18n::tr(&self.profile.language, "settings.check_updates"),
                     );
@@ -1721,12 +1796,12 @@ impl Nebula {
                     // Friends transparency + opt-out.
                     ui.add_space(theme::SPACING);
                     ui.label(RichText::new(i18n::tr(&self.profile.language, "friends.note")).color(p.muted).size(13.0));
-                    if ui
-                        .checkbox(
-                            &mut self.profile.friends_enabled,
-                            i18n::tr(&self.profile.language, "friends.disable"),
-                        )
-                        .changed()
+                    if theme::toggle_switch(
+                        ui,
+                        &mut self.profile.friends_enabled,
+                        i18n::tr(&self.profile.language, "friends.disable"),
+                    )
+                    .changed()
                     {
                         if self.profile.friends_enabled {
                             if self.friends_service.is_none()
@@ -3509,10 +3584,11 @@ impl eframe::App for Nebula {
         }
         let reduce_motion = self.profile.reduce_motion;
         self.egui_ctx = Some(ui.ctx().clone());
-        theme::apply_visuals(
+        theme::apply_visuals_with_style(
             ui.ctx(),
             self.profile.theme_preset,
             self.profile.accent_preset,
+            self.profile.corner_style,
             reduce_motion,
         );
         self.poll_friends_startup();
@@ -3696,18 +3772,18 @@ impl eframe::App for Nebula {
                             let page_ease = if reduce_motion {
                                 1.0_f32
                             } else {
-                                let raw = ((now - changed_at) / 0.18).clamp(0.0, 1.0) as f32;
+                                let raw = ((now - changed_at) / 0.22).clamp(0.0, 1.0) as f32;
                                 if raw < 1.0 {
                                     ui.ctx().request_repaint_after(Duration::from_millis(16));
                                 }
-                                1.0 - (1.0 - raw).powi(3)
+                                theme::ease_out_quint(raw)
                             };
                             egui::ScrollArea::vertical()
                                 .id_salt(self.page.label())
                                 .show(ui, |ui| {
                                     if page_ease < 1.0 {
-                                        ui.add_space(6.0 * (1.0 - page_ease));
-                                        ui.set_opacity(0.35 + 0.65 * page_ease);
+                                        ui.add_space(10.0 * (1.0 - page_ease));
+                                        ui.set_opacity(0.25 + 0.75 * page_ease);
                                     }
                                     match self.page {
                                         Page::Play => self.play_page(ui),
@@ -4224,11 +4300,15 @@ fn field(ui: &mut Ui, label: &str, text: &mut String, hint: &str) -> bool {
 }
 
 fn primary_button(label: &str) -> Button<'_> {
-    Button::new(theme::semibold(label).color(Color32::WHITE))
-        .fill(theme::live_accent())
-        .stroke(Stroke::new(1.0_f32, theme::live_border_glow()))
-        .corner_radius(theme::CARD_RADIUS.saturating_sub(4))
-        .min_size(Vec2::new(0.0, 34.0))
+    let fill = theme::live_accent();
+    Button::new(theme::semibold(label).color(theme::on_accent_color(fill)))
+        .fill(fill)
+        .stroke(Stroke::new(
+            1.0_f32,
+            theme::live_border_glow().gamma_multiply(0.6),
+        ))
+        .corner_radius(theme::live_button_radius())
+        .min_size(Vec2::new(0.0, 32.0))
 }
 
 fn truncate_id(id: &str) -> String {

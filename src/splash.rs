@@ -1064,8 +1064,8 @@ mod tests {
                         theme::install_fonts(ui.ctx());
                         theme::apply_visuals(
                             ui.ctx(),
-                            theme::ThemePreset::Midnight,
-                            theme::AccentPreset::NebulaBlue,
+                            theme::ThemePreset::Obsidian,
+                            theme::AccentPreset::ThemeDefault,
                             false,
                         );
                         *fonts_ready = true;

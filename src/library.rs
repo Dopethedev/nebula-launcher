@@ -259,13 +259,11 @@ fn library_card_grid(
         ui.set_width(inner_w);
         ui.spacing_mut().item_spacing.y = 5.0;
 
-        let height = 72.0;
+        let height = 74.0;
+        let cr = p.card_radius().saturating_sub(1);
         let (rect, _) = ui.allocate_exact_size(vec2(inner_w, height), egui::Sense::hover());
-        ui.painter().rect_filled(
-            rect,
-            theme::CARD_RADIUS - 1,
-            p.elevated.lerp_to_gamma(card.accent, 0.25),
-        );
+        ui.painter()
+            .rect_filled(rect, cr, p.elevated.lerp_to_gamma(card.accent, 0.20));
         if let Some(art) = artwork {
             let ratio = art.aspect_ratio();
             let target = rect.width() / rect.height();
@@ -284,11 +282,11 @@ fn library_card_grid(
             };
             egui::Image::from_texture(art)
                 .uv(uv)
-                .corner_radius(theme::CARD_RADIUS - 1)
+                .corner_radius(cr)
                 .tint(if p.is_light {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 240)
                 } else {
-                    Color32::from_rgba_unmultiplied(220, 230, 255, 185)
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 232)
                 })
                 .paint_at(ui, rect);
         } else {

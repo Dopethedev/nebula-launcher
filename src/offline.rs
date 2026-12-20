@@ -734,15 +734,30 @@ pub fn jvm_preset_args(
     if has_custom_gc_flag(existing_jvm_args) {
         return Vec::new();
     }
-    let mut args: Vec<&'static str> = match preset.resolve(ram_mb, low_end_mode) {
+    let mut resolved = preset.resolve(ram_mb, low_end_mode);
+    if matches!(preset, JvmPreset::Auto)
+        && matches!(resolved, JvmPreset::HighEndZgc)
+        && !java_major.is_some_and(|v| v >= 21)
+    {
+        // Only auto-select ZGC when the detected runtime supports Generational ZGC (Java 21+).
+        resolved = JvmPreset::StandardG1;
+    }
+    let mut args: Vec<&'static str> = match resolved {
         JvmPreset::LowEndG1 | JvmPreset::Auto => LOW_END_JVM_ARGS.to_vec(),
         JvmPreset::StandardG1 => STANDARD_G1_JVM_ARGS.to_vec(),
         JvmPreset::HighEndZgc => {
-            let mut zgc = HIGH_END_ZGC_JVM_ARGS.to_vec();
-            if java_major.is_some_and(|v| v < 23) {
-                zgc.insert(1, "-XX:+ZGenerational");
+            if java_major.is_some_and(|v| v < 15) {
+                // ZGC is unavailable/experimental on Java 8/11; fall back to G1GC.
+                STANDARD_G1_JVM_ARGS.to_vec()
+            } else {
+                let mut zgc = HIGH_END_ZGC_JVM_ARGS.to_vec();
+                // `-XX:+ZGenerational` was introduced in Java 21 (JEP 439), made default in 23,
+                // and removed in 24/25 (JEP 490).
+                if java_major.is_some_and(|v| (21..23).contains(&v)) {
+                    zgc.insert(1, "-XX:+ZGenerational");
+                }
+                zgc
             }
-            zgc
         }
     };
     if java_major.is_some_and(|v| v >= 25) {
@@ -1409,6 +1424,26 @@ mod launch_tests {
         assert!(zgc_21.contains(&"-XX:+UseZGC"));
         assert!(zgc_21.contains(&"-XX:+ZGenerational"));
         assert!(!zgc_21.contains(&"-XX:+UseCompactObjectHeaders"));
+
+        // Java 8/11/17/unknown must never receive `-XX:+ZGenerational`, and Auto falls back to G1GC.
+        let auto_17 = jvm_preset_args(JvmPreset::Auto, 12288, false, "", Some(17));
+        assert!(auto_17.contains(&"-XX:+UseG1GC"));
+        assert!(!auto_17.contains(&"-XX:+ZGenerational"));
+        let auto_8 = jvm_preset_args(JvmPreset::Auto, 12288, false, "", Some(8));
+        assert!(auto_8.contains(&"-XX:+UseG1GC"));
+        assert!(!auto_8.contains(&"-XX:+UseZGC"));
+        let auto_none = jvm_preset_args(JvmPreset::Auto, 12288, false, "", None);
+        assert!(auto_none.contains(&"-XX:+UseG1GC"));
+        assert!(!auto_none.contains(&"-XX:+UseZGC"));
+        let zgc_17 = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(17));
+        assert!(zgc_17.contains(&"-XX:+UseZGC"));
+        assert!(!zgc_17.contains(&"-XX:+ZGenerational"));
+        let zgc_8 = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(8));
+        assert!(zgc_8.contains(&"-XX:+UseG1GC"));
+        assert!(!zgc_8.contains(&"-XX:+UseZGC"));
+        let zgc_23 = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(23));
+        assert!(zgc_23.contains(&"-XX:+UseZGC"));
+        assert!(!zgc_23.contains(&"-XX:+ZGenerational"));
 
         let zgc_25 = jvm_preset_args(JvmPreset::HighEndZgc, 12288, false, "", Some(25));
         assert!(zgc_25.contains(&"-XX:+UseZGC"));
