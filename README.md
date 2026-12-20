@@ -41,11 +41,31 @@ You can download directly from **GitHub Releases** below (no website required), 
 
 Always want the newest build? Grab it from **[github.com/Dopethedev/nebula-launcher/releases/latest](https://github.com/Dopethedev/nebula-launcher/releases/latest)**, or inspect every release asset and build run under **[Actions](https://github.com/Dopethedev/nebula-launcher/actions)**.
 
+### Why Nebula? (vs port forwarding, Prism, and e4mc)
+There are already great tools in the Minecraft community (**Prism Launcher**, **Modrinth App**, **e4mc**, **Essential**), and if you have router access + a public IP, plain port forwarding works great too. Nebula exists as a single, simple desktop app when you want everything wired together without extra setup:
+
+| Need | Port forwarding | Prism + e4mc | Nebula Launcher |
+| :--- | :---: | :---: | :---: |
+| Works behind **CGNAT / dorm / locked Wi-Fi** | No | Yes (relay mod) | **Yes (encrypted Iroh P2P + relay fallback)** |
+| No extra mod setup per game version | N/A | Manual | **Built into the launcher** |
+| Friend Codes, chat, Kick / Lock & `F8` overlay | No | No | **Built in** |
+| 1-click low-end PC FPS stack + tuned JVM flags | Manual | Manual | **Built in** |
+| Headless Dedicated Server Mode (10–20+ players) | Manual | Manual | **Built in (loopback-only behind Iroh)** |
+
+### Network connections (what Nebula talks to)
+Nebula only connects to the services needed for the feature you use — **no telemetry, no ads, no analytics**:
+- **Mojang / Adoptium** — official Minecraft files and Java runtimes
+- **Fabric / Quilt / Forge / NeoForge Maven** — mod loader metadata and libraries
+- **Modrinth** (`api.modrinth.com`, `cdn.modrinth.com`) — browsing and downloading mods/packs
+- **Iroh P2P relays** — only when you turn on **Friends** or share/join a private world
+- **GitHub Releases** — optional update checks (verified with SHA-256 + Ed25519 signature)
+- **`mclo.gs`** — only when you click **Upload to mclo.gs** (sensitive tokens redacted automatically)
+
 ### Why you can verify & trust it
 - **100% open source (MIT)** — every line of Rust and Java lives in this repository.
 - **Built transparently on GitHub Actions** — installers are compiled in CI with Sigstore build provenance attestations, not uploaded from a random PC.
 - **Signed updates** — built-in updater verifies both `SHA256SUMS.txt` and Ed25519 signature (`SHA256SUMS.txt.sig`) before launching an update.
-- **No telemetry, no ads, no accounts forced** — prefer not to run prebuilt binaries? [Build it from source](#build-from-source) with a single `cargo run --locked`.
+- **Honest about how it was built** — Nebula was built with AI-assisted development, then tested end-to-end across Linux and Windows CI (`cargo fmt`, `clippy -D warnings`, `cargo-deny`, unit tests, and headless startup smoke tests). Prefer not to run prebuilt binaries? [Build it from source](#build-from-source) with `cargo run --locked`.
 
 ---
 
