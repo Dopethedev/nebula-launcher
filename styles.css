@@ -312,8 +312,9 @@ img {
   position: absolute;
   inset: 0;
   z-index: -2;
-  background: url("assets/hero-blackhole.jpg") 56% 42% / cover no-repeat;
-  opacity: 0.24;
+  background: url("assets/pixel-hero-nebula.jpg") 68% 46% / cover no-repeat;
+  image-rendering: pixelated;
+  opacity: 0.28;
   filter: saturate(1.1);
 }
 
